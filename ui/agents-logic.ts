@@ -1,4 +1,5 @@
 // Pure helpers for the Agents view: no DOM, no Tauri, so they can be tested without a browser.
+import { byReturn } from './hold-logic.ts';
 import { mention } from './files-logic.ts';
 import type { MenuEntry } from './context-menu.ts';
 import { limitedUntil } from './claude-accounts-logic.ts';
@@ -28,7 +29,7 @@ export type Block = { kind: 'entry'; index: number } | { kind: 'tools'; indices:
 export type Family = { agent: AgentView; children: AgentView[] };
 
 /** The sidebar's sections of families. */
-export type Sections = Record<'attention' | 'working' | 'queued' | 'ready' | 'settled', Family[]>;
+export type Sections = Record<'attention' | 'working' | 'queued' | 'ready' | 'settled' | 'held', Family[]>;
 
 /** How an agent's status shows. */
 export type StatusInfo = { label: string; tone: 'busy' | 'attention' | 'error' | 'ready' | 'idle' };
@@ -850,10 +851,12 @@ function sectionFamilies(agents: AgentView[]): Sections {
             const descendants = new Set(goingWith(agents, agent.id).slice(1));
             return { agent, children: agents.filter((child) => descendants.has(child.id)).sort(byCreated) };
         });
-    const sections: Sections = { attention: [], working: [], queued: [], ready: [], settled: [] };
+    const sections: Sections = { attention: [], working: [], queued: [], ready: [], settled: [], held: [] };
     for (const family of families) {
         const members = [family.agent, ...family.children];
-        if (family.agent.status === 'queued') sections.queued.push(family);
+        // Put aside, whatever its status: the hold of a team is on the task at its top.
+        if (family.agent.on_hold) sections.held.push(family);
+        else if (family.agent.status === 'queued') sections.queued.push(family);
         else if (members.some((agent) => agent.status === 'needs_you' || (agent.status === 'failed' && agent.unseen))) sections.attention.push(family);
         else if (members.some((agent) => agent.status === 'working' || agent.status === 'preparing')) sections.working.push(family);
         // Stopped at the Claude limit: it waits to go on, as a queued one does to start.
@@ -869,6 +872,7 @@ function sectionFamilies(agents: AgentView[]): Sections {
     Object.values(sections).forEach((list) => list.sort((a, b) => latest(b).localeCompare(latest(a))));
     // Queued tasks start oldest first: list them in that order.
     sections.queued.sort((a, b) => a.agent.created_at.localeCompare(b.agent.created_at));
+    sections.held.sort((a, b) => byReturn(a.agent, b.agent));
     for (const key of ['attention', 'working', 'ready', 'settled'] as const) sections[key] = besideSources(sections[key]);
     return sections;
 }
@@ -879,17 +883,20 @@ function sectionFamilies(agents: AgentView[]): Sections {
  * pinned below. A search lists every match on top. The selected agent's family stays
  * in sight: in a closed group it shows on top instead, so a task doesn't vanish into
  * Settled the moment it's looked at. Pinned tasks come before everything, the newest
- * first, and keep their place whatever happens in them.
+ * first, and keep their place whatever happens in them, unless they're put on hold: those
+ * have a group of their own.
  */
 function sidebarLayout(
     sections: Sections,
     searching: boolean,
     selectedId: string | null = null,
     open = { working: true, settled: false },
-): { top: Family[]; working: Family[]; settled: Family[] } {
-    if (searching) return { top: [...sections.attention, ...sections.working, ...sections.queued, ...sections.ready, ...sections.settled], working: [], settled: [] };
+): { top: Family[]; working: Family[]; settled: Family[]; held: Family[] } {
+    const { held, ...others } = sections;
+    if (searching)
+        return { top: [...sections.attention, ...sections.working, ...sections.queued, ...sections.ready, ...sections.settled, ...held], working: [], settled: [], held: [] };
     const isSelected = (family: Family) => family.agent.id === selectedId || family.children.some((child) => child.id === selectedId);
-    const pinned = Object.values(sections)
+    const pinned = Object.values(others)
         .flat()
         .filter((family) => family.agent.pinned)
         .sort((a, b) => b.agent.created_at.localeCompare(a.agent.created_at));
@@ -900,6 +907,7 @@ function sidebarLayout(
         top: [...pinned, ...loose([...sections.attention, ...sections.ready, ...sections.queued]), ...hidden],
         working: working.filter((family) => !hidden.includes(family)),
         settled: settled.filter((family) => !hidden.includes(family)),
+        held,
     };
 }
 

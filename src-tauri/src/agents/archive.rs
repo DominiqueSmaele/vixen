@@ -230,12 +230,14 @@ impl AgentManager {
             saved.agent.merged = true;
             saved.agent.merge_when_ready.on = false;
             saved.agent.limit_wait = None;
+            saved.agent.on_hold = None;
             saved.agent.archived = Some(Archived::now(Step::Done));
             saved.agent.env = AgentEnv::default();
             saved.transcript.push(Entry::Notice { text: "Merged and archived. This conversation is kept.".into(), is_error: false })
         }) else {
             return;
         };
+        self.let_go_of_sides(id, "merged");
         self.emit_entry(id, index);
         self.emit_archived(id, false);
         self.host.attention_changed();
@@ -288,7 +290,7 @@ impl AgentManager {
         }
     }
 
-    /// Whether archiving task `id` now would stop someone's work, or be refused.
+    /// Whether archiving task `id` now would stop someone's work, or be refused, or take away one on hold.
     fn cant_leave_yet(&self, id: &str) -> bool {
         let Ok(agent) = self.agent(id) else { return true };
         let team: Vec<Agent> = self.children(id).into_iter().filter(|child| child.archived.is_none()).collect();
@@ -296,7 +298,7 @@ impl AgentManager {
             let finishing = self.finishing.lock().unwrap();
             team.iter().any(|child| finishing.contains_key(&child.id))
         };
-        changing || std::iter::once(&agent).chain(&team).any(has_work_going) || !self.above(id).is_empty()
+        changing || self.is_on_hold(id) || std::iter::once(&agent).chain(&team).any(has_work_going) || !self.above(id).is_empty()
     }
 
     /// The user goes on with task `id` after its pull request was merged: it isn't archived by itself.
@@ -342,6 +344,7 @@ impl AgentManager {
             saved.agent.clone()
         })?;
         self.kill(id);
+        self.let_go_of_sides(id, "archived");
         self.stop_dev_server(id);
         self.close_terminal(id);
         self.stop_actions(id).await;
@@ -370,6 +373,8 @@ impl AgentManager {
         let kept = if had_worktree { format!("Archived. The branch {} and this conversation are kept.", agent.branch) } else { "Archived. This conversation is kept.".to_string() };
         let index = self.update(id, |saved| {
             saved.agent.env = AgentEnv::default();
+            // Only now: one that couldn't be archived is on hold still.
+            saved.agent.on_hold = None;
             if let Some(archived) = &mut saved.agent.archived {
                 archived.step = step;
             }
@@ -474,6 +479,7 @@ impl AgentManager {
         let taken = self.update(id, |saved| {
             let archived = saved.agent.archived.take()?;
             saved.agent.unseen = false;
+            saved.agent.on_hold = None;
             if waits {
                 saved.agent.restoring = Some(Restoring { archived, files_back: false });
                 saved.agent.status = AgentStatus::Preparing;

@@ -41,7 +41,16 @@ impl AgentManager {
     pub(super) fn start_codex(self: &Arc<Self>, id: &str, setup: Setup, lease: Lease) -> Result<(), String> {
         let path = self.cli_path(CODEX.program).ok_or_else(|| CODEX.missing())?;
         let env = setup.mcp.as_ref().map(|mcp| vec![(TOKEN_VARIABLE.to_string(), mcp.token.clone())]).unwrap_or_default();
-        let launching = Launching { cli: CODEX, path, args: vec!["app-server".into()], env, cwd: setup.cwd.clone(), permission_mode: setup.permission_mode.clone(), lease };
+        let launching = Launching {
+            cli: CODEX,
+            path,
+            args: vec!["app-server".into()],
+            env,
+            cwd: setup.cwd.clone(),
+            permission_mode: setup.permission_mode.clone(),
+            side: setup.side.clone(),
+            lease,
+        };
         self.update(id, |saved| saved.agent.session_runtime = Some(Runtime::Codex))?;
         self.start_cli(id, launching, Box::new(Codex::new(setup)))
     }
@@ -618,6 +627,7 @@ mod tests {
             mcp: Some(McpAccess { url: "http://127.0.0.1:2580/mcp".into(), token: "secret".into(), allowed: vec!["mail_list".into()] }),
             fork: None,
             compact_at: 400_000,
+            side: None,
         }
     }
 

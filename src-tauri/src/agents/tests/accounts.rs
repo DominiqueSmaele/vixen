@@ -378,6 +378,82 @@ async fn forks_and_questions_about_a_task_use_its_account() {
 }
 
 #[tokio::test]
+async fn moving_a_task_on_hold_brings_it_back_and_a_refused_move_leaves_it_there() {
+    let fixture = Fixture::new("accounts-hold");
+    use_up(&fixture, 3600);
+    let id = stopped(&fixture, "Work all night").await;
+    let (work, out) = (account(&fixture, "Work"), fixture.manager.add_claude_account("Later").unwrap());
+    fixture.manager.hold(&id, None, Stamp::now()).await.unwrap();
+
+    fixture.manager.continue_on_account(&id, Some(&out)).await.unwrap_err();
+    assert!(fixture.manager.is_on_hold(&id));
+    assert_waits_on(&fixture, &id, None);
+
+    fixture.manager.continue_on_account(&id, Some(&work)).await.unwrap();
+    assert!(!fixture.manager.is_on_hold(&id));
+    fixture.wait_until(|| turns(&fixture, &id) == 2).await;
+    assert_eq!((fixture.agent(&id).agent.claude_account, moved_on(&fixture, &id)), (Some(work), 1));
+}
+
+#[tokio::test]
+async fn a_task_on_its_way_to_another_account_is_not_put_on_hold() {
+    let fixture = Fixture::new("accounts-no-hold");
+    let (id, work) = on_its_way(&fixture).await;
+    assert_eq!(fixture.manager.hold(&id, None, Stamp::now()).await.unwrap_err(), account_switch::MOVING);
+    unset(&fixture, &work, "hold");
+    fixture.wait_until(|| turns(&fixture, &id) == 2).await;
+    assert_eq!(fixture.agent(&id).agent.claude_account, Some(work));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hold_at_the_same_moment_as_a_move_never_leaves_a_held_task_working_or_half_moved() {
+    for round in 0..6 {
+        let fixture = Fixture::new(&format!("accounts-hold-race-{round}"));
+        use_up(&fixture, 3600);
+        let id = stopped(&fixture, "Work all night").await;
+        let work = account(&fixture, "Work");
+        let moving = {
+            let (manager, id, work) = (fixture.manager.clone(), id.clone(), work.clone());
+            tokio::task::spawn_blocking(move || manager.move_to(&id, Some(work)))
+        };
+        let _ = fixture.manager.hold(&id, None, Stamp::now()).await;
+        // The move is the user's own click: it goes through, whichever came first.
+        moving.await.unwrap().unwrap();
+        fixture.wait_until(|| turns(&fixture, &id) == 2).await;
+        let agent = fixture.agent(&id).agent;
+        assert_eq!((agent.claude_account, agent.account_move.is_none(), moved_on(&fixture, &id)), (Some(work), true, 1));
+        assert!(!fixture.manager.is_on_hold(&id));
+    }
+}
+
+#[tokio::test]
+async fn a_side_question_is_asked_on_its_tasks_account_and_stays_there() {
+    let fixture = Fixture::new("accounts-side");
+    let (id, work) = on_its_way(&fixture).await;
+    unset(&fixture, &work, "hold");
+    fixture.wait_until(|| turns(&fixture, &id) == 2).await;
+
+    let side = fixture.manager.ask_side(&id, "Why this approach?").unwrap().agent.id;
+    fixture.wait_until(|| turns(&fixture, &side) == 1).await;
+    assert_eq!(fixture.agent(&side).agent.claude_account.as_deref(), Some(work.as_str()));
+    let log = fixture.log();
+    let launch = log.lines().rfind(|line| line.contains("CONFIG=")).unwrap();
+    assert!(launch.ends_with(&format!("CONFIG={}", folder(&fixture, &work).display())), "{launch}");
+
+    // Its task goes back to the default account: only the task moves.
+    set_up_default(&fixture);
+    std::fs::remove_file(fixture.test.root.join("claude.log.limited")).unwrap();
+    fixture.manager.set_account_limited(None, None);
+    set(&fixture, &work, "limited", &limited_for(7200));
+    fixture.manager.send(&id, "More").unwrap();
+    fixture.wait_until(|| waits(&fixture, &id)).await;
+    fixture.manager.continue_on_account(&id, None).await.unwrap();
+    fixture.wait_until(|| turns(&fixture, &id) == 4).await;
+    assert_eq!((fixture.agent(&id).agent.claude_account, fixture.agent(&side).agent.claude_account.as_deref()), (None, Some(work.as_str())));
+    assert!(fixture.manager.remove_claude_account(&work).await.is_err(), "the side conversation still uses it");
+}
+
+#[tokio::test]
 async fn sign_ins_are_asked_of_claude_code_per_account() {
     let fixture = Fixture::new("accounts-sign-ins");
     set_up_default(&fixture);

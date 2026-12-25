@@ -584,17 +584,25 @@ test('queued tasks get a section of their own, oldest first, and only open tasks
 
 test('the sidebar puts tasks to look at on top and working and settled ones in groups below', () => {
     const family = (id: string): Family => ({ agent: agent({ id }), children: [] });
-    const sections: Sections = { attention: [family('asks')], working: [family('busy')], queued: [family('waits')], ready: [family('done')], settled: [family('old')] };
+    const sections: Sections = {
+        attention: [family('asks')],
+        working: [family('busy')],
+        queued: [family('waits')],
+        ready: [family('done')],
+        settled: [family('old')],
+        held: [family('aside')],
+    };
     const ids = (list: Family[]) => list.map((item) => item.agent.id);
 
     const layout = logic.sidebarLayout(sections, false);
     expect(ids(layout.top)).toStrictEqual(['asks', 'done', 'waits']);
     expect(ids(layout.working)).toStrictEqual(['busy']);
     expect(ids(layout.settled)).toStrictEqual(['old']);
+    expect(ids(layout.held)).toStrictEqual(['aside']);
 
     const searched = logic.sidebarLayout(sections, true);
-    expect(ids(searched.top), 'a search shows every match in one list').toStrictEqual(['asks', 'busy', 'waits', 'done', 'old']);
-    expect(searched.working.length + searched.settled.length).toBe(0);
+    expect(ids(searched.top), 'a search shows every match in one list').toStrictEqual(['asks', 'busy', 'waits', 'done', 'old', 'aside']);
+    expect(searched.working.length + searched.settled.length + searched.held.length).toBe(0);
 });
 
 test('pinned tasks come first and are listed once, whatever they are doing', () => {
@@ -605,17 +613,19 @@ test('pinned tasks come first and are listed once, whatever they are doing', () 
         queued: [],
         ready: [],
         settled: [family('pinned-old', true, '2026-12-15T08:00'), family('old')],
+        held: [family('pinned-aside', true)],
     };
     const ids = (list: Family[]) => list.map((item) => item.agent.id);
     const layout = logic.sidebarLayout(sections, false, 'pinned-old');
     expect(ids(layout.top)).toStrictEqual(['pinned-busy', 'pinned-old', 'asks']);
+    expect(ids(layout.held), 'on hold comes before pinned').toStrictEqual(['pinned-aside']);
     expect(ids(layout.working)).toStrictEqual(['busy']);
     expect(ids(layout.settled)).toStrictEqual(['old']);
 });
 
 test('the selected task stays in sight instead of hiding in a closed group', () => {
     const family = (id: string, children: string[] = []): Family => ({ agent: agent({ id }), children: children.map((child) => agent({ id: child })) });
-    const sections: Sections = { attention: [], working: [family('busy')], queued: [], ready: [], settled: [family('lead', ['worker']), family('old')] };
+    const sections: Sections = { attention: [], working: [family('busy')], queued: [], ready: [], settled: [family('lead', ['worker']), family('old')], held: [] };
     const ids = (list: Family[]) => list.map((item) => item.agent.id);
 
     const closed = logic.sidebarLayout(sections, false, 'worker', { working: true, settled: false });
@@ -1156,4 +1166,18 @@ test('the finish row does the usual next step: a pull request, a push to an open
     for (const state of ['MERGED', 'CLOSED']) {
         expect(logic.finishStep({ ...own, pull_request: url, pull_request_watch: { state, seen: [] } }, false).action, `never pushes to a ${state} pull request`).toBe('commit');
     }
+});
+
+test('a task on hold leaves every other section with its team, whatever its status', () => {
+    const on_hold = { at: '2026-12-15T10:00:00Z', until: null };
+    const agents = [
+        agent({ id: 'lead', on_hold }),
+        agent({ id: 'worker', parent_id: 'lead' }),
+        agent({ id: 'queued', status: 'queued', on_hold }),
+        agent({ id: 'limited', limit_wait: { until: 1, whole_plan: true }, on_hold: { ...on_hold, until: '2026-12-16T10:00:00Z' } }),
+    ];
+    const { held, ...others } = logic.sectionFamilies(agents);
+    expect(held.map((family) => family.agent.id)).toStrictEqual(['limited', 'lead', 'queued']);
+    expect(held[1].children.map((child) => child.id)).toStrictEqual(['worker']);
+    expect(Object.values(others).flat()).toStrictEqual([]);
 });

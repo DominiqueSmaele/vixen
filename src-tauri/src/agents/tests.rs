@@ -14,10 +14,12 @@ mod cli_agents;
 mod cli_updates;
 mod commands;
 mod engine_replies;
+mod hold;
 mod limits;
 mod outside_agents;
 mod races;
 mod redo;
+mod side;
 mod title;
 
 /// How long a test waits for an agent to get somewhere. Some turns wait seconds on purpose,
@@ -173,6 +175,11 @@ while IFS= read -r line; do
       ;;
     *interrupt*)
       report error_during_execution true
+      ;;
+    *'"please-hang'*)
+      # Writing its reply until the test stops it. Only when the message starts with it, not when
+      # a side question quotes it.
+      echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Halfway through"}},"parent_tool_use_id":null}'
       ;;
     *please-spend-*)
       # A turn that costs that many cents.
@@ -5654,6 +5661,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 stacked_on: None,
                 restack: stack::Owed::default(),
                 parent_id: None,
+                side_of: None,
                 forked_from: None,
                 session_fork: None,
                 last_message: None,
@@ -5666,6 +5674,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 title: id.into(),
                 named_by_user: false,
                 pinned: false,
+                on_hold: None,
                 branch: format!("vixen/{id}"),
                 worktree: test.root.join(id),
                 base_branch: "main".into(),
@@ -5694,6 +5703,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
             transcript,
             savings: super::savings::Savings::default(),
             claude_total: None,
+            background: None,
         };
         std::fs::write(data.join("agents").join(format!("{id}.json")), serde_json::to_string(&saved).unwrap()).unwrap();
     };
@@ -8002,7 +8012,9 @@ async fn a_long_code_file_read_whole_comes_back_as_its_outline_and_any_part_of_i
     assert!(ask(&token, "Read", json!({"file_path": "hidden.rs"})).await.contains("One more line"), "a file left out of the map is read as it is");
 
     let printed = ask(&token, "Bash", json!({"command": "cat big.rs"})).await;
-    assert!(printed.contains("One more line") && printed.contains("code_outline on big.rs"), "the output is all there, with a hint");
+    assert!(printed.contains("One more line") && printed.contains("Those lines have step_0, step_1,"), "the output is all there, with a hint");
+    let ranges = ask(&token, "Bash", json!({"command": "sed -n 1,190p big.rs; sed -n 200,390p big.rs"})).await;
+    assert!(ranges.len() > 12_000 && !ranges.contains("[Vixen:"), "nor does it nag about lines asked for precisely: {}", ranges.len());
     assert!(!ask(&token, "Bash", json!({"command": "cat hidden.rs"})).await.contains("[Vixen:"));
     assert!(!ask(&token, "Bash", json!({"command": "head -5 big.rs"})).await.contains("[Vixen:"), "a few lines are fine");
 

@@ -490,12 +490,12 @@ test('the + menu turns on Lead and Start after as chips that turn them off again
     expect((await page.calls('create_agent'))[0]).toMatchObject({ lead: false, after: 'ready' });
 });
 
-test('an open agent’s bar holds only the context, the model and send until its mode is changed', async () => {
+test('an open agent’s bar holds only the side question, the context, the model and send until its mode is changed', async () => {
     const page = await open({}, { width: 1000, height: 700 });
     await openTask(page, 'ready');
     await page.waitFor(`document.querySelector('#agent-composer')`);
     const controls = await page.eval<number>(`document.querySelectorAll('#agent-composer .composer-bar :is(button, .dropdown)').length`);
-    expect(controls, 'the context meter, the model picker and send').toBe(5);
+    expect(controls, 'the side question, the context meter, the model picker and send').toBe(6);
     await page.click('#model-slot [data-agent-model-menu]');
     await page.click('[data-agent-permission="default"]');
     await page.waitFor(`document.querySelector('#agent-composer .mode-chip')?.innerText.includes('Ask first')`, 'the mode chip');
@@ -3452,6 +3452,8 @@ test('the title of a task opens a menu to rename it, name it again, pin it and c
         'Find in Conversation…',
         'New Agent on main',
         'Pin',
+        'Put on Hold',
+        'Snooze…',
         'Mark Unread',
         'Rename…',
         'Regenerate Title',
@@ -3487,6 +3489,81 @@ test('the title of a task opens a menu to rename it, name it again, pin it and c
     await page.click('.crumb-menu');
     await page.clickText('.context-item', 'New Agent on main');
     await page.waitFor(`document.querySelector('#new-task-heading')`, 'a new task');
+});
+
+test('a task is put on hold and snoozed from its menus, ⌘K and the keyboard, and comes back', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    const held = '.task-group-held .task-card[data-agent="ready"]';
+
+    // The open task goes to a group of its own, which shows it while it's open.
+    await page.click('.crumb-menu');
+    await page.clickText('.context-item', 'Put on Hold');
+    await page.waitFor(`document.querySelector('${held}')?.innerText.includes('On hold')`, 'the task on hold');
+    expect(await page.text('.status-line')).toContain('On hold until you bring it back.');
+    expect(await page.clipped('#agent-main')).toEqual([]);
+    await page.click('.status-line [data-action="bring-back"]');
+    await page.waitFor(`!document.querySelector('.task-group-held') && !document.querySelector('.status-line')`, 'the task to be back');
+
+    // Snooze offers its times where the menu was.
+    await page.click('.crumb-menu');
+    await page.clickText('.context-item', 'Snooze…');
+    await page.waitFor(`document.querySelector('.context-item')?.innerText.includes('In 1 Hour')`, 'the times');
+    expect(await page.clipped('.context-menu')).toEqual([]);
+    await page.clickText('.context-item', 'Tomorrow Morning');
+    await page.waitFor(`document.querySelector('${held} .card-status')?.innerText.includes('Tomorrow')`, 'when it comes back');
+    expect(await page.text('.status-line')).toContain('Snoozed until tomorrow');
+    await page.click('.crumb-menu');
+    expect(await menuLabels(page)).toContain('Bring Back');
+    expect(await menuLabels(page)).not.toContain('Snooze…');
+    await page.press('Escape');
+
+    // The same keys bring it back and put it on hold.
+    await page.press('h', { meta: true, shift: true });
+    await page.waitFor(`!document.querySelector('.task-group-held')`, 'the keys to bring it back');
+    await page.press('h', { meta: true, shift: true });
+    await page.waitFor(`document.querySelector('${held}')`, 'the keys to put it on hold');
+
+    // With no task open, the group is closed until it's opened.
+    await page.press('n', { meta: true });
+    await page.waitFor(`document.querySelector('.task-group-held') && !document.querySelector('${held}')`, 'the closed group');
+    await page.click('[data-toggle-group="held"]');
+    await page.click(held);
+    await page.press('k', { meta: true });
+    await page.type('bring back');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Bring back')`, '⌘K to offer it');
+    await page.press('Enter');
+    await page.waitFor(`!document.querySelector('.task-group-held')`, '⌘K to bring it back');
+    await page.press('k', { meta: true });
+    await page.type('snooze monday');
+    await page.press('Enter');
+
+    const calls = await page.calls('hold_agent');
+    expect(calls.map((call) => [call.id, !!call.until])).toEqual([
+        ['ready', false],
+        ['ready', true],
+        ['ready', false],
+        ['ready', true],
+    ]);
+    expect((await page.calls('bring_back_agent')).length).toBe(3);
+});
+
+test('a working task can’t be put on hold, and a worker says it is on hold with its lead', async () => {
+    const busy = agent({ id: 'busy', project_id: 'shop', title: 'Busy', status: 'working', running: true });
+    const lead = agent({ id: 'lead', project_id: 'shop', title: 'Lead', role: 'lead', on_hold: { at: '2026-12-15T09:00:00+01:00', until: null } });
+    const worker = agent({ id: 'worker', project_id: 'shop', title: 'Worker', role: 'worker', parent_id: 'lead' });
+    const page = await open({ agents: [busy, lead, worker], transcripts: { busy: [], lead: [], worker: [] } });
+    await openTask(page, 'busy');
+    await page.click('.crumb-menu');
+    const disabled = `[...document.querySelectorAll('.context-item:disabled')].map((item) => item.innerText.trim())`;
+    expect(await page.eval<string[]>(disabled)).toEqual(expect.arrayContaining(['Snooze…']));
+    await page.press('Escape');
+
+    await page.click('[data-toggle-group="held"]');
+    await page.click('.task-card[data-agent="worker"]');
+    await page.waitFor(`document.querySelector('.status-line')?.innerText.includes('On hold')`, 'the worker to say so');
+    await page.emit('agent-changed', { ...lead, on_hold: null });
+    await page.waitFor(`!document.querySelector('.status-line')`, 'it to be back with its lead');
 });
 
 test('a task marked unread stays so while it is open, until it is opened again', async () => {
@@ -3926,7 +4003,7 @@ function kept(id: string, side: 'before' | 'after', page: string, image: string)
     return { kind: 'tool', id, name: 'browser_screenshot', summary: `${page}, ${side}`, input: {}, output: 'Taken', is_error: false, image, compared: { side, page } };
 }
 
-test('before and after pictures show side by side, each labelled, with what changed outlined, or under a slider', async () => {
+test('before and after pictures lie under a slider, each named only while it shows', async () => {
     const restyled = agent({ id: 'restyled', project_id: 'shop', title: 'Restyle the checkout', status: 'idle' });
     const transcript = [{ kind: 'user', text: 'Restyle the checkout.' } satisfies Entry, kept('t1', 'before', 'Checkout', '/compare-before.jpg')];
     const page = await open({ agents: [restyled], transcripts: { restyled: transcript } });
@@ -3934,22 +4011,12 @@ test('before and after pictures show side by side, each labelled, with what chan
     await page.waitFor(`document.querySelector('.side-panel [data-agent-view="compare"]')`, 'the row in the panel');
     await page.click('#view-tabs [data-agent-view="compare"]');
     expect(await page.text('.compare-head')).toContain('No after picture yet');
-
-    await page.emit('agent-entry', { agent_id: 'restyled', index: 2, entry: kept('t2', 'after', 'checkout', '/compare-after.jpg') });
-    await page.waitFor(`document.querySelectorAll('.compare-pair .compare-after .compare-mark').length > 0`, 'what changed to be outlined');
-    expect(await page.text('.compare-note')).toMatch(/changes? outlined/);
-    for (const side of ['before', 'after']) {
-        const [tag, picture] = [await page.box(`.compare-tag.${side}`), await page.box(`.compare-${side} img`)];
-        expect((await page.text(`.compare-tag.${side}`)).toLowerCase()).toBe(side);
-        expect(tag.y + tag.height, `${side} is named right above its picture`).toBeLessThanOrEqual(picture.y);
-    }
-    const [one, other] = [await page.box('.compare-before'), await page.box('.compare-after')];
-    expect(other.x >= one.x + one.width || other.y >= one.y + one.height, 'neither picture covers the other').toBe(true);
+    await page.waitFor(`document.querySelector('.compare-before img')?.naturalWidth > 0`, 'the only picture');
     await page.click('.compare-before img');
     await page.waitFor(`document.querySelector('.image-preview')`, 'the picture to open large');
     await page.press('Escape');
 
-    await page.click('[data-compare-mode="slider"]');
+    await page.emit('agent-entry', { agent_id: 'restyled', index: 2, entry: kept('t2', 'after', 'checkout', '/compare-after.jpg') });
     await page.waitFor(`[...document.querySelectorAll('.compare-stage img')].filter((image) => image.naturalWidth > 0).length === 2`, 'both pictures');
     expect(await page.text('.compare-stage'), 'named on the pictures here').toMatch(/Before\s+After/);
     const [before, after, stage] = [await page.box('.compare-before img'), await page.box('.compare-after img'), await page.box('.compare-stage')];
@@ -3961,6 +4028,24 @@ test('before and after pictures show side by side, each labelled, with what chan
         return (line.x + line.width / 2 - before.x) / before.width;
     };
     expect(await split()).toBeCloseTo(0.5, 2);
+    // Which names are on top: the range over the pictures takes the pointer, so look under it.
+    const named = () =>
+        page.eval<string[]>(`[...document.querySelectorAll('.compare-tag')].filter((tag) => {
+            const { x, y, width, height } = tag.getBoundingClientRect();
+            return document.elementsFromPoint(x + width / 2, y + height / 2).find((element) => element.closest('figure')) === tag;
+        }).map((tag) => tag.textContent)`);
+    expect(await named()).toEqual(['Before', 'After']);
+    await page.click('.compare-range');
+    for (const [key, shown] of [
+        ['Home', 'After'],
+        ['End', 'Before'],
+    ] as const) {
+        await page.press(key);
+        expect(await named(), `only ${shown} shows, and is named`).toEqual([shown]);
+        const handle = await page.box('.compare-handle');
+        expect(handle.x, 'the handle stays whole on the left').toBeGreaterThanOrEqual(before.x);
+        expect(handle.x + handle.width, 'and on the right').toBeLessThanOrEqual(before.x + before.width);
+    }
     // Pressing on the pictures brings the line to the pointer, and dragging takes it along.
     const y = Math.max(before.y, 0) + 150;
     const at = (share: number) => ({ x: before.x + before.width * share, y, button: 'left', clickCount: 1 });
@@ -5286,4 +5371,126 @@ test('⌘K finds settings too, after the tasks, and opens the one picked', async
     await page.waitFor(`${litRow} === 'Appearance'`, 'the row');
     expect(await page.visible('#view-settings')).toBe(true);
     expect(await page.visible('#palette')).toBe(false);
+});
+
+/** Type in the open task's message box and send it. */
+async function sendInTask(page: Page, text: string): Promise<void> {
+    await page.click('#agent-input');
+    await page.type(text);
+    await page.press('Enter');
+}
+
+const working = () => agent({ id: 'busy', project_id: 'shop', title: 'Build the checkout', status: 'working', running: true, cost_usd: 0.4, base_commit: 'abc' });
+
+test('/btw asks beside a working task, takes a follow-up, and Escape hides it without stopping either', async () => {
+    const page = await open({ agents: [working()], transcripts: { busy: [{ kind: 'user', text: 'Build the checkout', images: [] }] } }, { width: 1000, height: 700 });
+    await openTask(page, 'busy');
+    await sendInTask(page, '/btw Why two tables?');
+    await page.waitFor(`document.querySelector('#side-body .bubble')?.textContent === 'Why two tables?'`, 'the question in the overlay');
+    expect(await page.calls('ask_side')).toEqual([{ id: 'busy', question: 'Why two tables?' }]);
+    expect(await page.eval<string>(`document.querySelector('#agent-input').value`)).toBe('');
+    expect(await page.text('#agent-body'), 'the task’s own conversation is left alone').not.toContain('Why two tables?');
+    expect(await page.eval<number>(`document.querySelectorAll('.task-card').length`), 'it isn’t in the task list').toBe(1);
+
+    await page.eval(`(() => {
+        const side = { ...${JSON.stringify(agent({ id: 'side-busy', project_id: 'shop', side_of: 'busy', looking: true, cost_usd: 0.05 }))} };
+        window.vixenFake.emit('agent-entry', { agent_id: 'side-busy', index: 1, entry: { kind: 'assistant', text: 'One holds **orders**.' } });
+        window.vixenFake.emit('agent-changed', side);
+    })()`);
+    await page.waitFor(`document.querySelector('#side-body .markdown strong')?.textContent === 'orders'`, 'the answer');
+    expect(await page.text('#side-head')).toContain('$0.05');
+    expect(await page.text('.side-panel'), 'the task’s cost counts it').toContain('$0.45');
+    expect(await page.clipped('#side-chat')).toEqual([]);
+
+    await page.click('#side-input');
+    await page.type('And the other?');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelectorAll('#side-body .bubble').length === 2`, 'the follow-up in the same conversation');
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('#side-chat').hidden`, 'the overlay to hide');
+    expect(await page.eval<string>(`document.activeElement.id`)).toBe('agent-input');
+    expect(await page.calls('stop_agent')).toEqual([]);
+    expect(await page.calls('send_to_agent'), 'the task heard nothing').toEqual([]);
+
+    await sendInTask(page, '/btw ');
+    await page.waitFor(`document.querySelectorAll('#side-body .bubble').length === 2`, 'the same conversation again');
+    expect(await page.calls('ask_side')).toHaveLength(2);
+});
+
+test('the side question button opens it empty, marks an answer that came while hidden, and hides it', async () => {
+    const page = await open({ agents: [working()], transcripts: { busy: [] } });
+    await openTask(page, 'busy');
+    await page.click('[data-action="side"]');
+    await page.waitFor(`document.activeElement?.id === 'side-input'`, 'the box to take the keyboard');
+    expect(await page.text('#side-body')).toContain('never interrupts');
+    await page.type('Is it tested?');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('#side-status .spinner')`, 'the agent to look into it');
+    await page.click('[data-action="side"]');
+    expect(await page.visible('#side-chat')).toBe(false);
+    await page.eval(`window.vixenFake.emit('agent-changed', ${JSON.stringify(agent({ id: 'side-busy', project_id: 'shop', side_of: 'busy', unseen: true }))})`);
+    await page.waitFor(`document.querySelector('.side-dot') && document.querySelector('.task-card .side-hint')`, 'the marks');
+});
+
+test('a side question that needs approval can be allowed in the overlay', async () => {
+    const side = agent({ id: 'aside', project_id: 'shop', side_of: 'busy', status: 'needs_you' });
+    const asks: Entry = { kind: 'permission', request_id: 'r1', tool_name: 'WebFetch', summary: '', input: { url: 'https://example.com' }, decision: null };
+    const page = await open({ agents: [working(), side], transcripts: { busy: [], aside: [asks] } });
+    expect(await page.eval<number>(`document.querySelectorAll('.task-card').length`)).toBe(1);
+    await openTask(page, 'busy');
+    await page.click('[data-action="side"]');
+    await page.click('[data-side-permission="r1"][data-allow="true"]');
+    await page.waitFor(`window.vixenFake.callsOf('answer_permission').length === 1`, 'the answer to go');
+    expect((await page.calls('answer_permission'))[0]).toEqual({ id: 'aside', requestId: 'r1', allow: true });
+});
+
+test('Keep as Task moves the side conversation to the task list and opens it with its history', async () => {
+    const page = await open({ agents: [working()], transcripts: { busy: [] } });
+    await openTask(page, 'busy');
+    await sendInTask(page, '/btw Why two tables?');
+    await page.click('[data-side="keep"]');
+    await page.waitFor(`document.querySelector('.task-card.selected')?.dataset.agent === 'side-busy'`, 'the kept task to open');
+    await page.waitFor(`document.querySelector('#agent-body .bubble')?.textContent === 'Why two tables?'`, 'its history');
+    expect(await page.visible('#side-chat')).toBe(false);
+    expect(await page.eval<number>(`document.querySelectorAll('.task-card').length`)).toBe(2);
+});
+
+test('a side question that can’t go is put back in its box', async () => {
+    const page = await open({ agents: [working()], transcripts: { busy: [] } });
+    await openTask(page, 'busy');
+    await page.eval(`window.vixenFake.refuse('ask_side', 'Claude Code isn’t signed in.')`);
+    await sendInTask(page, '/btw Why two tables?');
+    await page.waitFor(`document.querySelector('#side-input')?.value === 'Why two tables?'`, 'the question back in the box');
+    await page.waitFor(`document.querySelector('.toast.error')`, 'why it didn’t go');
+    expect(await page.eval<number>(`document.querySelectorAll('#side-body .bubble').length`)).toBe(0);
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+});
+
+test('a second question typed while the first is on its way waits in the box', async () => {
+    const page = await open({ agents: [working()], transcripts: { busy: [] } });
+    await openTask(page, 'busy');
+    await page.eval(`window.vixenFake.hold('ask_side')`);
+    await sendInTask(page, '/btw Why two tables?');
+    await page.waitFor(`document.querySelector('#side-body .bubble')`, 'the question on its way');
+    await page.click('#side-input');
+    await page.type('And the other?');
+    await page.press('Enter');
+    expect(await page.eval<string>(`document.querySelector('#side-input').value`)).toBe('And the other?');
+    expect(await page.calls('ask_side')).toHaveLength(1);
+    await page.eval(`window.vixenFake.release('ask_side')`);
+    await page.waitFor(`document.querySelector('#side-head [data-side="keep"]')`, 'the conversation to open');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelectorAll('#side-body .bubble').length === 2`, 'the second question');
+});
+
+test('archiving the task closes the overlay and lists its side conversation as a task', async () => {
+    const side = agent({ id: 'aside', project_id: 'shop', title: 'Why two tables?', side_of: 'busy' });
+    const page = await open({ agents: [working(), side], transcripts: { busy: [], aside: [] } });
+    await openTask(page, 'busy');
+    await page.click('[data-action="side"]');
+    await page.waitFor(`document.querySelector('#side-head [data-side="keep"]')`, 'the overlay');
+    await page.eval(`window.vixenFake.emit('agent-changed', ${JSON.stringify({ ...side, side_of: null })})`);
+    await page.waitFor(`document.querySelector('#side-chat').hidden`, 'the overlay to close');
+    await openTask(page, 'aside');
+    expect(await page.text('.crumb-title')).toBe('Why two tables?');
 });

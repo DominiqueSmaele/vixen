@@ -10,11 +10,13 @@ import { diffTableHtml, drawsSideBySide, shownDiff, toggleWhitespace, whitespace
 import { look } from './look.ts';
 import { closeFile, drawFile, fileIsOpen, forgetMissingFiles, installFiles, linkFiles, readFile } from './files.ts';
 import { Archive } from './archive-logic.ts';
+import * as Hold from './hold-logic.ts';
 import { closeFind, openFind, refreshFind } from './find.ts';
 import * as Title from './title-logic.ts';
 import { envEditorNote } from './env-logic.ts';
 import { $, appendLog, call, closest, copyText, escapeHtml, invoke, listen, need, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.ts';
 import { closePalette, openPalette } from './palette.ts';
+import { type Item, Palette } from './palette-logic.ts';
 import { scheduleFromComposer } from './schedules.ts';
 import { selectMenuHtml } from './select-menu.ts';
 import * as Shortcuts from './shortcuts-logic.ts';
@@ -50,7 +52,21 @@ import { providerIcon } from './provider-icons.ts';
 import { clearTerminal, focusTerminal, mountTerminal } from './terminal.ts';
 import { openCodeGraph } from './graph.ts';
 import { closeCommandMenu, commandMenuHtml, commandMenuKey, type CommandsFor, reopenCommandMenu, updateCommandMenu } from './commands.ts';
-import { ownAction } from './commands-logic.ts';
+import { ownAction, sideQuestion } from './commands-logic.ts';
+import {
+    escapeSide,
+    markSideSeen,
+    openSide,
+    renderSide,
+    sideButtonHtml,
+    sideChanged,
+    sideEntryCame,
+    sideHint,
+    sideRemoved,
+    takeSides,
+    toggleSide,
+    withSideSpending,
+} from './side.ts';
 import { accountName } from './claude-accounts-logic.ts';
 import { claudeAccounts, movingTo, openAccountMenu } from './claude-accounts.ts';
 
@@ -103,7 +119,7 @@ type AgentState = {
     terminalOpen: boolean;
     /** The terminal opens below the conversation, from the Settings page. */
     terminalBelow: boolean;
-    groupsOpen: { working: boolean; settled: boolean; archived: boolean; projects: boolean };
+    groupsOpen: { working: boolean; settled: boolean; held: boolean; archived: boolean; projects: boolean };
     modelGroups: ChoiceGroup[];
     defaultModel: string;
     modelChoice: string | null;
@@ -165,10 +181,11 @@ const agentState: AgentState = {
     panelOpen: localStorage.getItem('vixen.panel') !== 'closed',
     terminalOpen: localStorage.getItem('vixen.terminal') === 'open',
     terminalBelow: false,
-    /** Which of the sidebar's pinned groups are open: Working and Projects are unless closed, Settled and Archived aren't unless opened. */
+    /** Which of the sidebar's pinned groups are open: Working and Projects are unless closed, Settled, On hold and Archived aren't unless opened. */
     groupsOpen: {
         working: localStorage.getItem('vixen.working') !== 'closed',
         settled: localStorage.getItem('vixen.settled') === 'open',
+        held: localStorage.getItem('vixen.held') === 'open',
         archived: localStorage.getItem('vixen.archived') === 'open',
         projects: localStorage.getItem('vixen.projects') !== 'closed',
     },
@@ -295,6 +312,7 @@ const agentIcons = {
     review: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5M8.5 11l1.8 1.8 3.4-3.6"/></svg>',
     pin: '<svg viewBox="0 0 24 24"><path d="M9 3h6l-1 7 4 4H6l4-4ZM12 14v7"/></svg>',
     corner: '<svg viewBox="0 0 24 24"><path d="M7 4v8a4 4 0 0 0 4 4h7m-3-3 3 3-3 3"/></svg>',
+    pause: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M10 9v6M14 9v6"/></svg>',
     clock: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
     coin: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M14.5 9.5c-.5-1-1.4-1.5-2.5-1.5-1.5 0-2.5.8-2.5 2s1 1.6 2.5 2 2.5.8 2.5 2-1 2-2.5 2c-1.1 0-2-.5-2.5-1.5M12 6.5V8M12 16v1.5"/></svg>',
     tools: toolIcons,
@@ -342,6 +360,8 @@ function removingHtml(archived: boolean): string {
 
 function cardStatus(agent: AgentView): string {
     if (agentState.removing.has(agent.id)) return removingHtml(false);
+    if (agent.on_hold)
+        return `<span class="card-status" title="${escapeHtml(Hold.holdLine(agent.on_hold))}">${agentIcons.pause} ${escapeHtml(Hold.holdLabel(agent.on_hold))}</span>`;
     if (agent.status === 'needs_you') return `<span class="card-status attention">${agentIcons.alert} Needs you</span>`;
     if (agent.status === 'failed') return `<span class="card-status error">${agentIcons.alert} Failed</span>`;
     if (agent.status === 'preparing') return '<span class="card-status busy"><span class="spinner"></span> Setting up</span>';
@@ -363,6 +383,7 @@ function taskCard(agent: AgentView): string {
                 ${role ? `<span class="role-tag role-${escapeHtml(agent.role)}">${role}</span>` : ''}
                 ${agent.pinned ? `<span class="pin-hint" title="Pinned">${agentIcons.pin}</span>` : ''}
                 ${overlapHint(agent)}
+                ${sideHint(agent)}
                 ${cardStatus(agent)}
             </span>
             <span class="task-title">${escapeHtml(agent.title)}</span>
@@ -389,6 +410,7 @@ function childCard(agent: AgentView): string {
                 <span class="child-corner">${agentIcons.corner}</span>
                 <span class="task-title">${escapeHtml(agent.title)}</span>
                 ${role ? `<span class="role-tag role-${escapeHtml(agent.role)}">${role}</span>` : ''}
+                ${sideHint(agent)}
                 ${cardStatus(agent)}
             </span>
         </button>`;
@@ -422,9 +444,11 @@ function renderTaskList(): void {
 
     const layout = Agents.sidebarLayout(Agents.sectionFamilies(visible), !!agentState.search.trim(), agentState.selectedAgentId, agentState.groupsOpen);
     list.innerHTML = layout.top.length ? layout.top.map(familyHtml).join('') : '<div class="task-quiet">Nothing needs you right now.</div>';
-    const group = (key: 'working' | 'settled', label: string, icon: string, families: Family[]) => {
+    const group = (key: 'working' | 'settled' | 'held', label: string, icon: string, families: Family[]) => {
         if (families.length === 0) return '';
-        const open = agentState.groupsOpen[key];
+        // The open task stays in sight on hold too, as in the archive.
+        const shown = key === 'held' && families.some(({ agent, children }) => [agent, ...children].some(({ id }) => id === agentState.selectedAgentId));
+        const open = agentState.groupsOpen[key] || shown;
         return `
             <div class="task-group task-group-${key} ${open ? 'open' : ''}">
                 <button class="task-group-head" data-toggle-group="${key}" aria-expanded="${open}">
@@ -434,7 +458,11 @@ function renderTaskList(): void {
                 ${open ? `<div class="task-group-list">${families.map(familyHtml).join('')}</div>` : ''}
             </div>`;
     };
-    groups.innerHTML = group('working', 'Working', agentIcons.bot, layout.working) + group('settled', 'Settled', agentIcons.checkCircle, layout.settled) + lastGroups;
+    groups.innerHTML =
+        group('working', 'Working', agentIcons.bot, layout.working) +
+        group('settled', 'Settled', agentIcons.checkCircle, layout.settled) +
+        group('held', 'On hold', agentIcons.pause, layout.held) +
+        lastGroups;
 }
 
 /** The Archived group: closed unless opened, and open on its own for a search it has hits for. */
@@ -503,6 +531,7 @@ function archivedCard(task: ArchivedTask): string {
 // ---- Main pane -------------------------------------------------------------------
 
 function renderAgentMain(): void {
+    renderSide();
     const place = commentBoxPlace();
     const main = need('#agent-main');
     const agent = selectedAgent();
@@ -616,7 +645,7 @@ function renderComparisons(): void {
             </div>`;
         return;
     }
-    drawComparisons(body, agent.id, list, renderComparisons);
+    drawComparisons(body, agent.id, list);
     loadImages(body);
 }
 
@@ -722,6 +751,7 @@ function composerHtml(agent: AgentView): string {
             <textarea id="agent-input" rows="1" placeholder="${escapeHtml(placeholder)}" spellcheck="false">${escapeHtml(agentState.drafts[agent.id] ?? '')}</textarea>
             <div class="composer-bar">
                 <div class="composer-actions">
+                    <span id="side-slot">${sideButtonHtml(agent)}</span>
                     <span id="context-slot">${contextMeterHtml(agent)}</span>
                     <span id="permission-slot">${permissionChipHtml(agent)}</span>
                     <span id="model-slot">${modelPickerHtml(agent)}</span>
@@ -774,6 +804,9 @@ function statusLineHtml(agent: AgentView): string {
         const what = agent.role === 'reviewer' ? 'Discarding the review…' : 'Discarding: stopping the agent and removing its worktree and branch…';
         return `<div class="status-line"><span class="spinner"></span> ${what}</div>`;
     }
+    const hold = Hold.heldBy(agent, agentState.agents)?.on_hold;
+    if (hold)
+        return `<div class="status-line">${agentIcons.pause} ${escapeHtml(Hold.holdLine(hold))}<button class="link-button" data-action="bring-back">Bring back</button></div>`;
     const tools = (agentState.transcripts[agent.id] ?? []).filter((entry) => entry.kind === 'tool').length;
     switch (agent.status) {
         case 'preparing':
@@ -804,7 +837,7 @@ function statusLineHtml(agent: AgentView): string {
         case 'failed':
             return `<div class="status-line error">${agentIcons.alert} The agent stopped with an error.<button class="link-button" data-action="continue">Try again</button></div>`;
         default:
-            if (Agents.budgetState(agent)?.reached) {
+            if (Agents.budgetState(withSideSpending(agent))?.reached) {
                 const step = agentState.budgetStep;
                 return `<div class="status-line attention">${agentIcons.coin} Reached its ${escapeHtml(Agents.formatCost(agent.budget_usd))} spending limit.<button class="link-button" data-action="raise-budget">Allow ${escapeHtml(Agents.formatCost(step))} more</button></div>`;
             }
@@ -847,7 +880,7 @@ function sidePanelHtml(agent: AgentView): string {
             ${looking ? '' : worktreeRowsHtml(agent, finish, totals)}
             <div class="panel-row static" title="${escapeHtml(agentModelLabel(agent))}">${agentIcons.bot}<span>Model</span><span class="panel-value panel-model">${escapeHtml(agentModelLabel(agent))}</span></div>
             ${accountRowHtml(agent)}
-            ${agent.cost_usd > 0 || agent.budget_usd ? `<div class="panel-row static">${agentIcons.coin}<span>Cost</span><span class="panel-value">${escapeHtml(Agents.budgetState(agent)?.label ?? Agents.formatCost(agent.cost_usd))}</span></div>` : ''}
+            ${withSideSpending(agent).cost_usd > 0 || agent.budget_usd ? `<div class="panel-row static">${agentIcons.coin}<span>Cost</span><span class="panel-value">${escapeHtml(Agents.budgetState(withSideSpending(agent))?.label ?? Agents.formatCost(withSideSpending(agent).cost_usd))}</span></div>` : ''}
             ${Agents.tokenTotal(agent.tokens) > 0 ? `<div class="panel-row static" title="${escapeHtml(Agents.tokenBreakdown(agent.tokens))}">${agentIcons.tokens}<span>Tokens</span><span class="panel-value">${escapeHtml(Agents.formatTokens(Agents.tokenTotal(agent.tokens)))}</span></div>` : ''}
             ${savedRowHtml(agent)}
         </div>`;
@@ -2780,6 +2813,7 @@ function showNewTask(projectId?: string | null): void {
 let keptUnread: string | null = null;
 
 function markSeenIfLooking(): void {
+    markSideSeen();
     const agent = selectedAgent();
     if (agent?.unseen && agent.id !== keptUnread && state.view === 'agents' && document.hasFocus()) {
         agent.unseen = false;
@@ -2898,6 +2932,46 @@ function togglePin(agent: AgentView): void {
     call('pin_agent', { id: agent.id, pinned: !agent.pinned }).catch(() => {});
 }
 
+/** Whether a task can be put on hold now: it leads its team, all of it between turns, and Vixen isn't finishing it. */
+function canHoldNow(agent: AgentView): boolean {
+    const team = new Set(Agents.goingWith(agentState.agents, agent.id));
+    return !agent.parent_id && !once.has(finishKey(agent.id)) && Hold.canHold(agentState.agents.filter((other) => team.has(other.id)));
+}
+
+/** Put a task on hold until the user brings it back, or until a time. */
+async function holdAgent(agent: AgentView, until: Date | null): Promise<void> {
+    const warning = await call<string | null>('hold_agent', { id: agent.id, until: until?.toISOString() ?? null });
+    toast(warning ?? (until ? `Snoozed until ${Hold.returnTime(until)}` : 'On hold'));
+}
+
+async function bringBack(agent: AgentView): Promise<void> {
+    await call('bring_back_agent', { id: agent.id });
+    // The open task's app starts again, when it starts by itself.
+    if (agentState.selectedAgentId === agent.id) void call('agent_opened', { id: agent.id });
+}
+
+/** Put a task on hold, or bring back one that is. */
+function toggleHold(agent: AgentView): void {
+    (Hold.heldBy(agent, agentState.agents) ? bringBack(agent) : holdAgent(agent, null)).catch(() => {});
+}
+
+/** The times to snooze a task until. */
+function snoozeItems(agent: AgentView): MenuEntry[] {
+    return Hold.snoozeChoices().map(({ label, until }) => ({ label, shortcut: Hold.returnTime(until), run: () => holdAgent(agent, until) }));
+}
+
+/** What ⌘K offers to do with the open task: put it on hold, snooze it, or bring it back. */
+function holdPaletteItems(): Item[] {
+    const agent = state.view === 'agents' ? selectedAgent() : null;
+    return agent ? Palette.holdItems(agent.id, !!Hold.heldBy(agent, agentState.agents), canHoldNow(agent), currentShortcuts()['hold-task']) : [];
+}
+
+/** Put the task ⌘K was about on hold, or bring it back. */
+function holdFromPalette(id: string, until: Date | null | 'back'): void {
+    const agent = agentState.agents.find((candidate) => candidate.id === id);
+    if (agent) (until === 'back' ? bringBack(agent) : holdAgent(agent, until)).catch(() => {});
+}
+
 /** Search the open task's conversation, going back to it from its changes first. */
 function findInConversation(): void {
     const id = agentState.selectedAgentId;
@@ -2994,12 +3068,20 @@ function runOwnCommand(box: HTMLTextAreaElement): boolean {
         reopenCommandMenu(box, commandsFor());
         return true;
     }
+    const task = selectedAgent();
+    if (action === 'side' && !task) {
+        toast('Start the task first, then ask beside it.', 'error');
+        return true;
+    }
+    const question = sideQuestion(box.value) ?? '';
     closeCommandMenu();
     box.value = '';
     const key = box.form ? composerKey(box.form) : undefined;
     if (key) agentState.drafts[key] = '';
     autosize(box);
-    if (action === 'plan') pickPermission(Agents.togglePlan(permissionOf(selectedAgent()), agentState.defaultPermission)).catch(() => {});
+    if (action === 'side') {
+        if (task) openSide(task, question);
+    } else if (action === 'plan') pickPermission(Agents.togglePlan(permissionOf(selectedAgent()), agentState.defaultPermission)).catch(() => {});
     else if (agentState.openMenu !== 'model') toggleMenu('model');
     return true;
 }
@@ -3469,6 +3551,9 @@ function handleAction(action: string, agent: AgentView | null): void {
         case 'new-task':
             showNewTask();
             break;
+        case 'side':
+            if (agent) toggleSide(agent);
+            break;
         case 'stop':
             if (agent) void call('stop_agent', { id: agent.id });
             break;
@@ -3486,6 +3571,9 @@ function handleAction(action: string, agent: AgentView | null): void {
             break;
         case 'discard':
             discardAgent().catch(() => {});
+            break;
+        case 'bring-back':
+            if (agent) bringBack(agent).catch(() => {});
             break;
         case 'archive':
             archiveAgent().catch(() => {});
@@ -3622,7 +3710,7 @@ function bindAgentEvents(): void {
         }
         const toggle = closest(event, '[data-toggle-group]');
         const key = toggle?.dataset.toggleGroup;
-        if (key === 'working' || key === 'settled' || key === 'archived' || key === 'projects') {
+        if (key === 'working' || key === 'settled' || key === 'held' || key === 'archived' || key === 'projects') {
             agentState.groupsOpen[key] = !agentState.groupsOpen[key];
             localStorage.setItem(`vixen.${key}`, agentState.groupsOpen[key] ? 'open' : 'closed');
             renderTaskList();
@@ -4019,6 +4107,10 @@ function bindAgentEvents(): void {
                 if (!agent) return;
                 togglePin(agent);
                 break;
+            case 'hold-task':
+                if (!agent) return;
+                if (!event.repeat) toggleHold(agent);
+                break;
             case 'shortcuts':
                 showShortcuts();
                 break;
@@ -4057,7 +4149,7 @@ function bindAgentEvents(): void {
             agentState.openMenu = null;
             renderPickers();
             $<HTMLTextAreaElement>('#new-agent-input, #agent-input')?.focus();
-        }
+        } else if (event.key === 'Escape') escapeSide(event);
         // ⌘1–⌘9 pick from the open model menu's list.
         const digit = Shortcuts.digitWithCommand(event);
         if (agentState.openMenu === 'model' && digit !== null) {
@@ -4086,12 +4178,24 @@ function bindAgentEvents(): void {
         keepStepTimer();
     });
 
-    // Keep the relative times in the task list fresh.
-    setInterval(renderTaskList, 60_000);
+    // Keep the relative times in the task list fresh, and the day a snoozed task returns.
+    setInterval(() => {
+        renderTaskList();
+        renderStatusLine();
+    }, 60_000);
 }
 
 async function listenToAgents(): Promise<void> {
     await listen<AgentView>('agent-changed', ({ payload }) => {
+        if (sideChanged(payload)) {
+            renderTaskList();
+            // What it spends counts towards its task.
+            if (payload.side_of === agentState.selectedAgentId) {
+                renderSidePanel();
+                renderStatusLine();
+            }
+            return;
+        }
         const previous = agentState.agents.find((agent) => agent.id === payload.id);
         agentState.agents = Agents.upsertById(agentState.agents, payload);
         if (previous?.status !== payload.status) {
@@ -4110,6 +4214,8 @@ async function listenToAgents(): Promise<void> {
             String(previous?.changed_files) !== String(payload.changed_files) ||
             previous?.behind !== payload.behind ||
             Agents.mergeWhenReadyLabel(previous ?? payload) !== Agents.mergeWhenReadyLabel(payload);
+        // Also for another task than the one shown: a worker is on hold with its lead, and says so.
+        if (previous?.on_hold?.at !== payload.on_hold?.at || previous?.on_hold?.until !== payload.on_hold?.until) renderStatusLine();
         if (payload.id !== agentState.selectedAgentId) {
             if (standingMoved) renderSidePanel();
             return;
@@ -4161,6 +4267,7 @@ async function listenToAgents(): Promise<void> {
         }
         agentState.transcripts[payload.agent_id] = Agents.applyEntry(entries, payload.index, payload.entry);
         noteActivity(payload.agent_id, payload.entry);
+        sideEntryCame(payload.agent_id);
         if (payload.agent_id === agentState.selectedAgentId) {
             renderTranscript();
             renderStatusLine();
@@ -4193,6 +4300,7 @@ async function listenToAgents(): Promise<void> {
     });
 
     await listen<AgentRemoved>('agent-removed', ({ payload }) => {
+        sideRemoved(payload.id);
         const removed = agentState.agents.find((agent) => agent.id === payload.id) ?? agentState.archived.find((task) => task.id === payload.id);
         agentState.agents = agentState.agents.filter((agent) => agent.id !== payload.id);
         agentState.archived = Archive.without(agentState.archived, payload.id);
@@ -4219,11 +4327,11 @@ async function initAgents(): Promise<void> {
     agentState.projects = projects;
     agentState.archived = archived;
     agentState.templates = templates;
-    agentState.agents = agents;
+    agentState.agents = takeSides(agents);
     renderAgentsAll();
 
     // Open straight on whatever is waiting for you.
-    const waiting = Agents.firstNeedingAttention(agents);
+    const waiting = Agents.firstNeedingAttention(agentState.agents);
     if (waiting) await selectAgent(waiting.id);
 }
 
@@ -4249,8 +4357,10 @@ async function withAgent(id: string, action: () => unknown): Promise<unknown> {
     return action();
 }
 
-/** How a task is listed: the same items on its card in the sidebar and on its title. */
-function listingItems(agent: AgentView): MenuEntry[] {
+/** How a task is listed: the same items on its card in the sidebar and on its title. Snooze opens its times `at` the same place. */
+function listingItems(agent: AgentView, at: { x: number; y: number }): MenuEntry[] {
+    const held = !!Hold.heldBy(agent, agentState.agents);
+    const holdKeys = agent.id === agentState.selectedAgentId ? currentShortcuts()['hold-task'] : undefined;
     return [
         {
             label: agent.pinned ? 'Unpin' : 'Pin',
@@ -4258,10 +4368,19 @@ function listingItems(agent: AgentView): MenuEntry[] {
             hidden: !!agent.parent_id,
             run: () => togglePin(agent),
         },
+        { label: 'Bring Back', shortcut: holdKeys, hidden: !held, run: () => bringBack(agent) },
+        { label: 'Put on Hold', shortcut: holdKeys, hidden: held || !!agent.parent_id, disabled: !canHoldNow(agent), run: () => holdAgent(agent, null) },
+        { label: 'Snooze…', hidden: held || !!agent.parent_id, disabled: !canHoldNow(agent), run: () => ContextMenu.open(at.x, at.y, snoozeItems(agent)) },
         { label: 'Mark Unread', hidden: agent.unseen, disabled: agent.status !== 'idle' && agent.status !== 'failed', run: () => markUnread(agent) },
         { label: 'Rename…', run: () => renameAgent(agent) },
         { label: 'Regenerate Title', disabled: once.has(retitleKey(agent.id)), run: () => regenerateTitle(agent) },
     ];
+}
+
+/** Under the open task's title, where its menu opens. */
+function titleMenuPlace(): { x: number; y: number } {
+    const box = need('.crumb-menu').getBoundingClientRect();
+    return { x: box.left, y: box.bottom + 4 };
 }
 
 /** What the title of the open task offers, on a click and a right-click alike. */
@@ -4282,7 +4401,7 @@ function titleMenuEntries(): MenuEntry[] {
     if (!agent) return ContextMenu.join([start, copy, archived && archivedItems(archived)]);
     return ContextMenu.join([
         [...start, { label: `New Agent on ${agent.base_branch}`, hidden: scratch || !!agent.parent_id, run: () => newTaskOnBase(agent) }],
-        listingItems(agent),
+        listingItems(agent, titleMenuPlace()),
         copy,
         [{ label: 'Project Settings…', hidden: scratch || !project, run: () => editProjectSettings(agent.project_id) }],
         [
@@ -4294,13 +4413,13 @@ function titleMenuEntries(): MenuEntry[] {
 
 function openTitleMenu(button: HTMLElement | null): void {
     if (!button) return;
-    const box = button.getBoundingClientRect();
-    ContextMenu.open(box.left, box.bottom + 4, titleMenuEntries());
+    const { x, y } = titleMenuPlace();
+    ContextMenu.open(x, y, titleMenuEntries());
 }
 
 ContextMenu.register('.crumb-menu', titleMenuEntries);
 
-ContextMenu.register('.task-card[data-agent]', (card) => {
+ContextMenu.register('.task-card[data-agent]', (card, event) => {
     const agent = agentState.agents.find((candidate) => candidate.id === card.dataset.agent);
     if (!agent) return [];
     const busy = agent.status === 'working' || agent.status === 'needs_you';
@@ -4309,7 +4428,7 @@ ContextMenu.register('.task-card[data-agent]', (card) => {
     return [
         { label: 'Open', hidden: agent.id === agentState.selectedAgentId, run: () => selectAgent(agent.id) },
         ContextMenu.SEPARATOR,
-        ...listingItems(agent),
+        ...listingItems(agent, { x: event.clientX, y: event.clientY }),
         ContextMenu.SEPARATOR,
         ...openInItems((target) => call('open_agent_in', { id: agent.id, target }), !agent.base_commit),
         { label: 'Open Pull Request', hidden: !agent.pull_request, run: () => call('open_url', { url: agent.pull_request }) },
@@ -4471,9 +4590,17 @@ ContextMenu.register('.side-panel .panel-row.static:has(.panel-branch)', () => {
 
 export {
     addProjectAt,
+    agentIcons,
+    answerOnce,
+    autosize,
+    elementFrom,
+    loadTranscript,
+    markdownOf,
     createProjectAt,
     newProject,
     agentState,
+    holdFromPalette,
+    holdPaletteItems,
     initAgents,
     renderSidePanel,
     selectAgent,

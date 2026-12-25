@@ -9,6 +9,7 @@
 //! - Only agents on Claude Code's own sign-in wait; other providers have their own limits.
 //! - Each Claude account has its own limit: one that's used up holds only the tasks on it. The
 //!   user can have a task go on on another one instead (`account_switch.rs`).
+//! - A task on hold doesn't go on: it still waits, and goes on once it's back.
 //! - The limit on how many agents work at once counts here too.
 //! - A task that waits isn't done: it's not checked, reported, or merged on its own.
 
@@ -20,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use super::accounts::Accounts;
 use super::stream::{Event, PlanLimit, Usage};
-use super::{Agent, AgentManager, AgentOptions, ModelChoice, Runtime, Saved, queue};
+use super::{Agent, AgentManager, AgentOptions, ModelChoice, Runtime, Saved, hold, queue};
 use crate::clock::Stamp;
 
 /// How often Vixen looks whether a limit reset. Short, as a Mac that slept through it has to
@@ -177,14 +178,14 @@ impl AgentManager {
         }
         let now = now();
         let due = |agent: &Agent| agent.archived.is_none() && agent.limit_wait.is_some_and(|wait| wait.until <= now && !wait.going_on);
-        let mut ids: Vec<(i64, Stamp, String)> = self
-            .agents
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|saved| due(&saved.agent))
-            .filter_map(|saved| Some((saved.agent.limit_wait?.until, saved.agent.created_at, saved.agent.id.clone())))
-            .collect();
+        let mut ids: Vec<(i64, Stamp, String)> = {
+            let agents = self.agents.lock().unwrap();
+            agents
+                .values()
+                .filter(|saved| due(&saved.agent) && !hold::is_held(&agents, &saved.agent.id))
+                .filter_map(|saved| Some((saved.agent.limit_wait?.until, saved.agent.created_at, saved.agent.id.clone())))
+                .collect()
+        };
         ids.sort();
         for (_, _, id) in ids {
             {

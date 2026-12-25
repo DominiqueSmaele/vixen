@@ -1136,3 +1136,51 @@ async fn a_restored_codex_agent_resumes_its_thread() {
 async fn a_restored_gemini_agent_loads_its_session() {
     comes_back_from_the_archive_in("gemini", gemini(""), "loaded session-1").await;
 }
+
+/// A side conversation beside a working task in `program`: it only reads, and once kept as a
+/// task it gets a worktree with its next message, in the same conversation.
+async fn asks_beside_a_task_in(program: &str, choice: ModelChoice) -> (Fixture, String, String) {
+    let fixture = Fixture::new(&format!("{program}-side"));
+    install(&fixture, program, if program == "codex" { FAKE_CODEX } else { FAKE_GEMINI });
+    let main = fixture.manager.create_with(&fixture.project.id, "please-hang on it", Some(choice), None).unwrap().agent.id;
+    fixture.wait_until(|| methods_sent_to(&fixture, program).iter().any(|method| method == "turn/start" || method == "session/prompt")).await;
+    let before = fixture.manager.transcript(&main).unwrap();
+
+    let side = fixture.manager.ask_side(&main, "please-ask about x").unwrap().agent.id;
+    let view = fixture.wait_for(&side, AgentStatus::Idle).await;
+    assert_eq!(fixture.manager.transcript(&main).unwrap(), before);
+    assert_eq!(fixture.agent(&main).agent.status, AgentStatus::Working);
+    assert!(!kinds(&fixture.manager.transcript(&side).unwrap()).contains(&"permission"), "refused without asking the user");
+    assert!(view.agent.looking && !view.agent.worktree.join("x").exists());
+    assert!(sent_to(&fixture, program).iter().any(|message| message.to_string().contains("Background, not a request")));
+
+    fixture.manager.keep_side(&side).unwrap();
+    fixture.manager.send_from_user(&side, "please-run the listing", &[]).unwrap();
+    fixture.wait_until(|| kinds(&fixture.manager.transcript(&side).unwrap()).iter().filter(|kind| **kind == "turn_ended").count() == 2).await;
+    let kept = fixture.agent(&side).agent;
+    assert!(!kept.looking && kept.worktree.join(".git").exists(), "its own worktree, before it can change anything");
+    (fixture, main, side)
+}
+
+#[tokio::test]
+async fn a_side_conversation_in_codex_runs_in_a_read_only_sandbox_until_its_kept() {
+    let (fixture, _, _) = asks_beside_a_task_in("codex", codex("")).await;
+    let sandboxes: Vec<String> = sent_to_codex(&fixture)
+        .iter()
+        .filter(|message| message["method"] == "turn/start")
+        .map(|message| message["params"]["sandboxPolicy"]["type"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(sandboxes, ["workspaceWrite", "readOnly", "workspaceWrite"]);
+    assert!(sent_to_codex(&fixture).iter().any(|message| message["result"]["decision"] == "decline"));
+    assert!(codex_log(&fixture).contains("resumed thread-1"), "with its history");
+}
+
+#[tokio::test]
+async fn a_side_conversation_in_gemini_is_given_the_tasks_folder_to_read_until_its_kept() {
+    let (fixture, main, _) = asks_beside_a_task_in("gemini", gemini("")).await;
+    let log = log_of(&fixture, "gemini");
+    let given = format!("--include-directories {}", fixture.agent(&main).agent.worktree.display());
+    assert_eq!(log.matches(&given).count(), 1, "only while it's a side conversation: {log}");
+    assert_eq!(gemini_answer(&fixture)["result"]["outcome"]["optionId"], "cancel");
+    assert!(log.contains("loaded session-1"), "with its history");
+}

@@ -20,6 +20,7 @@ export type Action =
     | 'find-task'
     | 'find-in-task'
     | 'pin-task'
+    | 'hold-task'
     | 'plan-mode'
     | 'shortcuts';
 
@@ -40,6 +41,7 @@ export const SHORTCUTS: { action: Action; keys: string; label: string }[] = [
     { action: 'find-task', keys: '⌘F', label: 'Search tasks (in Mail, Webhooks and Settings: search them)' },
     { action: 'find-in-task', keys: '⇧⌘F', label: 'Find in the conversation' },
     { action: 'pin-task', keys: '⇧⌘P', label: 'Pin or unpin the task' },
+    { action: 'hold-task', keys: '⇧⌘H', label: 'Put the task on hold, or bring it back' },
     { action: 'previous-task', keys: '⌥⌘↑', label: 'Previous task' },
     { action: 'next-task', keys: '⌥⌘↓', label: 'Next task' },
     { action: 'stop', keys: '⌘.', label: 'Stop the agent' },

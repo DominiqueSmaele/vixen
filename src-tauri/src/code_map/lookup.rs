@@ -7,7 +7,7 @@ use super::links::{self, Callables, Uses};
 use super::{Content, IndexedFile, Snapshot};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// The most folders a map lists before it asks to narrow down.
@@ -32,10 +32,12 @@ const MAX_DEFINITION: usize = 8_000;
 const MAX_SHOWN: usize = 3;
 /// The most definitions listed that are only named alike, next to one that is shown.
 const MAX_ALIKE: usize = 5;
+/// The same for each of several names: they were asked for by name, so those are what counts.
+const FEW_ALIKE: usize = 2;
 /// The most places an answer says use, test or are called by one definition.
 const MAX_PLACES: usize = 8;
 /// The same when it shows more than a few definitions.
-const FEW_PLACES: usize = 4;
+const FEW_PLACES: usize = 3;
 /// The longest an answer looks for what uses its definitions.
 const USES_TIME: Duration = Duration::from_secs(2);
 /// The most lines of comments and attributes shown above a definition.
@@ -51,8 +53,6 @@ const MAX_IMPORTERS: usize = 60;
 /// How an answer to Read starts when it is the file's outline instead of its text. Read's text
 /// starts with a line number, so no file can pass for one.
 pub const OUTLINE_INSTEAD: &str = "This file is long, so here is its outline from the code map instead of its text.";
-/// Programs that print the files they're given.
-const FILE_PRINTERS: &[&str] = &["cat", "sed", "head", "tail", "awk", "nl", "bat"];
 /// The files that say what their folder is for.
 const FOLDER_ENTRIES: &[&str] = &["mod.rs", "lib.rs", "main.rs", "index.ts", "index.tsx", "index.js", "__init__.py", "doc.go"];
 
@@ -105,12 +105,14 @@ pub fn map(snapshot: &Snapshot, path: &str) -> Result<String, String> {
             let name = &file.path[prefix.len()..];
             let own = own_definitions(&file.symbols);
             // A file of one class, as PHP and Java have them, is that class: one line says it all.
-            if let ([only], None) = (own.as_slice(), &file.symbols.about) {
+            if let ([only], None) = (own.as_slice(), &file.symbols.about)
+                && !file.symbols.symbols.iter().any(|symbol| symbol.kind == Kind::Test)
+            {
                 out.push_str(&format!("{name}: {} {}{}\n", only.kind.name(), only.name, doc(only)));
                 continue;
             }
             let about = file.symbols.about.as_ref().map(|about| format!(": {about}")).unwrap_or_default();
-            let names = names(&own);
+            let names = names(&own, file.symbols.symbols.iter().filter(|symbol| symbol.kind == Kind::Test).count());
             out.push_str(&format!("{name}{about}{}\n", if names.is_empty() { String::new() } else { format!("\n  {names}") }));
         }
         if here.len() > MAP_FILES {
@@ -166,38 +168,6 @@ pub fn outline_of_code(snapshot: &Snapshot, path: &str) -> Option<String> {
     outline(snapshot, &path).ok()
 }
 
-/// Whether a shell command runs a program that prints files.
-pub fn prints_files(command: &str) -> bool {
-    words(command).any(|word| FILE_PRINTERS.contains(&word))
-}
-
-/// The mapped files a shell command names, in its order. One named from inside a folder, as
-/// after `cd src`, is found by the end of its path, if only one file ends so.
-pub fn files_named<'a>(snapshot: &'a Snapshot, command: &str) -> Vec<&'a str> {
-    let mut named: Vec<&str> = Vec::new();
-    for word in words(command).filter(|word| word.contains('.')) {
-        let path = clean(snapshot, word);
-        let path = path.trim_start_matches("../");
-        if path.is_empty() {
-            continue;
-        }
-        let file = find(snapshot, path).or_else(|| {
-            let ending = format!("/{path}");
-            let mut ending_so = snapshot.files.iter().filter(|file| file.path.ends_with(&ending));
-            ending_so.next().filter(|_| ending_so.next().is_none())
-        });
-        if let Some(file) = file.filter(|file| !file.symbols.symbols.is_empty() && !named.contains(&file.path.as_str())) {
-            named.push(&file.path);
-        }
-    }
-    named
-}
-
-/// A shell command's words, near enough to spot programs and paths in it.
-fn words(command: &str) -> impl Iterator<Item = &str> {
-    command.split(|character: char| character.is_whitespace() || "'\"`;|&()<>".contains(character)).filter(|word| !word.is_empty())
-}
-
 /// Where definitions named like `query` are, best matches first. `Type::method` (or
 /// `Type.method`) looks for `method` inside `Type`.
 pub fn symbols(snapshot: &Snapshot, query: &str, kind: Option<Kind>) -> Result<String, String> {
@@ -226,9 +196,15 @@ fn inside(symbols: &FileSymbols, symbol: &Symbol) -> String {
     outer(symbols, symbol).next().map(|parent| format!(" (in {} {})", parent.kind.name(), parent.name)).unwrap_or_default()
 }
 
-/// The names a search asks for: one, or several between commas.
-fn names_asked(query: &str) -> impl Iterator<Item = &str> {
-    query.split(',').map(str::trim).filter(|name| !name.is_empty())
+/// The names a search asks for: one, or several between commas. A test's title may have commas
+/// of its own.
+fn names_asked<'q>(snapshot: &Snapshot, query: &'q str) -> Vec<&'q str> {
+    let whole = query.trim().to_lowercase();
+    let is_title = |symbol: &Symbol| symbol.kind == Kind::Test && symbol.name.to_lowercase().contains(&whole);
+    if whole.contains(',') && snapshot.files.iter().flat_map(|file| &file.symbols.symbols).any(is_title) {
+        return vec![query.trim()];
+    }
+    query.split(',').map(str::trim).filter(|name| !name.is_empty()).collect()
 }
 
 /// The code of the definitions called what `query` asks for, one name or several between
@@ -236,7 +212,7 @@ fn names_asked(query: &str) -> impl Iterator<Item = &str> {
 /// a name says too little, or its definitions are too long, they're listed as `symbols` does.
 /// Reads the files, so call it off the async runtime.
 pub fn definitions(snapshot: &Snapshot, query: &str, kind: Option<Kind>) -> Result<String, String> {
-    let asked: Vec<&str> = names_asked(query).collect();
+    let asked = names_asked(snapshot, query);
     let picked = match asked.as_slice() {
         [] | [_] => vec![Ok(Picked::of(snapshot, asked.first().copied().unwrap_or_default(), kind)?)],
         // One name that can't be looked up doesn't cost the answer to the others.
@@ -244,14 +220,21 @@ pub fn definitions(snapshot: &Snapshot, query: &str, kind: Option<Kind>) -> Resu
     };
     let root = snapshot.folder.canonicalize().map_err(|e| format!("Couldn't read {}: {e}", snapshot.folder.display()))?;
     let shown: Vec<&Match> = picked.iter().flatten().flat_map(|one| &one.shown).collect();
-    let names: HashSet<&str> = shown.iter().map(|(.., symbol)| symbol.name.as_str()).collect();
+    // Nothing uses a test.
+    let names: HashSet<&str> = shown.iter().filter(|(.., symbol)| symbol.kind != Kind::Test).map(|(.., symbol)| symbol.name.as_str()).collect();
+    let texts = texts(snapshot, &root, &shown);
+    // Each gets as much room as the others, and what a short one leaves over goes to the long.
+    let per_definition = fair_share(sizes(&shown, &texts), MAX_CODE).min(MAX_DEFINITION);
     let mut answer = Answer {
         snapshot,
         uses: Uses::of(snapshot, &root, &names, Instant::now() + USES_TIME),
-        root,
+        texts,
         callables: Callables::of(snapshot),
         places: if shown.len() > MAX_SHOWN { FEW_PLACES } else { MAX_PLACES },
-        shown: Shown::with_room(MAX_CODE, MAX_DEFINITION),
+        alike: if asked.len() > 1 { FEW_ALIKE } else { MAX_ALIKE },
+        described: HashSet::new(),
+        answered: HashSet::new(),
+        shown: Shown::with_room(MAX_CODE, per_definition),
     };
     let answers: Vec<String> = picked
         .into_iter()
@@ -266,6 +249,45 @@ pub fn definitions(snapshot: &Snapshot, query: &str, kind: Option<Kind>) -> Resu
         out.push_str(&format!("Only the first {MAX_NAMES} names were looked up. Ask for the rest separately.\n"));
     }
     Ok(out)
+}
+
+/// The text of each file the definitions `shown` are in; empty for one that can't be read.
+fn texts<'a>(snapshot: &Snapshot, root: &Path, shown: &[&Match<'a>]) -> HashMap<&'a str, String> {
+    let mut texts = HashMap::new();
+    for (_, path, ..) in shown {
+        texts.entry(*path).or_insert_with(|| match super::read_inside(&snapshot.folder, root, path) {
+            Content::Text(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Content::TooBig | Content::Unreadable => String::new(),
+        });
+    }
+    texts
+}
+
+/// How many characters each definition takes to show, up to the most one may: each once,
+/// however often it was asked for.
+fn sizes(shown: &[&Match], texts: &HashMap<&str, String>) -> Vec<usize> {
+    let mut seen = HashSet::new();
+    let new = shown.iter().filter(|(_, path, _, symbol)| seen.insert((*path, symbol.start, symbol.end)));
+    new.map(|(_, path, _, symbol)| {
+        let source: Vec<&str> = texts.get(path).map(|text| text.lines().collect()).unwrap_or_default();
+        numbered(&source, with_whats_above(&source, symbol)).map(|line| line.chars().count()).sum::<usize>().min(MAX_DEFINITION)
+    })
+    .collect()
+}
+
+/// The most room each of `sizes` can get for all of them to fit in `room`: those that need less
+/// leave the rest to the others.
+fn fair_share(mut sizes: Vec<usize>, room: usize) -> usize {
+    sizes.sort_unstable();
+    let (mut left, count) = (room, sizes.len());
+    for (at, size) in sizes.into_iter().enumerate() {
+        let each = left / (count - at);
+        if size > each {
+            return each;
+        }
+        left -= size;
+    }
+    room
 }
 
 /// The code an answer shows so far, and how much it may.
@@ -324,17 +346,24 @@ impl<'a> Picked<'a> {
 /// An answer in the making, for all the names asked for.
 struct Answer<'a> {
     snapshot: &'a Snapshot,
-    root: PathBuf,
+    /// The text of each file it shows code of.
+    texts: HashMap<&'a str, String>,
     uses: Uses<'a>,
     callables: Callables<'a>,
     /// The most places each of its lines of uses and calls names.
     places: usize,
+    /// The most definitions it lists that are only named like one it shows.
+    alike: usize,
+    /// The lines of uses it gave so far. Definitions that share a name share those too.
+    described: HashSet<String>,
+    /// The definitions it showed so far, whole or in part: their file, first and last line.
+    answered: HashSet<(&'a str, u32, u32)>,
     shown: Shown,
 }
 
-impl Answer<'_> {
+impl<'a> Answer<'a> {
     /// The code of the definitions one name finds, or a list of those named like it.
-    fn to(&mut self, picked: &Picked) -> String {
+    fn to(&mut self, picked: &Picked<'a>) -> String {
         if picked.shown.is_empty() {
             let mut list = symbols(self.snapshot, picked.query, picked.kind).unwrap_or_else(|error| error);
             if !picked.others.is_empty() {
@@ -344,28 +373,28 @@ impl Answer<'_> {
         }
         let mut out = String::new();
         for (_, path, symbols, symbol) in &picked.shown {
-            if self.shown.has(path, symbol) {
+            if !self.answered.insert((*path, symbol.start, symbol.end)) || self.shown.has(path, symbol) {
                 out.push_str(&format!("{path}:{} is in the code above.\n", lines(symbol)));
                 continue;
             }
-            let text = match super::read_inside(&self.snapshot.folder, &self.root, path) {
-                Content::Text(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                Content::TooBig | Content::Unreadable => String::new(),
-            };
-            out.push_str(&code_of(path, symbols, symbol, &text, &mut self.shown));
-            if is_where_it_was(symbol, &text) {
-                out.push_str(&self.uses.describe(self.snapshot, path, symbols, symbol, self.places));
-                out.push_str(&self.callables.describe(path, symbols, symbol, &text, self.places));
+            let text = self.texts.get(path).map(String::as_str).unwrap_or_default();
+            out.push_str(&code_of(path, symbols, symbol, text, &mut self.shown));
+            if is_where_it_was(symbol, text) && symbol.kind != Kind::Test {
+                let uses = self.uses.describe(self.snapshot, path, symbols, symbol, self.places);
+                if !uses.contains("(or another of the") || self.described.insert(uses.clone()) {
+                    out.push_str(&uses);
+                }
+                out.push_str(&self.callables.describe(path, symbols, symbol, text, self.places));
             }
         }
         if !picked.others.is_empty() {
             out.push_str("Named alike:\n");
         }
-        for (_, path, symbols, symbol) in picked.others.iter().take(MAX_ALIKE) {
+        for (_, path, symbols, symbol) in picked.others.iter().take(self.alike) {
             out.push_str(&found_line(path, symbols, symbol));
         }
-        if picked.others.len() > MAX_ALIKE {
-            out.push_str(&format!("… and {} more.\n", picked.others.len() - MAX_ALIKE));
+        if picked.others.len() > self.alike {
+            out.push_str(&format!("… and {} more.\n", picked.others.len() - self.alike));
         }
         out
     }
@@ -375,24 +404,37 @@ impl Answer<'_> {
 /// map read it, its lines may be another definition's by now.
 fn is_where_it_was(symbol: &Symbol, text: &str) -> bool {
     let index = |line: u32| usize::try_from(line).unwrap_or(usize::MAX).saturating_sub(1);
-    text.lines().nth(index(symbol.name_line)).is_some_and(|line| line.contains(&symbol.name)) && text.lines().count() > index(symbol.end)
+    text.lines().nth(index(symbol.name_line)).is_some_and(|line| line.split_whitespace().collect::<Vec<_>>().join(" ").contains(&symbol.name))
+        && text.lines().count() > index(symbol.end)
+}
+
+/// Where a definition's code starts and ends in its file's lines, counting from 0, with the
+/// comments and attributes above it.
+fn with_whats_above(source: &[&str], symbol: &Symbol) -> std::ops::Range<usize> {
+    let index = |line: u32| usize::try_from(line).unwrap_or(usize::MAX).saturating_sub(1);
+    let first = index(symbol.start).min(source.len());
+    let above = source[..first].iter().rev().take(MAX_ABOVE).take_while(|line| is_about_the_next(line)).count();
+    first - above..index(symbol.end).saturating_add(1).clamp(first, source.len())
+}
+
+/// Lines of a file as an answer shows them, numbered as Read does.
+fn numbered<'s>(source: &'s [&str], lines: std::ops::Range<usize>) -> impl Iterator<Item = String> + 's {
+    let first = lines.start;
+    source[lines].iter().enumerate().map(move |(at, line)| format!("{:>6}\t{}\n", first + at + 1, languages::shorten(line, MAX_LINE)))
 }
 
 /// One definition's code from its file's `text`, with the comments and attributes above it, as
 /// far as there's room for it.
 pub(super) fn code_of(path: &str, symbols: &FileSymbols, symbol: &Symbol, text: &str, shown: &mut Shown) -> String {
     let source: Vec<&str> = text.lines().collect();
-    let index = |line: u32| usize::try_from(line).unwrap_or(usize::MAX).saturating_sub(1);
-    let (first, end) = (index(symbol.start), index(symbol.end).saturating_add(1));
     if !is_where_it_was(symbol, text) {
         return format!("{}It changed just now. Look it up again for its code.\n", found_line(path, symbols, symbol));
     }
-    let above = source[..first].iter().rev().take(MAX_ABOVE).take_while(|line| is_about_the_next(line)).count();
-    let start = first - above;
+    let first = usize::try_from(symbol.start).unwrap_or(usize::MAX).saturating_sub(1);
+    let std::ops::Range { start, end } = with_whats_above(&source, symbol);
     let room = shown.per_definition.min(shown.room);
     let (mut code, mut used, mut next) = (String::new(), 0, start);
-    for line in &source[start..end] {
-        let line = format!("{:>6}\t{}\n", next + 1, languages::shorten(line, MAX_LINE));
+    for line in numbered(&source, start..end) {
         let chars = line.chars().count();
         if used + chars > room {
             break;
@@ -405,11 +447,17 @@ pub(super) fn code_of(path: &str, symbols: &FileSymbols, symbol: &Symbol, text: 
     if next < end && !members.is_empty() {
         // A long type's start says less than what it consists of.
         let mut out = format!("{}It's too long to show here. It has:\n", found_line(path, symbols, symbol));
+        let mut listed = 0;
         for member in members.iter().take(MAX_FOUND) {
-            out.push_str(&format!("  {} {}{}\n", lines(member), member.signature, doc(member)));
+            let line = format!("  {} {}{}\n", lines(member), member.signature, doc(member));
+            if out.chars().count() + line.chars().count() > room {
+                break;
+            }
+            out.push_str(&line);
+            listed += 1;
         }
-        if members.len() > MAX_FOUND {
-            out.push_str(&format!("  … and {} more. code_outline lists them.\n", members.len() - MAX_FOUND));
+        if members.len() > listed {
+            out.push_str(&format!("  … and {} more. code_outline lists them.\n", members.len() - listed));
         }
         shown.room = shown.room.saturating_sub(out.chars().count());
         return out;
@@ -444,11 +492,19 @@ fn matches<'a>(snapshot: &'a Snapshot, query: &str, kind: Option<Kind>) -> Resul
     if name.is_empty() {
         return Err("Give a name to look for, such as AgentManager or Hub::new.".into());
     }
-    let lower = name.to_lowercase();
+    let (lower, whole) = (name.to_lowercase(), query.trim().to_lowercase());
     let mut found: Vec<(u8, &str, &FileSymbols, &Symbol)> = Vec::new();
     for file in &snapshot.files {
         for symbol in &file.symbols.symbols {
             if kind.is_some_and(|kind| kind != symbol.kind) {
+                continue;
+            }
+            // A title is prose, which may have dots and colons itself.
+            if symbol.kind == Kind::Test {
+                let title = symbol.name.to_lowercase();
+                if title.contains(&whole) {
+                    found.push((if title == whole { 0 } else { 3 }, &file.path, &file.symbols, symbol));
+                }
                 continue;
             }
             if let Some(container) = container.as_deref().filter(|container| !container.is_empty()) {
@@ -472,6 +528,10 @@ fn matches<'a>(snapshot: &'a Snapshot, query: &str, kind: Option<Kind>) -> Resul
             found.push((rank, &file.path, &file.symbols, symbol));
         }
     }
+    // Many titles have a common word in them: a part of one only counts when nothing is named so.
+    if kind.is_none() && found.iter().any(|(.., symbol)| symbol.kind != Kind::Test) {
+        found.retain(|(rank, .., symbol)| symbol.kind != Kind::Test || *rank == 0);
+    }
     found.sort_by(|a, b| (a.0, a.1, a.3.start).cmp(&(b.0, b.1, b.3.start)));
     Ok(found)
 }
@@ -487,7 +547,7 @@ pub fn stands_in_for(snapshot: &Snapshot, tool: &str, path: &str, name: &str, ki
         }
         "code_symbols" => {
             // Only the first name's: a file for each would count reads it may never have needed.
-            let found = names_asked(name).next().and_then(|name| matches(snapshot, name, kind).ok()).unwrap_or_default();
+            let found = names_asked(snapshot, name).first().and_then(|name| matches(snapshot, name, kind).ok()).unwrap_or_default();
             found.iter().find(|(_, _, symbols, _)| !symbols.too_big).map(|(_, path, ..)| vec![(*path).to_string()]).unwrap_or_default()
         }
         _ => Vec::new(),
@@ -520,7 +580,9 @@ pub fn references(snapshot: &Snapshot, name: &str, within: &str) -> Result<Strin
         }
         for found in found.into_iter().take(MAX_REFERENCES - uses.len()) {
             let around = found.inside.and_then(|index| file.symbols.symbols.get(index));
-            let inside = around.map(|symbol| format!(" (in {} {})", symbol.kind.name(), symbol.name)).unwrap_or_default();
+            let inside = around
+                .map(|symbol| format!(" (in {} {})", symbol.kind.name(), if symbol.kind == Kind::Test { links::label(&file.symbols, symbol) } else { symbol.name.clone() }))
+                .unwrap_or_default();
             uses.push((&file.path, found.line, inside, languages::shorten(source[found.text].trim(), MAX_QUOTE)));
         }
     }
@@ -608,7 +670,7 @@ pub(super) fn clean(snapshot: &Snapshot, path: &str) -> String {
     if relative == "." { String::new() } else { relative.to_string() }
 }
 
-fn find<'a>(snapshot: &'a Snapshot, path: &str) -> Option<&'a IndexedFile> {
+pub(super) fn find<'a>(snapshot: &'a Snapshot, path: &str) -> Option<&'a IndexedFile> {
     snapshot.files.binary_search_by(|file| file.path.as_str().cmp(path)).ok().map(|index| &snapshot.files[index])
 }
 
@@ -641,16 +703,16 @@ fn doc(symbol: &Symbol) -> String {
     symbol.doc.as_ref().map(|doc| format!(" // {doc}")).unwrap_or_default()
 }
 
-/// What a file defines at its top, without its modules and `impl`s: types first, then
-/// functions and the rest.
+/// What a file defines at its top, without its modules, `impl`s and tests with a title: types
+/// first, then functions and the rest.
 fn own_definitions(symbols: &FileSymbols) -> Vec<&Symbol> {
-    let mut own: Vec<&Symbol> = symbols.symbols.iter().filter(|symbol| symbol.parent.is_none() && !matches!(symbol.kind, Kind::Module | Kind::Impl)).collect();
+    let mut own: Vec<&Symbol> = symbols.symbols.iter().filter(|symbol| symbol.parent.is_none() && !matches!(symbol.kind, Kind::Module | Kind::Impl | Kind::Test)).collect();
     own.sort_by_key(|symbol| !symbol.kind.is_type());
     own
 }
 
-/// A file's own definitions for a map, by kind and name.
-fn names(own: &[&Symbol]) -> String {
+/// A file's own definitions for a map, by kind and name, and how many `tests` with a title it has.
+fn names(own: &[&Symbol], tests: usize) -> String {
     let mut seen: Vec<&str> = Vec::new();
     let shown: Vec<String> = own
         .iter()
@@ -666,6 +728,9 @@ fn names(own: &[&Symbol]) -> String {
     let mut names = shown.join(", ");
     if more > 0 {
         names.push_str(&format!(" (+{more})"));
+    }
+    if tests > 0 {
+        names.push_str(&format!("{}{tests} {}", if names.is_empty() { "" } else { ", " }, if tests == 1 { "test" } else { "tests" }));
     }
     names
 }

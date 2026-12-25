@@ -22,6 +22,8 @@ const menuState = {
     box: null as HTMLTextAreaElement | null,
     /** Whose commands it shows, as a key of `known`. */
     key: '',
+    /** Whether it's an open task's message box rather than a new one's. */
+    inTask: false,
     index: 0,
     shown: [] as ChatCommand[],
     /** The text the menu was closed on with Escape: it stays closed until that changes. */
@@ -61,6 +63,7 @@ export function updateCommandMenu(box: HTMLTextAreaElement, target: CommandsFor)
     const opened = menuState.box !== box || menuState.key !== key;
     menuState.box = box;
     menuState.key = key;
+    menuState.inTask = target.id !== null;
     menuState.index = 0;
     draw(query);
     // Asked each time it opens, so a skill added meanwhile is there.
@@ -87,7 +90,7 @@ function draw(query: Commands.Query): void {
     const menu = box && menuOf(box);
     if (!box || !menu) return;
     const commands = known.get(key);
-    menuState.shown = Commands.matching(Commands.allCommands(commands ?? []), query).slice(0, MOST_ROWS);
+    menuState.shown = Commands.matching(Commands.allCommands(commands ?? [], menuState.inTask), query).slice(0, MOST_ROWS);
     const rows = menuState.shown.map(
         (command, index) => `
             <button type="button" role="option" id="command-${index}" class="command-option" data-command="${index}" tabindex="-1" title="${escapeHtml(command.description)}">

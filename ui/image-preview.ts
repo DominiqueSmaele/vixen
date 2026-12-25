@@ -2,7 +2,7 @@
 // agent took, and those waiting in the composer. A click anywhere or Escape closes it.
 
 /** The images that open large. */
-const PREVIEWED = '.message-image, .tool-image, .composer-image img, .compare-pair img';
+const PREVIEWED = '.message-image, .tool-image, .composer-image img, .compare-single img';
 
 let preview: HTMLDivElement | null = null;
 

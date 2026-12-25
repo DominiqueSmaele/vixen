@@ -3,13 +3,15 @@
 
 use std::collections::HashMap;
 
-use super::{AgentManager, AgentStatus, Arc, Entry, ModelChoice, Saved, Stamp, limits};
+use super::{AgentManager, AgentStatus, Arc, Entry, ModelChoice, Saved, Stamp, hold, limits};
 
 /// Whether another agent may start working, with `limit` agents at most.
 pub(super) fn room(agents: &HashMap<String, Saved>, limit: Option<usize>) -> bool {
     let Some(limit) = limit else { return true };
     let busy = agents
         .values()
+        // A side question is a quick one: it neither waits for room nor takes any.
+        .filter(|saved| saved.agent.side_of.is_none())
         .filter(|saved| {
             let busy = matches!(saved.agent.status, AgentStatus::Preparing | AgentStatus::Working | AgentStatus::NeedsYou);
             saved.agent.archived.is_none() && (busy || super::limits::is_going_on(&saved.agent))
@@ -39,7 +41,7 @@ impl AgentManager {
     }
 
     /// Start waiting tasks, oldest first, while there's room. Tasks that follow another wait for its merge,
-    /// and those on the Claude plan for its limit to reset.
+    /// and those on the Claude plan for its limit to reset. Those on hold aren't started.
     ///
     /// Checking for room, picking the task and marking it as starting happen under one lock, so
     /// two agents finishing at once can't start the same task twice, nor go over the limit.
@@ -55,6 +57,7 @@ impl AgentManager {
                 let next = agents
                     .values()
                     .filter(|saved| saved.agent.archived.is_none() && saved.agent.status == AgentStatus::Queued && saved.agent.after.is_none())
+                    .filter(|saved| !hold::is_held(&agents, &saved.agent.id))
                     .filter(|saved| !limits::holds(&agents, &options, saved.agent.choice.as_ref(), saved.agent.claude_account.as_deref(), &self.accounts))
                     .min_by_key(|saved| saved.agent.created_at)
                     .map(|saved| saved.agent.id.clone());

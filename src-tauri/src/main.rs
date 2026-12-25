@@ -974,6 +974,18 @@ fn fork_agent(manager: State<Arc<AgentManager>>, id: String, entry: Option<usize
     manager.fork(&id, entry)
 }
 
+/// Ask a question beside a task, in its side conversation. Gives that conversation's agent.
+#[tauri::command]
+fn ask_side(manager: State<Arc<AgentManager>>, id: String, question: String) -> Result<AgentView, String> {
+    manager.ask_side(&id, &question)
+}
+
+/// Make a side conversation a task of its own, with its history.
+#[tauri::command]
+fn keep_side(manager: State<Arc<AgentManager>>, id: String) -> Result<AgentView, String> {
+    manager.keep_side(&id)
+}
+
 #[tauri::command]
 fn stop_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
     manager.stop(&id)
@@ -1081,6 +1093,19 @@ async fn regenerate_agent_title(manager: State<'_, Arc<AgentManager>>, id: Strin
 #[tauri::command]
 fn pin_agent(manager: State<Arc<AgentManager>>, id: String, pinned: bool) -> Result<(), String> {
     manager.set_pinned(&id, pinned)
+}
+
+/// Put a task on hold, until the user brings it back or until `until`. Returns a sentence to show
+/// when something of its app still runs.
+#[tauri::command]
+async fn hold_agent(manager: State<'_, Arc<AgentManager>>, id: String, until: Option<clock::Stamp>) -> Result<Option<String>, String> {
+    manager.hold(&id, until, clock::Stamp::now()).await
+}
+
+/// Bring a task back from hold.
+#[tauri::command]
+fn bring_back_agent(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
+    manager.take_off_hold(&id)
 }
 
 /// The agent's changes, and the fingerprint of those files that merging takes back.
@@ -1955,6 +1980,7 @@ fn main() {
             agents.watch_pull_requests();
             agents.keep_awake();
             agents.continue_after_limits();
+            agents.end_snoozes_in_time();
             agents.keep_coding_tools_updated();
             let starter = agents.clone();
             let told = app.handle().clone();
@@ -2101,6 +2127,8 @@ fn main() {
             rate_reply,
             redo_reply,
             fork_agent,
+            ask_side,
+            keep_side,
             continue_agent,
             cancel_limit_wait,
             continue_on_account,
@@ -2129,6 +2157,8 @@ fn main() {
             rename_agent,
             regenerate_agent_title,
             pin_agent,
+            hold_agent,
+            bring_back_agent,
             claude_usage,
             spending,
             usage_history,

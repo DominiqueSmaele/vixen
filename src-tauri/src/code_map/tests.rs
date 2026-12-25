@@ -128,6 +128,93 @@ fn reads_definitions_docs_and_imports_in_typescript_and_javascript() {
     assert_eq!(script.symbols.iter().map(|symbol| symbol.name.as_str()).collect::<Vec<_>>(), ["lib", "Cart", "add"]);
 }
 
+const PAYING: &str = "import { test } from 'vitest';
+
+const till = open();
+
+// A customer who changes their mind.
+test('pays back, in full: \"at once\"', async () => {
+    const inner = () => 1;
+});
+
+describe('refunds', () => {
+    const rate = () => 2;
+    it.skip(`keeps   the receipt`, { timeout: 5 }, function () {});
+    test.each([
+        [1, 2],
+    ])('adds %s', (a) => {});
+    test.describe('late', () => {});
+});
+
+pattern.test('a string', () => {});
+test('has no body');
+";
+
+#[test]
+fn a_test_with_a_title_is_a_definition_and_what_groups_tests_a_module() {
+    for lang in [Lang::TypeScript, Lang::Tsx, Lang::JavaScript] {
+        let file = languages::read(lang, PAYING);
+        let found: Vec<(&str, Kind, u32, u32, Option<u32>)> =
+            file.symbols.iter().map(|symbol| (symbol.name.as_str(), symbol.kind, symbol.start, symbol.end, symbol.parent)).collect();
+        assert_eq!(
+            found,
+            [
+                ("till", Kind::Constant, 3, 3, None),
+                ("pays back, in full: \"at once\"", Kind::Test, 6, 8, None),
+                ("refunds", Kind::Module, 10, 17, None),
+                ("rate", Kind::Function, 11, 11, Some(2)),
+                ("keeps the receipt", Kind::Test, 12, 12, Some(2)),
+                ("adds %s", Kind::Test, 13, 15, Some(2)),
+                ("late", Kind::Module, 16, 16, Some(2)),
+            ],
+            "what's inside a test is left out"
+        );
+        assert_eq!(file.symbols[1].doc.as_deref(), Some("A customer who changes their mind."));
+        assert_eq!((file.symbols[4].signature.as_str(), file.symbols[5].signature.as_str()), ("it.skip('keeps the receipt')", "test.each('adds %s')"), "without its table");
+    }
+    let php = languages::read(
+        Lang::Php,
+        "<?php\n\ndescribe('refunds', function () {\n    it('pays back', function () {\n        $sum = 1;\n    })->with([1, 2]);\n    test(\"keeps it\", fn () => expect(true)->toBeTrue());\n});\nit('has no body');\n",
+    );
+    let found: Vec<(&str, Kind, u32, u32)> = php.symbols.iter().map(|symbol| (symbol.name.as_str(), symbol.kind, symbol.start, symbol.end)).collect();
+    assert_eq!(found, [("refunds", Kind::Module, 3, 8), ("pays back", Kind::Test, 4, 6), ("keeps it", Kind::Test, 7, 7)]);
+    assert_eq!(php.symbols[1].signature, "it('pays back')");
+}
+
+#[tokio::test]
+async fn a_test_is_found_by_its_title_but_never_crowds_out_what_is_named() {
+    let test = project("titles");
+    std::fs::create_dir_all(test.repo.join("e2e")).unwrap();
+    std::fs::write(test.repo.join("e2e/pay.e2e.ts"), PAYING).unwrap();
+    std::fs::write(
+        test.repo.join("e2e/total.e2e.ts"),
+        "import { sum } from '../src/sum';\ntest('the total is right', () => {\n    sum();\n    sum();\n});\ntest('the total is kept', () => {});\n",
+    )
+    .unwrap();
+    std::fs::write(test.repo.join("src/sum.ts"), "export function sum() {}\n").unwrap();
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+
+    for title in ["pays back, in full: \"at once\"", "Pays back, in full", "in full: \"at"] {
+        let found = lookup::definitions(&snapshot, title, None).unwrap();
+        assert!(found.starts_with("e2e/pay.e2e.ts:6-8\n     5\t// A customer who changes their mind.\n     6\ttest('pays back"), "{title}: {found}");
+        assert!(!found.contains("Used by"), "nothing uses a test: {found}");
+    }
+    assert!(lookup::definitions(&snapshot, "keeps the receipt", None).unwrap().contains("it.skip(`keeps   the receipt`"), "however its title is spaced");
+    let total = lookup::definitions(&snapshot, "Cart::total, total", None).unwrap();
+    assert!(!total.contains("e2e"), "a common word finds what's named so: {total}");
+    let titles = lookup::symbols(&snapshot, "the total", None).unwrap();
+    assert_eq!(titles, "e2e/total.e2e.ts:2-5 test('the total is right')\ne2e/total.e2e.ts:6 test('the total is kept')\n");
+    assert!(lookup::symbols(&snapshot, "total", Some(Kind::Test)).unwrap().contains("is kept"));
+
+    let sum = lookup::definitions(&snapshot, "sum", None).unwrap();
+    assert!(sum.contains("Tested by: e2e/total.e2e.ts: “the total is right” 3\n"), "once for each test: {sum}");
+    assert!(lookup::references(&snapshot, "sum", "").unwrap().contains("  3 (in test “the total is right”): sum();\n"));
+    let map = lookup::map(&snapshot, "e2e").unwrap();
+    assert!(map.contains("pay.e2e.ts\n  constant till, 3 tests\n") && map.contains("total.e2e.ts\n  2 tests\n") && !map.contains("pays back"), "a map counts them: {map}");
+    let outline = lookup::outline(&snapshot, "e2e/pay.e2e.ts").unwrap();
+    assert!(outline.contains("10-17 describe('refunds')\n  11 const rate = () => 2\n  12 it.skip('keeps the receipt')\n"), "{outline}");
+}
+
 #[test]
 fn reads_definitions_docs_and_imports_in_python_and_go() {
     let python = languages::read(
@@ -394,17 +481,6 @@ async fn an_outline_shows_a_files_module_of_tests_as_one_line() {
 }
 
 #[tokio::test]
-async fn the_code_files_a_shell_command_names_are_found_from_any_folder() {
-    let test = project("files-named");
-    std::fs::create_dir_all(test.repo.join("other")).unwrap();
-    std::fs::write(test.repo.join("other/cart.rs"), "pub struct Other;\n").unwrap();
-    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
-    assert_eq!(lookup::files_named(&snapshot, "cd src; sed -n '1,20p' lib.rs; cat ./src/cart.rs | head"), ["src/lib.rs", "src/cart.rs"]);
-    assert_eq!(lookup::files_named(&snapshot, &format!("cat \"{}\"", test.repo.join("src/lib.rs").display())), ["src/lib.rs"]);
-    assert!(lookup::files_named(&snapshot, "cat cart.rs README.md . ..").is_empty(), "two files end in cart.rs, and the rest aren't code");
-}
-
-#[tokio::test]
 async fn a_lookup_stands_in_for_reading_the_file_it_describes_or_the_files_its_definitions_are_in() {
     let test = project("stands-in");
     let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
@@ -487,6 +563,20 @@ async fn definitions_stop_at_a_limit_and_say_where_to_read_on() {
     assert!(till.contains("It's too long to show here. It has:\n") && till.contains("pay0()") && till.contains("… and 20 more."), "a long class lists its methods: {till}");
     assert!(!till.contains("this.count"));
     assert!(lookup::definitions(&snapshot, "WIDE", None).unwrap().chars().count() < 700, "a very long line is cut");
+}
+
+#[tokio::test]
+async fn several_definitions_share_the_room_so_a_long_one_leaves_the_others_theirs() {
+    let test = project("definitions-share");
+    let long = |name: &str, lines: usize| format!("pub fn {name}() {{\n{}}}\n", "    // One more line of what this step does.\n".repeat(lines));
+    std::fs::write(test.repo.join("src/long.rs"), [long("huge", 400), long("vast", 400), long("middle", 60), long("small", 5)].concat()).unwrap();
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    let all = lookup::definitions(&snapshot, "huge, vast, huge, middle, small", None).unwrap();
+    assert!(!all.contains("no room left") && all.chars().count() < 16_800, "{all}");
+    let shown = |name: &str| all.split("\n\n").find(|part| part.contains(&format!("pub fn {name}()"))).unwrap();
+    assert!(!shown("middle").contains("more lines") && !shown("small").contains("more lines"), "what fits is whole, even asked for last: {all}");
+    let lines = |name: &str| shown(name).matches("One more line").count();
+    assert!(lines("huge") > 100 && lines("huge").abs_diff(lines("vast")) <= 1, "the long ones get the rest: {} and {}", lines("huge"), lines("vast"));
 }
 
 #[tokio::test]
@@ -584,6 +674,29 @@ async fn calls_are_found_in_every_language_and_only_when_one_definition_can_be_m
         assert!(answer.contains(calls), "{name}: {answer}");
     }
     assert!(lookup::definitions(&snapshot, "Settle", None).unwrap().contains("Calls: src/till.go: closeUp 7\n"));
+}
+
+#[tokio::test]
+async fn a_name_that_only_looks_the_same_is_no_call_or_use() {
+    let test = project("links-lookalikes");
+    let write = |path: &str, text: &str| std::fs::write(test.repo.join(path), text).unwrap();
+    write("src/tools.rs", "pub fn settle() {}\npub fn index() {}\npub fn wrap_up() {}\npub fn shut() {}\n");
+    write(
+        "src/desk.rs",
+        "use crate::tools::{self, wrap_up};\n\npub struct Desk;\nimpl Desk {\n    pub fn tidy(&self) {\n        let index = |at| at;\n        index(1);\n        list.settle();\n        // Then the rest.\n        wrap_up();\n        tools::shut();\n    }\n}\nfn later() {\n    let tidy = 1;\n    show(tidy);\n}\nfn now() {\n    desk\n        .tidy();\n}\n",
+    );
+    write("src/some.test.ts", "function some() {}\nfunction every() {}\n");
+    write("src/graph-logic.ts", "export function layOut() {}\n");
+    write("src/view.ts", "import * as GraphLogic from './graph-logic';\nexport function draw() {\n    list.some();\n    every();\n    GraphLogic.layOut();\n}\n");
+    let snapshot = CodeMaps::new(test.root.join("maps")).snapshot("shop", &test.repo).await.unwrap();
+    let answer = |name: &str| lookup::definitions(&snapshot, name, None).unwrap();
+
+    let tidy = answer("tidy");
+    assert!(tidy.contains("\nCalls: src/tools.rs: wrap_up 3, shut 4\n"), "not a local function nor a list's method, and a comment's full stop is no dot: {tidy}");
+    assert!(tidy.contains("\nUsed by: src/desk.rs: now 20\n"), "a variable of that name is no use of a method: {tidy}");
+    assert!(answer("settle").contains("Used by: nothing found by its name.\n"), "a method call is no use of a function");
+    let draw = answer("draw");
+    assert!(draw.contains("\nCalls: src/graph-logic.ts: layOut 1\n"), "only what it imports, by its module's name too: {draw}");
 }
 
 #[tokio::test]

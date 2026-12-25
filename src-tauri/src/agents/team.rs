@@ -8,8 +8,8 @@
 //! discarded or archived, the next round may start.
 
 use super::{
-    Agent, AgentEnv, AgentManager, AgentStatus, AgentView, Arc, Entry, Input, ModelChoice, Picks, Project, Role, Saved, Serialize, Stamp, Tokens, Transcript, cli, git, handoff,
-    json, new_id, review,
+    Agent, AgentEnv, AgentManager, AgentStatus, AgentView, Arc, Entry, Input, ModelChoice, Picks, Project, Role, Saved, Sender, Serialize, Stamp, Tokens, Transcript, cli, git,
+    handoff, hold, json, new_id, review,
 };
 
 /// How much of a worker's final message a report quotes.
@@ -205,7 +205,14 @@ impl AgentManager {
     }
 
     /// Have another agent review this one's changes. Its review is for the user, who can pass it on.
+    /// A task on hold comes back for it.
     pub fn review(self: &Arc<Self>, id: &str) -> Result<AgentView, String> {
+        self.take_off_hold(id)?;
+        self.start_review(id)
+    }
+
+    /// `review`, for merging when ready too: refused while the task is on hold.
+    pub(super) fn start_review(self: &Arc<Self>, id: &str) -> Result<AgentView, String> {
         let author = self.agent(id)?;
         if author.role == Role::Reviewer {
             return Err("That's a reviewer already.".into());
@@ -233,10 +240,14 @@ impl AgentManager {
 
     /// Hand a reviewer's review to the agent it reviewed, to act on.
     pub fn send_review(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        self.pass_review(id, Sender::Vixen)
+    }
+
+    pub(super) fn pass_review(self: &Arc<Self>, id: &str, sender: Sender) -> Result<(), String> {
         let reviewer = self.agent(id)?;
         let author = reviewer.parent_id.filter(|_| reviewer.role == Role::Reviewer).ok_or("That agent isn't a reviewer.")?;
         let review = self.last_message(id).ok_or("The reviewer hasn't written a review yet.")?;
-        self.send(&author, &review::handoff(&review))
+        self.send_message(&author, &review::handoff(&review), &[], &[], sender)
     }
 
     /// A reviewer works in its author's worktree, on its branch, from the same base.
@@ -252,6 +263,7 @@ impl AgentManager {
         let now = Stamp::now();
         let agent = Agent {
             id: new_id(),
+            side_of: None,
             parent_id: Some(author.id.clone()),
             forked_from: None,
             session_fork: None,
@@ -264,6 +276,7 @@ impl AgentManager {
             title: format!("Review: {}", author.title),
             named_by_user: false,
             pinned: false,
+            on_hold: None,
             branch: author.branch.clone(),
             worktree: author.worktree.clone(),
             base_branch: author.base_branch.clone(),
@@ -317,13 +330,16 @@ impl AgentManager {
         let id = agent.id.clone();
         let mut transcript = Transcript::default();
         transcript.push(Entry::User { text: prompt.to_string(), images: Vec::new() });
-        let saved = Saved { agent, transcript, savings: super::savings::Savings::default(), claude_total: None };
+        let saved = Saved { agent, transcript, savings: super::savings::Savings::default(), claude_total: None, background: None };
         let created = self.view(&saved, false);
         {
             // Checked and added under one lock, so two quick requests can't both start a reviewer.
             let mut agents = self.agents.lock().unwrap();
             if agents.values().any(|other| reviews_now(&other.agent, &author.id)) {
                 return Err(REVIEW_RUNNING.into());
+            }
+            if hold::is_held(&agents, &author.id) {
+                return Err(hold::HELD.into());
             }
             // Saved under the lock too, as `change` saves: a change made right after it is added
             // is then never overwritten on disk by this first version.
@@ -457,8 +473,8 @@ impl AgentManager {
 
     fn report_to(&self, parent: &str) {
         let Ok(lead) = self.agent(parent) else { return };
-        if lead.status != AgentStatus::Idle || lead.limit_wait.is_some() {
-            // Busy, or stopped at the Claude limit: it hears of them when its turn ends, unless it looks itself first.
+        if lead.status != AgentStatus::Idle || lead.limit_wait.is_some() || self.is_on_hold(parent) {
+            // Busy, on hold, or stopped at the Claude limit: it hears of them when that's over, unless it looks itself first.
             return;
         }
         let finished: Vec<Agent> = self.children(parent).into_iter().filter(|child| child.unreported).collect();
@@ -468,7 +484,16 @@ impl AgentManager {
         let reports: Vec<String> = finished.iter().map(|child| self.report(child)).collect();
         self.mark_reported(&finished.iter().map(|child| child.id.clone()).collect::<Vec<_>>());
         let Some(this) = self.this.upgrade() else { return };
-        let _ = this.send(parent, &reports.join("\n\n---\n\n"));
+        // Put on hold just now: it hears of them once it's back.
+        if this.send_message(parent, &reports.join("\n\n---\n\n"), &[], &[], Sender::ByItself).is_err_and(|error| error == hold::HELD) {
+            for child in &finished {
+                let _ = self.change(&child.id, true, |saved| saved.agent.unreported = true);
+            }
+            // Back already, before they counted as unheard again: nothing else would tell it.
+            if !self.is_on_hold(parent) {
+                self.report_to(parent);
+            }
+        }
     }
 
     fn report(&self, child: &Agent) -> String {

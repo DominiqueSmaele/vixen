@@ -2,7 +2,7 @@
 // picking one Claude Code worked in or typing its path.
 
 import { call, escapeHtml, invoke, need, setView } from './app.ts';
-import { addProjectAt, agentState, createProjectAt, newProject, selectAgent, showEntry, showNewTask } from './agents.ts';
+import { addProjectAt, agentState, createProjectAt, holdFromPalette, holdPaletteItems, newProject, selectAgent, showEntry, showNewTask } from './agents.ts';
 import { projectTitle } from './agents-logic.ts';
 import { type Item, Palette, type Target } from './palette-logic.ts';
 import type { ConversationHit } from './rust/ConversationHit.ts';
@@ -60,6 +60,7 @@ function computeItems(): Item[] {
             hits,
             openTaskActions(),
             paletteSettings(paletteState.query),
+            holdPaletteItems(),
         );
     }
     return Palette.addItems(paletteState.found ?? [], paletteState.query, paletteState.folders);
@@ -226,6 +227,10 @@ async function choose(target: Target): Promise<void> {
         case 'run-action':
             leave();
             runInOpenTask(target.id);
+            return;
+        case 'hold':
+            leave();
+            holdFromPalette(target.id, target.until);
             return;
         case 'code-map':
             closePalette();
