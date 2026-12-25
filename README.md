@@ -74,7 +74,7 @@ MySQL, PostgreSQL, Redis, Memcached, Meilisearch, Typesense, MongoDB and S3 stor
 - Copy the `.env` lines for your project and read the logs.
 - Browse databases, open them in TablePlus, Sequel Ace or Postico, and take snapshots you can restore.
 
-Close the window and Vixen keeps running in the menu bar, with your services and agents still going.
+Close the window and Vixen keeps running in the menu bar, with your services and agents still going. Its menu shows how much of your Claude and Codex plans' session and weekly limits is used, and when they reset.
 
 ## Install
 

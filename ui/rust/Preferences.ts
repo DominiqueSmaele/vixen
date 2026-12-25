@@ -92,6 +92,10 @@ reviewer: ModelChoice | null,
  */
 clear_leftover_folders: boolean, 
 /**
+ * Show the Claude and Codex plans' limits at the top of the menu bar menu. On in older settings too.
+ */
+usage_in_menu_bar: boolean, 
+/**
  * Agents look up the project's code in Vixen's code map instead of reading whole files.
  */
 code_map: boolean, 

@@ -913,6 +913,32 @@ test('opening the usage card keeps the window’s content', async () => {
     expect(await page.visible('#usage-card')).toBe(false);
 });
 
+test('a limit clicked in the menu bar opens the usage card, or the history without one', async () => {
+    const page = await open();
+    await page.emit('navigate', 'usage');
+    await page.waitFor(`!document.querySelector('#usage-card').hidden`, 'the usage card');
+    await page.emit('navigate', 'usage');
+    expect(await page.visible('#usage-card'), 'a second click leaves it open').toBe(true);
+
+    // Signed out, there's no plan left to show, and nothing was spent.
+    const bare = await open({ usage: null, spending: { since: '2026-12-12', total_usd: 0, projects: [], providers: [], code_map: { tokens: 0, cost_usd: 0 } } });
+    await bare.emit('navigate', 'usage');
+    await bare.waitFor(`document.querySelector('#usage-history')`, 'the usage history');
+});
+
+test('the plan limits in the menu bar are found in Settings and switch off', async () => {
+    const page = await open();
+    await searchSettings(page, 'menu bar usage');
+    expect(await settingsFound(page)).toEqual(['Plan limits in the menu bar']);
+    await page.click('.settings-result');
+    await page.waitFor(`${litRow} === 'Plan limits in the menu bar'`, 'the row to light up');
+    expect(await page.eval(`document.querySelector('[data-toggle-pref="usage_in_menu_bar"]').getAttribute('aria-checked')`)).toBe('true');
+    await page.click('[data-toggle-pref="usage_in_menu_bar"]');
+    await page.waitFor(`document.querySelector('[data-toggle-pref="usage_in_menu_bar"]').getAttribute('aria-checked') === 'false'`, 'it to be off');
+    const saved = (await page.calls('save_preferences')).at(-1) as { preferences: { usage_in_menu_bar: boolean } };
+    expect(saved.preferences.usage_in_menu_bar).toBe(false);
+});
+
 test('each button in the sidebar footer shows its view', async () => {
     const page = await open();
     for (const view of ['mail', 'webhooks', 'services', 'settings']) {

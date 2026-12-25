@@ -402,6 +402,7 @@ const preferences: Preferences = {
     subagent_model: '',
     reviewer: null,
     clear_leftover_folders: true,
+    usage_in_menu_bar: true,
     code_map: true,
     pull_base_branch: true,
     split_requests: true,

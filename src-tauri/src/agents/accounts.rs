@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::stream::Usage;
-use super::{AgentManager, Launch, Saved, cli, limits, new_id, write_atomically};
+use super::{AgentManager, Launch, Saved, cli, limits, new_id, plan_usage, write_atomically};
 
 /// Where the list of extra accounts is kept in the data folder.
 const FILE: &str = "claude-accounts.json";
@@ -116,6 +116,9 @@ pub(super) struct Accounts {
     known: Mutex<Known>,
     /// Held while the file is written, so the last write holds the latest. Taken before `known`.
     saving: Mutex<()>,
+    /// Held while the list is announced, so the last announcement is the latest. Taken before
+    /// the usage and `known`.
+    announcing: Mutex<()>,
     file: PathBuf,
     folder: PathBuf,
 }
@@ -123,7 +126,13 @@ pub(super) struct Accounts {
 impl Accounts {
     pub(super) fn load(data_dir: &Path) -> Self {
         let file = data_dir.join(FILE);
-        Self { known: Mutex::new(crate::config::read_or_set_aside(&file).unwrap_or_default()), saving: Mutex::default(), file, folder: data_dir.join(FOLDER) }
+        Self {
+            known: Mutex::new(crate::config::read_or_set_aside(&file).unwrap_or_default()),
+            saving: Mutex::default(),
+            announcing: Mutex::default(),
+            file,
+            folder: data_dir.join(FOLDER),
+        }
     }
 
     /// The config folder of extra account `id`.
@@ -195,18 +204,33 @@ impl Accounts {
         self.known.lock().unwrap().find(id).ok()?.usage.clone()
     }
 
-    /// Take a usage report of account `id`: a window it leaves out keeps its last known value.
+    /// Take a usage report of account `id`. Whether that's news.
     fn take_usage(&self, id: &str, report: Usage) -> bool {
+        let now = limits::now();
         let before = self.usage(id);
-        let (session, weekly) = before.clone().map_or((None, None), |usage| (usage.session, usage.weekly));
-        let merged = Some(Usage { session: report.session.or(session), weekly: report.weekly.or(weekly) });
-        merged != before
-            && self
-                .change(|known| {
-                    known.find_mut(id)?.usage = merged;
-                    Ok(())
-                })
-                .is_ok()
+        // Asked again for each turn's many repeats: only news is worth saving.
+        if before.is_some() && before.as_ref() == Some(&plan_usage::after(before.as_ref(), report.clone(), now)) {
+            return false;
+        }
+        self.change(|known| {
+            let account = known.find_mut(id)?;
+            account.usage = Some(plan_usage::after(account.usage.as_ref(), report, now));
+            Ok(())
+        })
+        .is_ok()
+    }
+
+    /// Forget the usage of account `id`, if it's still `seen`. Whether it was.
+    pub(super) fn forget_usage(&self, id: &str, seen: &Usage) -> bool {
+        self.change(|known| {
+            let account = known.find_mut(id)?;
+            if account.usage.as_ref() != Some(seen) {
+                return Err("Its usage was reported again.".into());
+            }
+            account.usage = None;
+            Ok(())
+        })
+        .is_ok()
     }
 
     /// How Claude Code starts on extra account `id`, with what it shares linked into its folder.
@@ -368,6 +392,7 @@ impl AgentManager {
     }
 
     pub(super) fn emit_accounts(&self) {
+        let _announcing = self.accounts.announcing.lock().unwrap();
         self.host.emit("claude-accounts-changed", json!(self.claude_accounts()));
     }
 
@@ -394,8 +419,13 @@ impl AgentManager {
     pub(super) async fn sign_in_of(&self, account: Option<&str>) -> Result<ClaudeSignIn, String> {
         let launch = self.launch_ready_on(account).await?;
         let _lease = self.coding_tools.wait_to_use(cli::CLAUDE.program).await;
+        let known = self.usage_of(account);
         let status = crate::setup::auth_status(&launch).await.ok_or("Claude Code didn't say whether the account is signed in. Try again in a moment.")?;
-        Ok(read_sign_in(account.unwrap_or_default(), &status, account.map(|id| self.accounts.folder_of(id)).as_deref()))
+        let sign_in = read_sign_in(account.unwrap_or_default(), &status, account.map(|id| self.accounts.folder_of(id)).as_deref());
+        if !sign_in.signed_in {
+            self.forget_usage(account, known.as_ref());
+        }
+        Ok(sign_in)
     }
 
     /// How Claude Code starts on `account`, waiting for the login shell to be read.
