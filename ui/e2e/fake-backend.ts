@@ -623,6 +623,8 @@ const quiet = new Set([
     'open_agent_in',
     'open_agent_file',
     'set_merge_when_ready',
+    'refresh_pull_request',
+    'fix_pull_request',
 ]);
 
 async function invoke(command: string, args: Record<string, unknown> = {}): Promise<unknown> {

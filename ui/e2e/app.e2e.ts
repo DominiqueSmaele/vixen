@@ -7,7 +7,7 @@ import { afterAll, afterEach, beforeAll, expect, test } from 'vitest';
 import type { Scenario } from './fake-backend.ts';
 import type { Entry } from '../rust/Entry.ts';
 import type { ProjectAction } from '../rust/ProjectAction.ts';
-import { agent, archivedTask, kind, model, project, provider, searchService } from '../tests/fixtures.ts';
+import { agent, archivedTask, kind, model, project, provider, searchService, withPullRequest } from '../tests/fixtures.ts';
 import { Chrome, type Page, startUi, type Viewport } from './harness.ts';
 
 let server: ViteDevServer;
@@ -3765,7 +3765,7 @@ test('a task whose pull request was merged on GitHub offers to be archived', asy
         ...ready,
         status: 'idle',
         pull_request: 'https://github.com/acme/shop/pull/7',
-        pull_request_watch: { state: 'MERGED', seen: [] },
+        pull_request_watch: { state: 'MERGED', seen: [], status: null, error: null, fix_sent: false, missed: [] },
         merged: true,
     });
     await page.waitFor(`document.querySelector('.status-line')?.innerText.includes('Its pull request was merged.')`, 'the status line to offer archiving');
@@ -3775,6 +3775,65 @@ test('a task whose pull request was merged on GitHub offers to be archived', asy
     await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the archive to be confirmed');
     await page.clickText('#dialog-actions button', 'Archive');
     await page.waitFor(`window.vixenFake.callsOf('archive_agent').length === 1`, 'the task to be archived');
+});
+
+test('a pull request shows how it stands, and a double click asks the agent once to fix it', async () => {
+    const checks = [
+        { name: 'tests <b>', outcome: 'failed' as const, url: 'https://github.com/acme/shop/runs/1' },
+        { name: 'build', outcome: 'running' as const, url: null },
+        { name: 'lint', outcome: 'passed' as const, url: 'https://github.com/acme/shop/runs/3' },
+    ];
+    const task = { id: 'pr', project_id: 'shop', title: 'Add a page' };
+    const status = { checks, conflicts: true, review: 'changes_requested' as const, read_at: '2026-12-25T10:00:00Z' };
+    const page = await open({ agents: [withPullRequest(task, status)], transcripts: { pr: [] } }, { width: 1240, height: 900 });
+    await openTask(page, 'pr');
+    const panel = '#pull-request-panel';
+    const shown = await page.text(panel);
+    for (const said of ['#7 · Open', 'Conflicts with main', 'tests <b>', 'Changes requested', 'Fix conflicts', 'Fix checks', 'Checked at']) expect(shown).toContain(said);
+    expect(shown, 'only what failed is listed at first').not.toContain('lint');
+    expect(await page.eval(`!!document.querySelector('.task-card[data-agent="pr"] .pr-sign.pr-bad')`)).toBe(true);
+    expect(await page.clipped('#side-panel')).toEqual([]);
+
+    await page.click(`${panel} [data-pull-request="checks"]`);
+    await page.waitFor(`document.querySelector('${panel}').innerText.includes('lint')`, 'every check');
+    await page.click(`${panel} a.pr-check`);
+    await page.waitFor(`window.vixenFake.callsOf('open_url').length === 1`, 'the check to open');
+    expect(await page.calls('open_url')).toEqual([{ url: 'https://github.com/acme/shop/runs/1' }]);
+
+    // Two clicks in one go, before anything is drawn again, and one after.
+    await page.eval(`window.vixenFake.hold('fix_pull_request')`);
+    const fix = `${panel} [data-problem="conflicts"]`;
+    await page.eval(`(() => { const button = document.querySelector('${fix}'); button.click(); button.click(); document.querySelector('${fix}').click(); })()`);
+    expect(await page.calls('fix_pull_request')).toEqual([{ id: 'pr', problem: 'conflicts' }]);
+    expect(await page.eval(`[...document.querySelectorAll('${panel} .pr-fixes button')].every((button) => button.disabled)`)).toBe(true);
+    await page.emit('agent-changed', withPullRequest({ ...task, status: 'working', running: true }, status, { fix_sent: true }));
+    await page.eval(`window.vixenFake.release('fix_pull_request')`);
+    // Its turn is over, and GitHub wasn't read since.
+    await page.emit('agent-changed', withPullRequest(task, status, { fix_sent: true }));
+    await page.waitFor(`document.querySelector('${fix}')?.title.includes('was asked')`, 'the button to say it was asked');
+    expect(await page.eval(`document.querySelector('${fix}').disabled`)).toBe(true);
+
+    // GitHub works the conflict out again: nothing is said of it.
+    await page.emit('agent-changed', withPullRequest(task, { ...status, conflicts: null, checks: [] }));
+    await page.waitFor(`!document.querySelector('${fix}')`, 'the button to go');
+    expect(await page.text(panel)).not.toMatch(/conflicts/i);
+});
+
+test('a pull request is checked again with its button, and says when what it shows is old', async () => {
+    const task = { id: 'pr', project_id: 'shop', title: 'Add a page' };
+    const page = await open({ agents: [withPullRequest(task, { conflicts: false })], transcripts: { pr: [] } }, { width: 1240, height: 900 });
+    await openTask(page, 'pr');
+    expect(await page.calls('agent_opened'), 'opening it has Rust look').toEqual([{ id: 'pr' }]);
+    const refresh = '[data-pull-request="refresh"]';
+    await page.eval(`window.vixenFake.hold('refresh_pull_request')`);
+    await page.click(refresh);
+    await page.waitFor(`document.querySelector('${refresh}').disabled && document.querySelector('${refresh}').innerText.includes('Checking')`, 'it to say it looks');
+    await page.emit('agent-changed', withPullRequest(task, { conflicts: false }, { error: 'error connecting to api.github.com' }));
+    await page.eval(`window.vixenFake.release('refresh_pull_request')`);
+    await page.waitFor(`document.querySelector('${refresh}').innerText.includes('Old: from')`, 'it to say it is old');
+    expect(await page.text('#pull-request-panel'), 'what was known stays').toContain('No conflicts with main');
+    expect(await page.calls('refresh_pull_request')).toHaveLength(1);
+    expect(await page.clipped('#side-panel')).toEqual([]);
 });
 
 test('Settings keeps merged tasks in the archive until switched off', async () => {

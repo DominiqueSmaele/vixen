@@ -6583,6 +6583,10 @@ button.crumb-fork:hover span {
     color: var(--amber);
 }
 
+.pr-sign {
+    display: inline-flex;
+}
+
 .pin-hint {
     display: inline-flex;
     color: var(--faint);
@@ -6604,9 +6608,59 @@ button.crumb-fork:hover span {
 }
 
 .side-hint svg,
+.pr-sign svg,
 .overlap-hint svg {
     width: 12px;
     height: 12px;
+}
+
+/* A task's pull request: the icons say how each thing stands. */
+.pr-good > svg {
+    color: var(--green);
+}
+
+.pr-bad > svg {
+    color: var(--red);
+}
+
+.pr-warning > svg {
+    color: var(--amber);
+}
+
+.pr-muted > svg {
+    color: var(--muted);
+}
+
+.pr-count {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+}
+
+.panel-row .pr-count svg {
+    width: 12px;
+    height: 12px;
+}
+
+.panel-row.pr-check {
+    height: 26px;
+    padding-left: 31px;
+    color: var(--muted);
+}
+
+.panel-row.pr-checked:not(.warning-row) {
+    color: var(--muted);
+}
+
+.pr-fixes {
+    display: flex;
+    gap: 6px;
+    padding: 4px 8px;
+}
+
+.pr-fixes .button {
+    flex: 1;
+    padding: 0 8px;
 }
 
 /* Comments on the diff: a + on the line's number when you point at it, and notes under the line. */

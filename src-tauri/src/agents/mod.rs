@@ -36,6 +36,7 @@ mod mcp_file;
 mod plan;
 mod projects;
 pub mod pull_request;
+pub mod pull_request_status;
 mod queue;
 mod ratings;
 mod redo;
@@ -679,6 +680,12 @@ enum Sender {
     Redo {
         reply: usize,
     },
+    /// The user, having it fix its pull request: only while GitHub says there's something to
+    /// fix that it wasn't told of. `ask` tells one time from another.
+    Fix {
+        problem: pull_request_status::Problem,
+        ask: u64,
+    },
 }
 
 pub struct AgentManager {
@@ -739,12 +746,15 @@ pub struct AgentManager {
     /// asked again meanwhile, so the step is looked at once more after.
     advancing: Mutex<HashMap<String, bool>>,
     /// Tasks whose branch Vixen is changing because their stack changed: nothing starts them meanwhile.
+    /// Looked at while `agents` is held, so never held while that's wanted.
     settling: Mutex<std::collections::HashSet<String>>,
     /// Tasks whose worktree Vixen is changing with git (merging, committing, pushing, updating,
     /// restoring, archiving or discarding), with what a message to one hears meanwhile. One
     /// such step at a time each, and nothing starts the agent meanwhile, so what's merged is
-    /// what was checked.
+    /// what was checked. Looked at while `agents` is held, so never held while that's wanted.
     finishing: Mutex<HashMap<String, GitWork>>,
+    /// When Vixen last looked at each task's pull request. Never held while another lock is taken.
+    pull_request_looks: Mutex<pull_request_status::Looks>,
     tools: OnceLock<Arc<dyn AgentTools>>,
     /// Each project's map of its code, which agents look things up in.
     code_maps: crate::code_map::CodeMaps,
@@ -1049,6 +1059,7 @@ impl AgentManager {
             advancing: Mutex::new(HashMap::new()),
             settling: Mutex::new(std::collections::HashSet::new()),
             finishing: Mutex::new(HashMap::new()),
+            pull_request_looks: Mutex::default(),
             tools: OnceLock::new(),
             code_maps,
             coding_tools: cli_updates::CodingTools::default(),
@@ -1728,7 +1739,7 @@ impl AgentManager {
 
     /// Send a message with new images (`uploads`) and ones the conversation has already (`kept`).
     fn send_message(self: &Arc<Self>, id: &str, text: &str, uploads: &[Upload], kept: &[PathBuf], sender: Sender) -> Result<(), String> {
-        let by_user = matches!(sender, Sender::User | Sender::Redo { .. });
+        let by_user = matches!(sender, Sender::User | Sender::Redo { .. } | Sender::Fix { .. });
         let text = match text.trim() {
             "" if uploads.is_empty() => return Ok(()),
             "" => "Look at the attached image.",
@@ -1797,6 +1808,14 @@ impl AgentManager {
         let snapshot = if matches!(status, AgentStatus::Idle | AgentStatus::Failed) { self.snapshot(id) } else { None };
         let images = [kept.to_vec(), self.store_images(id, uploads)?].concat();
         let started = self.change_held(id, true, |saved, held| {
+            // Git work may have begun since the look above. It marks itself first and then looks whether the agent
+            // works, while this sets it working under the same lock it looks under. So one waits.
+            if self.is_settling(id) {
+                return Err(stack::SETTLING);
+            }
+            if let Some(work) = self.finishing.lock().unwrap().get(id) {
+                return Err(work.doing);
+            }
             // Claimed for a move since the look above: only that may have it go on now.
             if sender != Sender::Moved && saved.agent.account_move.is_some() {
                 return Err(account_switch::MOVING);
@@ -1822,6 +1841,10 @@ impl AgentManager {
                 && !(matches!(saved.agent.status, AgentStatus::Idle | AgentStatus::Failed) && redo::is_last_reply(&saved.transcript.entries, reply))
             {
                 return Err(redo::MOVED_ON);
+            }
+            // Last, as it notes what the agent hears: nothing refuses the message after this.
+            if let Sender::Fix { problem, ask } = sender {
+                pull_request_status::take_fix(saved, problem, ask, text)?;
             }
             saved.agent.limit_wait = None;
             saved.agent.status = AgentStatus::Working;
@@ -4118,6 +4141,7 @@ impl AgentManager {
         self.setup_gates.lock().unwrap().remove(id);
         self.dev_stopped.lock().unwrap().remove(id);
         self.limits.lock().unwrap().remove(id);
+        self.pull_request_looks.lock().unwrap().forget(id);
         self.agents.lock().unwrap().remove(id);
         // After it's gone: a question asked until then is found here, and none can come after.
         self.let_go_of_sides(id, "discarded");

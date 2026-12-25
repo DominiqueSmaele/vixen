@@ -702,6 +702,12 @@ pub fn remote_tip(repo: &Path, branch: &str) -> Option<String> {
     run(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{remote}/{branch}")]).ok().map(|tip| tip.trim().to_string()).filter(|tip| !tip.is_empty())
 }
 
+/// Whether `head`, the commit GitHub says `branch` is at, is older than what was pushed to it from here.
+pub fn is_before_push(repo: &Path, branch: &str, head: &str) -> bool {
+    let known = !head.is_empty() && head.chars().all(|c| c.is_ascii_hexdigit());
+    known && remote_tip(repo, branch).is_some_and(|tip| tip != head && run(repo, &["--no-optional-locks", "merge-base", "--is-ancestor", head, &tip]).is_ok())
+}
+
 /// Push `branch` to the remote it follows, else origin. Returns the remote's name.
 pub fn push(repo: &Path, branch: &str) -> Result<String, String> {
     let remote = push_remote_or_error(repo, branch)?;
