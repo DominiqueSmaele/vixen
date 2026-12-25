@@ -3,6 +3,7 @@
 //! project's own setup steps run.
 
 use super::actions::{self, ProjectAction};
+use super::project_defaults::ProjectDefaults;
 use super::pull_request::MERGE_METHODS;
 use crate::engine::rules::Rules;
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,9 @@ pub struct ProjectSettings {
     /// The user's own commands, to run in a task from its side panel, ⌘K or a shortcut. Older
     /// settings have none.
     pub actions: Vec<ProjectAction>,
+    /// What its agents start with instead of what the Settings page says. Older settings follow
+    /// that page.
+    pub defaults: ProjectDefaults,
 }
 
 impl Default for ProjectSettings {
@@ -93,6 +97,7 @@ impl Default for ProjectSettings {
             check_tries: 3,
             merge_method: String::new(),
             actions: Vec::new(),
+            defaults: ProjectDefaults::default(),
         }
     }
 }
@@ -119,6 +124,7 @@ impl ProjectSettings {
             return Err("Pick how pull requests merge from the list.".into());
         }
         actions::validate(&self.actions)?;
+        self.defaults.validate()?;
         self.rules.validate()
     }
 }

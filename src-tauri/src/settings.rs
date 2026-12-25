@@ -63,6 +63,8 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
         writing: Writing::from_settings(&preferences.writing_style, &preferences.writing_instructions, preferences.follow_pull_request_template),
         merge_method: preferences.merge_method.clone(),
         branch_prefix: preferences.branch_prefix.clone(),
+        // Only a project's own settings can have picked one.
+        project_model_gone: false,
         linear: key_of(config::LINEAR_ACCOUNT).map(|key| crate::agents::tickets::Linear { key, url: crate::agents::tickets::LINEAR_API.into() }),
         sentry: key_of(config::SENTRY_ACCOUNT).map(|token| crate::agents::events::Sentry { token, url: crate::agents::events::SENTRY.into() }),
         budget_usd: preferences.agent_budget.parse().ok().filter(|limit: &f64| *limit > 0.0),

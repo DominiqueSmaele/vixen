@@ -36,7 +36,7 @@ impl AgentManager {
     /// after the user picked another model still counts for the one that wrote it.
     pub(super) fn note_writer(&self, id: &str, entry: usize) {
         let Ok(choice) = self.with_agent(id, |saved| saved.agent.choice.clone()) else { return };
-        let provider = self.options.lock().unwrap().provider_of(choice.as_ref());
+        let provider = self.options_of(id).provider_of(choice.as_ref());
         let model = choice.map(|choice| choice.model).unwrap_or_default();
         let known = self.with_agent(id, |saved| saved.agent.writers.last().is_some_and(|last| last.provider == provider && last.model == model));
         if known == Ok(false) {
@@ -59,7 +59,7 @@ impl AgentManager {
         // A reply from before Vixen noted writers counts for the model the agent has now.
         let (provider, model) = match writer {
             Some(writer) => (writer.provider, writer.model),
-            None => (self.options.lock().unwrap().provider_of(choice.as_ref()), choice.map(|choice| choice.model).unwrap_or_default()),
+            None => (self.options_of(id).provider_of(choice.as_ref()), choice.map(|choice| choice.model).unwrap_or_default()),
         };
         self.spending.lock().unwrap().rate(&crate::clock::today(), id, entry, &provider, &model, good);
         self.save_spending();

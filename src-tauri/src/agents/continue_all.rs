@@ -143,16 +143,16 @@ impl AgentManager {
 
     /// Pick the oldest task that waits to go on, if there's room, and take that room for it.
     fn claim_turn(&self) -> Option<(String, String)> {
-        let options = self.options.lock().unwrap().clone();
+        let max_agents = self.options.lock().unwrap().max_agents;
         let mut agents = self.agents.lock().unwrap();
-        if !queue::room(&agents, options.max_agents) {
+        if !queue::room(&agents, max_agents) {
             return None;
         }
         let may_go_on = |agents: &HashMap<String, Saved>, agent: &Agent| {
             agent.continuing == Some(Turn::Waits)
                 && is_interrupted(agent)
                 && !hold::is_held(agents, &agent.id)
-                && !limits::holds(agents, &options, agent.choice.as_ref(), agent.claude_account.as_deref(), &self.accounts)
+                && !limits::holds(agents, &self.options_for(&agent.project_id), agent.choice.as_ref(), agent.claude_account.as_deref(), &self.accounts)
         };
         let next = agents.values().map(|saved| &saved.agent).filter(|agent| may_go_on(&agents, agent)).min_by_key(|agent| agent.created_at)?.id.clone();
         let agent = &mut agents.get_mut(&next)?.agent;

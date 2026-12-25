@@ -33,10 +33,10 @@ fn claim(saved: &mut Saved) -> (String, String) {
 }
 
 impl AgentManager {
-    /// Whether another agent on `choice` and the Claude account `account` may start working now:
+    /// Whether another agent of project `project_id` on `choice` and the Claude account `account` may start working now:
     /// there's room, and that account's limit doesn't hold it.
-    pub(super) fn may_start(&self, choice: Option<&ModelChoice>, account: Option<&str>) -> bool {
-        let options = self.options.lock().unwrap().clone();
+    pub(super) fn may_start(&self, project_id: &str, choice: Option<&ModelChoice>, account: Option<&str>) -> bool {
+        let options = self.options_for(project_id);
         let agents = self.agents.lock().unwrap();
         room(&agents, options.max_agents) && !limits::holds(&agents, &options, choice, account, &self.accounts)
     }
@@ -49,18 +49,20 @@ impl AgentManager {
     pub(super) fn start_queued(&self) {
         let Some(this) = self.this.upgrade() else { return };
         this.continue_in_turn();
-        let options = self.options.lock().unwrap().clone();
+        let max_agents = self.options.lock().unwrap().max_agents;
         loop {
             let (id, project_id, prompt) = {
                 let mut agents = self.agents.lock().unwrap();
-                if !room(&agents, options.max_agents) {
+                if !room(&agents, max_agents) {
                     return;
                 }
                 let next = agents
                     .values()
                     .filter(|saved| saved.agent.archived.is_none() && saved.agent.status == AgentStatus::Queued && saved.agent.after.is_none())
                     .filter(|saved| !hold::is_held(&agents, &saved.agent.id))
-                    .filter(|saved| !limits::holds(&agents, &options, saved.agent.choice.as_ref(), saved.agent.claude_account.as_deref(), &self.accounts))
+                    .filter(|saved| {
+                        !limits::holds(&agents, &self.options_for(&saved.agent.project_id), saved.agent.choice.as_ref(), saved.agent.claude_account.as_deref(), &self.accounts)
+                    })
                     .min_by_key(|saved| saved.agent.created_at)
                     .map(|saved| saved.agent.id.clone());
                 let Some(saved) = next.and_then(|id| agents.get_mut(&id)) else { return };

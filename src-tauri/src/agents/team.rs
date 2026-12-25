@@ -135,10 +135,10 @@ impl AgentManager {
     }
 
     /// The model and effort an agent started by `parent` runs on: `picked`, else its parent's.
-    /// An effort picked for one model may not suit another, which gets the Settings default, as a
-    /// new task does. A pick that can't run is refused, never swapped for another model.
+    /// An effort picked for one model may not suit another, which gets the default, as a new
+    /// task does. A pick that can't run is refused, never swapped for another model.
     fn child_model(&self, parent: &Agent, picked: Option<ModelChoice>) -> Result<(Option<ModelChoice>, Option<String>), String> {
-        let options = self.options.lock().unwrap();
+        let options = self.options_for(&parent.project_id);
         if let Some(picked) = &picked {
             options.check(picked)?;
         }
@@ -321,7 +321,7 @@ impl AgentManager {
             account_move: None,
             looking: false,
             // A reviewer spends too, on every round merging when ready starts: it keeps to the limit other agents get.
-            budget_usd: self.options.lock().unwrap().budget_usd,
+            budget_usd: self.options_for(&project.id).budget_usd,
             pull_request_watch: super::pull_request::Watch::default(),
             merged: false,
             closes: None,

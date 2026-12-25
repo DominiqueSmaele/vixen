@@ -192,6 +192,23 @@ async fn new_tasks_on_the_plan_wait_for_the_reset_and_those_on_a_provider_do_not
 }
 
 #[tokio::test]
+async fn a_task_held_by_the_limit_starts_once_its_project_picks_a_provider() {
+    let api = MockApi::start(vec![(200, text_reply("Done."))]).await;
+    let fixture = Fixture::new("limit-project-model");
+    fixture.manager.set_options(api.options());
+    use_up(&fixture, 3600);
+    stopped(&fixture, "Work all night").await;
+    let held = fixture.manager.create(&fixture.project.id, "Next task").unwrap().agent.id;
+    assert_eq!(fixture.agent(&held).agent.status, AgentStatus::Queued);
+
+    let mut settings = setup::ProjectSettings::default();
+    settings.defaults.model = Some(on_test("m"));
+    fixture.manager.save_project_settings(&fixture.project.id, settings).unwrap();
+    fixture.wait_for(&held, AgentStatus::Idle).await;
+    assert_eq!(fixture.agent(&held).runtime, Some(Runtime::Engine), "it ran on the provider, not in Claude Code");
+}
+
+#[tokio::test]
 async fn one_models_own_limit_does_not_hold_other_tasks() {
     let fixture = Fixture::new("limit-one-model");
     use_up_as(&fixture, 3600, "seven_day_opus");

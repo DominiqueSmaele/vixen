@@ -117,7 +117,7 @@ impl AgentManager {
         if edited.as_deref().is_some_and(|plan| plan.trim().is_empty()) {
             return Err("Write the plan the agent should follow, or approve it as it is.".into());
         }
-        let settings_mode = self.options.lock().unwrap().permission_mode.clone();
+        let settings_mode = self.options_of(id).permission_mode;
         let waiting = self.is_waiting_on_hub(request_id);
         let (index, input, on_hub) = self
             .update(id, |saved| {
@@ -132,7 +132,7 @@ impl AgentManager {
                 }
                 let answer = PlanReview::Approved { mode: mode.to_string(), edited: edited.is_some() };
                 let index = saved.transcript.review_plan(request_id, answer, input.clone())?;
-                // The Settings page's mode, when that's the one picked; never Plan, which would plan again.
+                // The default mode, when that's the one picked; never Plan, which would plan again.
                 saved.agent.permission_mode = (mode != settings_mode).then(|| mode.to_string());
                 let on_hub = hands_plans_over_on_hub(saved);
                 settle_after_review(saved, index, on_hub && !waiting);
@@ -197,8 +197,8 @@ impl AgentManager {
     }
 
     /// The mode a plan is carried out in when the user doesn't pick one.
-    pub(super) fn default_mode_after_plan(&self) -> String {
-        mode_after_plan(&self.options.lock().unwrap().permission_mode).to_string()
+    pub(super) fn default_mode_after_plan(&self, id: &str) -> String {
+        mode_after_plan(&self.options_of(id).permission_mode).to_string()
     }
 
     /// Tell the running agent its plan is approved, and let it go on in `mode` without starting

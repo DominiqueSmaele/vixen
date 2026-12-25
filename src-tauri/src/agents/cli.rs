@@ -265,7 +265,7 @@ impl AgentManager {
         if self.allowance(id).is_none() {
             return;
         }
-        let name = self.options.lock().unwrap().runtime(choice.as_ref()).name();
+        let name = self.options_of(id).runtime(choice.as_ref()).name();
         let text =
             format!("{name} doesn't say what its turns cost, so this agent's spending limit can't stop it. Agents on Claude Code, Anthropic or OpenRouter keep to their limit.");
         let said = self.update(id, |saved| {
