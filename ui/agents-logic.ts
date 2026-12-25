@@ -1,6 +1,8 @@
 // Pure helpers for the Agents view: no DOM, no Tauri, so they can be tested without a browser.
 import { mention } from './files-logic.ts';
 import type { MenuEntry } from './context-menu.ts';
+import { limitedUntil } from './claude-accounts-logic.ts';
+import type { ClaudeAccount } from './rust/ClaudeAccount.ts';
 import type { AgentView } from './rust/AgentView.ts';
 import type { CodeMapSaved } from './rust/CodeMapSaved.ts';
 import type { Context } from './rust/Context.ts';
@@ -250,19 +252,18 @@ export function limitWaitLabel(wait: { until: number }, now = new Date()): strin
 
 /**
  * When a waiting task can start, in Unix seconds, if the Claude limit is what holds it: it would
- * run on Claude Code's sign-in, and that plan's limit stopped another task. Null otherwise.
+ * run on Claude Code's sign-in, and the limit of its account stopped another task. Null otherwise.
  */
 export function heldByLimitUntil(
-    agent: Pick<AgentView, 'choice'>,
-    agents: Pick<AgentView, 'limit_wait' | 'archived'>[],
+    agent: Pick<AgentView, 'choice' | 'claude_account'>,
+    agents: Pick<AgentView, 'limit_wait' | 'archived' | 'claude_account'>[],
     defaultProvider: string,
     nowSeconds = Date.now() / 1000,
+    accounts: ClaudeAccount[] = [],
 ): number | null {
     const provider = agent.choice ? agent.choice.provider : defaultProvider;
     if (provider !== '' && provider !== 'claude_code') return null;
-    const waits = agents.filter((other) => !other.archived && other.limit_wait?.whole_plan).map((other) => other.limit_wait?.until ?? 0);
-    const until = Math.max(0, ...waits);
-    return until > nowSeconds ? until : null;
+    return limitedUntil(agent.claude_account, agents, accounts, nowSeconds);
 }
 
 function needsAttention(agent: AgentView): boolean {

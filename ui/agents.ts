@@ -51,6 +51,8 @@ import { clearTerminal, focusTerminal, mountTerminal } from './terminal.ts';
 import { openCodeGraph } from './graph.ts';
 import { closeCommandMenu, commandMenuHtml, commandMenuKey, type CommandsFor, reopenCommandMenu, updateCommandMenu } from './commands.ts';
 import { ownAction } from './commands-logic.ts';
+import { accountName } from './claude-accounts-logic.ts';
+import { claudeAccounts, movingTo, openAccountMenu } from './claude-accounts.ts';
 
 /** An image waiting in a composer: what Vixen takes, and a data URL to show it. */
 type Upload = { media_type: string; data: string; url: string };
@@ -779,7 +781,7 @@ function statusLineHtml(agent: AgentView): string {
         case 'queued': {
             const first = agent.after ? agentState.agents.find((candidate) => candidate.id === agent.after) : null;
             const archivedFirst = agent.after ? agentState.archived.find((candidate) => candidate.id === agent.after) : null;
-            const limited = Agents.heldByLimitUntil(agent, agentState.agents, Settings.parseChoice(agentState.defaultModel).provider) !== null;
+            const limited = Agents.heldByLimitUntil(agent, agentState.agents, Settings.parseChoice(agentState.defaultModel).provider, undefined, claudeAccounts()) !== null;
             const why = agent.after
                 ? first
                     ? `Starts once “${escapeHtml(first.title)}” is merged`
@@ -806,8 +808,11 @@ function statusLineHtml(agent: AgentView): string {
                 const step = agentState.budgetStep;
                 return `<div class="status-line attention">${agentIcons.coin} Reached its ${escapeHtml(Agents.formatCost(agent.budget_usd))} spending limit.<button class="link-button" data-action="raise-budget">Allow ${escapeHtml(Agents.formatCost(step))} more</button></div>`;
             }
+            if (movingTo(agent.id)) {
+                return `<div class="status-line"><span class="spinner"></span> Moving to “${escapeHtml(movingTo(agent.id))}”…</div>`;
+            }
             if (agent.limit_wait) {
-                return `<div class="status-line">${agentIcons.clock} ${escapeHtml(Agents.limitWaitLabel(agent.limit_wait))}<button class="link-button" data-action="continue">Continue now</button><button class="link-button" data-action="cancel-limit-wait" title="Leave it stopped after the reset">Cancel</button></div>`;
+                return `<div class="status-line wraps">${agentIcons.clock} ${escapeHtml(Agents.limitWaitLabel(agent.limit_wait))}<button class="link-button" data-action="continue">Continue now</button><button class="link-button" data-action="other-account" aria-haspopup="menu">Continue on another account</button><button class="link-button" data-action="cancel-limit-wait" title="Leave it stopped after the reset">Cancel</button></div>`;
             }
             const ending = Agents.pullRequestEnding(agent);
             if (ending) {
@@ -841,10 +846,19 @@ function sidePanelHtml(agent: AgentView): string {
         <div class="panel-section">
             ${looking ? '' : worktreeRowsHtml(agent, finish, totals)}
             <div class="panel-row static" title="${escapeHtml(agentModelLabel(agent))}">${agentIcons.bot}<span>Model</span><span class="panel-value panel-model">${escapeHtml(agentModelLabel(agent))}</span></div>
+            ${accountRowHtml(agent)}
             ${agent.cost_usd > 0 || agent.budget_usd ? `<div class="panel-row static">${agentIcons.coin}<span>Cost</span><span class="panel-value">${escapeHtml(Agents.budgetState(agent)?.label ?? Agents.formatCost(agent.cost_usd))}</span></div>` : ''}
             ${Agents.tokenTotal(agent.tokens) > 0 ? `<div class="panel-row static" title="${escapeHtml(Agents.tokenBreakdown(agent.tokens))}">${agentIcons.tokens}<span>Tokens</span><span class="panel-value">${escapeHtml(Agents.formatTokens(Agents.tokenTotal(agent.tokens)))}</span></div>` : ''}
             ${savedRowHtml(agent)}
         </div>`;
+}
+
+/** The Claude account a task runs on, when that isn't the default one. */
+function accountRowHtml(agent: AgentView): string {
+    const name = accountName(agent, claudeAccounts());
+    return name
+        ? `<div class="panel-row static" id="panel-account" title="The Claude account this task runs on">${agentIcons.key}<span>Account</span><span class="panel-value panel-text">${escapeHtml(name)}</span></div>`
+        : '';
 }
 
 /** What the code map saved this chat in all, once the chat used tokens. */
@@ -3548,6 +3562,11 @@ function handleAction(action: string, agent: AgentView | null): void {
         case 'continue':
             if (agent) call('continue_agent', { id: agent.id }).catch(() => {});
             break;
+        case 'other-account': {
+            const button = $('#status-line [data-action="other-account"]');
+            if (agent && button) void openAccountMenu(button, agent, () => agentState.agents).catch(() => {});
+            break;
+        }
         case 'cancel-limit-wait':
             if (agent) call('cancel_limit_wait', { id: agent.id }).catch(() => {});
             break;
@@ -4189,6 +4208,7 @@ async function listenToAgents(): Promise<void> {
 
 async function initAgents(): Promise<void> {
     bindAgentEvents();
+    window.addEventListener('vixen:claude-accounts-changed', renderAgentsAll);
     await listenToAgents();
     const [projects, agents, templates, archived] = await Promise.all([
         invoke<Project[]>('list_projects'),

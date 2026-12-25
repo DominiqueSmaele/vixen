@@ -1001,6 +1001,49 @@ fn spending(manager: State<Arc<AgentManager>>) -> agents::spending::Spending {
 }
 
 /// The spending of the last `days` days and how its tasks ended, for the usage history.
+/// Go on with a task the Claude limit stopped on another account; an empty one is the default.
+#[tauri::command]
+async fn continue_on_account(manager: State<'_, Arc<AgentManager>>, id: String, account: String) -> Result<(), String> {
+    manager.continue_on_account(&id, agents::accounts::picked(&account)).await
+}
+
+/// The Claude accounts tasks can run on, the default one first.
+#[tauri::command]
+fn claude_accounts(manager: State<Arc<AgentManager>>) -> Vec<agents::accounts::ClaudeAccount> {
+    manager.claude_accounts()
+}
+
+/// Whether each Claude account is signed in, and to what.
+#[tauri::command]
+async fn claude_sign_ins(manager: State<'_, Arc<AgentManager>>) -> Result<Vec<agents::accounts::ClaudeSignIn>, String> {
+    manager.claude_sign_ins().await
+}
+
+/// Add a Claude account, and open Terminal to sign in to it.
+#[tauri::command]
+async fn add_claude_account(manager: State<'_, Arc<AgentManager>>, name: String) -> Result<(), String> {
+    let id = manager.add_claude_account(&name)?;
+    open_with_system(&[manager.claude_account_sign_in_script(&id).await?.display().to_string()])
+}
+
+#[tauri::command]
+fn rename_claude_account(manager: State<Arc<AgentManager>>, id: String, name: String) -> Result<(), String> {
+    manager.rename_claude_account(&id, &name)
+}
+
+/// Sign in to an extra Claude account in Terminal.
+#[tauri::command]
+async fn sign_in_to_claude_account(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<(), String> {
+    open_with_system(&[manager.claude_account_sign_in_script(&id).await?.display().to_string()])
+}
+
+/// Sign out of an extra Claude account and take it off the list. Gives the folder its
+/// conversations stay in.
+#[tauri::command]
+async fn remove_claude_account(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<String, String> {
+    manager.remove_claude_account(&id).await.map(|folder| folder.display().to_string())
+}
+
 #[tauri::command]
 fn usage_history(manager: State<Arc<AgentManager>>, days: i64) -> agents::spending::History {
     manager.usage_history(days)
@@ -2060,6 +2103,13 @@ fn main() {
             fork_agent,
             continue_agent,
             cancel_limit_wait,
+            continue_on_account,
+            claude_accounts,
+            claude_sign_ins,
+            add_claude_account,
+            rename_claude_account,
+            sign_in_to_claude_account,
+            remove_claude_account,
             raise_budget,
             attachment_data,
             set_linear_key,

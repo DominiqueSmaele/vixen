@@ -3,7 +3,7 @@
 use super::*;
 
 /// Have every message end at the plan's session limit, which resets in `seconds`.
-fn use_up(fixture: &Fixture, seconds: i64) {
+pub(super) fn use_up(fixture: &Fixture, seconds: i64) {
     use_up_as(fixture, seconds, "five_hour");
 }
 
@@ -13,12 +13,12 @@ fn use_up_as(fixture: &Fixture, seconds: i64, kind: &str) {
 }
 
 /// The limit resets: messages are answered again, and every waiting task is due.
-fn reset(fixture: &Fixture) {
+pub(super) fn reset(fixture: &Fixture) {
     std::fs::remove_file(fixture.test.root.join("claude.log.limited")).unwrap();
     make_due(fixture);
 }
 
-fn make_due(fixture: &Fixture) {
+pub(super) fn make_due(fixture: &Fixture) {
     for saved in fixture.manager.agents.lock().unwrap().values_mut() {
         if let Some(wait) = saved.agent.limit_wait.as_mut() {
             wait.until = Stamp::now().millis() / 1000 - 1;
@@ -26,21 +26,21 @@ fn make_due(fixture: &Fixture) {
     }
 }
 
-fn waits(fixture: &Fixture, id: &str) -> bool {
+pub(super) fn waits(fixture: &Fixture, id: &str) -> bool {
     fixture.manager.agent(id).unwrap().limit_wait.is_some()
 }
 
 /// How often the task was told to go on.
-fn went_on(fixture: &Fixture, id: &str) -> usize {
+pub(super) fn went_on(fixture: &Fixture, id: &str) -> usize {
     user_texts(&fixture.manager.transcript(id).unwrap()).iter().filter(|text| text.starts_with("Your Claude limit stopped")).count()
 }
 
-fn turns(fixture: &Fixture, id: &str) -> usize {
+pub(super) fn turns(fixture: &Fixture, id: &str) -> usize {
     fixture.manager.transcript(id).unwrap().iter().filter(|entry| matches!(entry, Entry::TurnEnded { .. })).count()
 }
 
 /// A new task the limit stopped.
-async fn stopped(fixture: &Fixture, prompt: &str) -> String {
+pub(super) async fn stopped(fixture: &Fixture, prompt: &str) -> String {
     let id = fixture.manager.create(&fixture.project.id, prompt).unwrap().agent.id;
     fixture.wait_until(|| waits(fixture, &id)).await;
     id

@@ -105,6 +105,19 @@ pub async fn claude_code(launch: &Launch) -> ClaudeCodeStatus {
     ClaudeCodeStatus { installed: true, path: launch.claude.display().to_string(), version: version.split_whitespace().next().unwrap_or_default().to_string(), signed_in, plan }
 }
 
+/// What `claude auth status --json` prints, signed in or not; None when it couldn't be asked.
+pub async fn auth_status(launch: &Launch) -> Option<String> {
+    let output = output_of(&launch.claude, &["auth", "status", "--json"], &launch.env).await?;
+    let status = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    // Signed out, it says so and fails.
+    serde_json::from_str::<Value>(&status).is_ok_and(|status| status["loggedIn"].is_boolean()).then_some(status)
+}
+
+/// Have Claude Code sign out of the account `launch` runs on. Whether it did.
+pub async fn sign_out(launch: &Launch) -> bool {
+    ask(&launch.claude, &["auth", "logout"], &launch.env).await.is_some()
+}
+
 /// Whether `claude auth status --json` says it's signed in, and to what.
 pub fn sign_in(json: &str) -> (bool, String) {
     let Ok(status) = serde_json::from_str::<Value>(json) else { return (false, String::new()) };
@@ -177,6 +190,12 @@ pub fn version_in(printed: &str) -> String {
 
 /// What `program args` prints, if it ends well within `ASK_TIMEOUT`.
 async fn ask(program: &Path, args: &[&str], env: &[(String, String)]) -> Option<String> {
+    let output = output_of(program, args, env).await?;
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// What `program` printed and how it ended; None when it didn't start or took too long.
+async fn output_of(program: &Path, args: &[&str], env: &[(String, String)]) -> Option<std::process::Output> {
     let child = Command::new(program)
         .args(args)
         .env_clear()
@@ -187,8 +206,7 @@ async fn ask(program: &Path, args: &[&str], env: &[(String, String)]) -> Option<
         .process_group(0)
         .kill_on_drop(true)
         .output();
-    let output = tokio::time::timeout(ASK_TIMEOUT, child).await.ok()?.ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    tokio::time::timeout(ASK_TIMEOUT, child).await.ok()?.ok()
 }
 
 /// Where Claude Code keeps its sessions, one folder per folder it worked in.
@@ -314,14 +332,32 @@ pub fn expand_home(path: &Path, home: &Path) -> PathBuf {
 /// A file Terminal opens and runs: `claude auth login` to sign in, or Claude Code's
 /// installer when there's no `claude` yet. Returns its path.
 pub fn write_sign_in_script(dir: &Path, claude: Option<&Path>) -> Result<PathBuf, String> {
-    let quoted = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
     let body = match claude {
         Some(claude) => format!("{} auth login\n", quoted(&claude.display().to_string())),
         None => "curl -fsSL https://claude.ai/install.sh | bash && ~/.local/bin/claude auth login\n".to_string(),
     };
+    write_terminal_script(dir, "Sign in to Claude Code.command", &body)
+}
+
+/// The same for an extra account, whose sign-in Claude Code keeps with its config folder
+/// `config`. The variables `without` would have it use another sign-in.
+pub fn write_account_sign_in_script(dir: &Path, claude: &Path, config: &Path, without: &[&str]) -> Result<PathBuf, String> {
+    let [claude, folder] = [claude, config].map(|path| quoted(&path.display().to_string()));
+    // Its own file, so signing in to two accounts at once can't mix them up.
+    let name = format!("Sign in to Claude Code {}.command", config.file_name().unwrap_or_default().to_string_lossy());
+    let body = format!("unset {}\nCLAUDE_CONFIG_DIR={folder} {claude} auth login --claudeai\n", without.join(" "));
+    write_terminal_script(dir, &name, &body)
+}
+
+/// `text` as one word for the shell.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+fn write_terminal_script(dir: &Path, name: &str, body: &str) -> Result<PathBuf, String> {
     let script = format!("#!/bin/zsh -l\nclear\n{body}echo\necho 'You can close this window and go back to Vixen.'\n");
     std::fs::create_dir_all(dir).map_err(|e| format!("Couldn't make {}: {e}", dir.display()))?;
-    let path = dir.join("Sign in to Claude Code.command");
+    let path = dir.join(name);
     std::fs::write(&path, script).map_err(|e| format!("Couldn't write {}: {e}", path.display()))?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(|e| format!("Couldn't make {} runnable: {e}", path.display()))?;
     Ok(path)
@@ -456,6 +492,15 @@ mod tests {
         let home_relative = folders_in(Path::new("~"), "proj", &test.root).unwrap();
         assert_eq!(home_relative.len(), 1);
         assert!(folders_in(&test.root.join("nothing-here"), "", Path::new("/")).unwrap_err().contains("nothing-here"));
+    }
+
+    #[test]
+    fn an_accounts_sign_in_file_names_its_folder_and_leaves_out_other_sign_ins() {
+        let test = TestRepo::new("setup-account-sign-in");
+        let path = write_account_sign_in_script(&test.root, Path::new("/bin/claude"), Path::new("/My data/a1"), &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]).unwrap();
+        let script = std::fs::read_to_string(&path).unwrap();
+        assert!(script.contains("unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN\nCLAUDE_CONFIG_DIR='/My data/a1' '/bin/claude' auth login --claudeai\n"), "{script}");
+        assert!(path.ends_with("Sign in to Claude Code a1.command"));
     }
 
     #[test]

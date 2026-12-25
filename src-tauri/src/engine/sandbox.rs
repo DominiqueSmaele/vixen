@@ -83,6 +83,8 @@ impl Sandbox {
             secret.extend(HOME_SECRETS.iter().map(|folder| home.join(folder)));
             // Claude Code's memory of the project, kept under the checkout's path and the worktree's.
             let claude = var("CLAUDE_CONFIG_DIR").map_or_else(|| home.join(".claude"), |folder| real(&folder));
+            // Its sign-in, for when the Keychain couldn't keep it.
+            secret.push(claude.join(".credentials.json"));
             let checkout = common.as_deref().and_then(Path::parent).map(Path::to_path_buf);
             for folder in [Some(root.clone()), checkout].into_iter().flatten() {
                 writable.push(claude.join("projects").join(claude_project_name(&folder)).join("memory"));

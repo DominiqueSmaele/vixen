@@ -4878,6 +4878,28 @@ button.panel-row:hover {
     height: 14px;
 }
 
+.status-line.wraps {
+    flex-wrap: wrap;
+}
+
+.claude-account {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 8px 0;
+}
+
+.claude-account + .claude-account {
+    border-top: 1px solid var(--border);
+}
+
+.claude-account-actions {
+    display: flex;
+    flex-shrink: 0;
+    gap: 4px;
+}
+
 .status-activity {
     min-width: 0;
     overflow: hidden;

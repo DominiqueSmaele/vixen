@@ -333,6 +333,7 @@ impl AgentManager {
                 saved.agent.status = AgentStatus::Idle;
             }
             saved.agent.limit_wait = None;
+            saved.agent.account_move = None;
             // A reviewer has no files of its own to save: the worktree is its author's.
             saved.agent.archived = Some(Archived::now(if saved.agent.role == Role::Reviewer { Step::Done } else { Step::Saving }));
             saved.agent.restoring = None;

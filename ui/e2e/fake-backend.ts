@@ -3,6 +3,8 @@
 // tests drive it from outside through `window.vixenFake`. Loaded before main.ts.
 
 import type { AgentFile } from '../rust/AgentFile.ts';
+import type { ClaudeAccount } from '../rust/ClaudeAccount.ts';
+import type { ClaudeSignIn } from '../rust/ClaudeSignIn.ts';
 import type { AgentView } from '../rust/AgentView.ts';
 import type { ArchivedTask } from '../rust/ArchivedTask.ts';
 import type { Branches } from '../rust/Branches.ts';
@@ -47,6 +49,10 @@ export type Scenario = {
     keeps?: Record<string, string>;
     transcripts?: Record<string, Entry[]>;
     usage?: Usage | null;
+    /** Claude accounts besides the default one. */
+    accounts?: ClaudeAccount[];
+    /** How each account is signed in; by default the default one is. */
+    signIns?: ClaudeSignIn[];
     /** What Settings › Storage measures each task to take. */
     sizes?: TaskSize[];
     /** What agents spent in the last seven days. */
@@ -486,6 +492,8 @@ const state = {
         scenario.usage === undefined
             ? { session: { utilization: 0.12, resets_at: now + 2580, status: 'allowed' }, weekly: { utilization: 0.4, resets_at: now + 4 * 86400, status: 'allowed' } }
             : scenario.usage,
+    accounts: [{ id: '', name: 'Default', usage: null, limited_until: null }, ...(scenario.accounts ?? [])] as ClaudeAccount[],
+    signIns: scenario.signIns ?? [{ id: '', signed_in: true, plan: 'Claude Team plan', email: 'ann@example.com', same_as: null }],
     preferences: { ...preferences, ...scenario.preferences },
     projects: [
         ...(scenario.noProjects ? [] : [shop]),
@@ -603,6 +611,7 @@ const quiet = new Set([
     'continue_agent',
     'redo_reply',
     'cancel_limit_wait',
+    'sign_in_to_claude_account',
     'take_snapshot',
     'set_service_port',
     'save_relay',
@@ -932,6 +941,33 @@ async function invoke(command: string, args: Record<string, unknown> = {}): Prom
                     code_map: { tokens: 1_234_000, cost_usd: 3.4 },
                 }
             );
+        case 'claude_accounts':
+            return state.accounts;
+        case 'claude_sign_ins':
+            return state.accounts.map(
+                (account) => state.signIns.find((signIn) => signIn.id === account.id) ?? { id: account.id, signed_in: false, plan: '', email: '', same_as: null },
+            );
+        case 'add_claude_account':
+            state.accounts = [...state.accounts, { id: `account-${state.accounts.length}`, name: String(args.name), usage: null, limited_until: null }];
+            emit('claude-accounts-changed', state.accounts);
+            return null;
+        case 'rename_claude_account':
+            state.accounts = state.accounts.map((account) => (account.id === id ? { ...account, name: String(args.name) } : account));
+            emit('claude-accounts-changed', state.accounts);
+            return null;
+        case 'remove_claude_account':
+            state.accounts = state.accounts.filter((account) => account.id !== id);
+            emit('claude-accounts-changed', state.accounts);
+            return `/Users/me/Library/Application Support/be.vulpo.vixen/claude-accounts/${id}`;
+        case 'continue_on_account': {
+            const moved = state.agents.find((candidate) => candidate.id === id);
+            if (moved) {
+                const now: AgentView = { ...moved, status: 'working', limit_wait: null, claude_account: String(args.account) || null };
+                state.agents = state.agents.map((candidate) => (candidate.id === id ? now : candidate));
+                emit('agent-changed', now);
+            }
+            return null;
+        }
         case 'claude_usage':
             return state.usage;
         case 'webhook_status':

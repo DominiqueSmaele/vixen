@@ -59,6 +59,7 @@ export function agent(fields: Partial<AgentView> = {}): AgentView {
         note: null,
         interrupted: false,
         limit_wait: null,
+        claude_account: null,
         budget_usd: null,
         pull_request_watch: { state: '', seen: [] },
         merged: false,
