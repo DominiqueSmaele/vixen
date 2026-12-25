@@ -2141,7 +2141,7 @@ async fn waits_for_permission_and_continues_after_allowing() {
     assert_eq!(fixture.manager.attention_count(), 1);
     // The notification follows the status change.
     fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == "Allow Bash?")).await;
-    assert!(fixture.host.alerts.lock().unwrap().contains(&(Alert::NeedsYou, "Allow Bash?".into())), "it plays the sound for needing you");
+    assert!(fixture.host.alerts.lock().unwrap().contains(&(Alert::NeedsPermission, "Allow Bash?".into())), "it plays the sound for needing you");
     assert!(fixture.manager.merge(&id, "Too early").await.unwrap_err().contains("still working"));
 
     let before = fixture.host.events.lock().unwrap().len();
@@ -2870,7 +2870,7 @@ async fn a_failed_check_goes_back_to_the_agent_until_it_has_failed_as_often_as_t
     with_check(&fixture, "echo '1 failing: cart adds items'; exit 1", 2);
     let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
     fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == "The check still fails.")).await;
-    assert!(fixture.host.alerts.lock().unwrap().contains(&(Alert::NeedsYou, "The check still fails.".into())), "a failing check needs you");
+    assert!(fixture.host.alerts.lock().unwrap().contains(&(Alert::Stopped, "The check still fails.".into())), "a failing check needs you");
     let view = fixture.wait_for(&id, AgentStatus::Idle).await;
     let transcript = fixture.manager.transcript(&id).unwrap();
     assert_eq!(checks(&transcript).len(), 2, "{transcript:?}");
@@ -3671,6 +3671,7 @@ async fn a_pull_request_that_needs_a_persons_approval_says_so_once_and_merges_on
     fixture.manager.check_pull_requests().await;
     let said = entry_texts(&fixture.manager.transcript(&id).unwrap());
     assert_eq!(said.matches("GitHub needs someone to approve the pull request").count(), 1, "said once: {said}");
+    assert!(fixture.host.alerts.lock().unwrap().iter().any(|(alert, why)| *alert == Alert::Stopped && why.contains("approve the pull request")), "a merge that waits for someone");
     assert!(!std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge"));
 
     std::fs::write(root.join("pr.json"), pr("APPROVED").to_string()).unwrap();
@@ -9013,6 +9014,7 @@ async fn claude_code_plans_first_and_carries_out_the_approved_plan_in_the_mode_p
     let (request_id, plan) = pending_plan(&fixture, &id).expect("the plan waits for the user");
     assert_eq!(plan, "1. Add shout().");
     fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(title, _)| title.ends_with("has a plan"))).await;
+    assert_eq!(fixture.host.alerts.lock().unwrap().last().unwrap().0, Alert::PlanReady, "told apart from asking for permission");
     assert_eq!(fixture.manager.attention_count(), 1);
 
     assert!(fixture.manager.approve_plan(&id, &request_id, "plan", None).unwrap_err().contains("can't stay in Plan"));

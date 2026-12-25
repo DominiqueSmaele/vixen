@@ -57,7 +57,7 @@ async fn a_task_the_limit_stops_goes_on_once_after_the_reset_and_not_before() {
     assert!((3600..3700).contains(&ahead), "just after the reset: {ahead}");
     // The user hears of it a moment after.
     let told = "Stopped at the Claude limit. It goes on once that resets.";
-    fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == told)).await;
+    fixture.wait_until(|| fixture.host.alerts.lock().unwrap().contains(&(Alert::Stopped, told.into()))).await;
 
     fixture.manager.go_on_after_resets();
     assert_eq!((went_on(&fixture, &id), waits(&fixture, &id)), (0, true), "not before the reset");

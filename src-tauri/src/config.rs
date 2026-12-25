@@ -1,5 +1,6 @@
 use crate::agents::{ModelChoice, branches, pull_request::MERGE_METHODS, writing};
 use crate::dictation;
+use crate::notify_rules::{self, Events};
 use crate::providers::{self, Provider};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -345,18 +346,41 @@ fn is_font_name(name: &str) -> bool {
     name.chars().count() <= MAX_FONT_NAME && !name.chars().any(char::is_control)
 }
 
-/// What a notification is for, which picks its sound.
+/// What a notification is for, which picks its sound and whether the user wants it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Alert {
-    /// A task finished its turn, or mail was caught.
+    /// A task finished its turn, or was merged on its own.
     Finished,
-    /// A task asks for permission, has a plan to approve, stopped with an error or failed, or its snooze ended.
-    NeedsYou,
+    /// Mail was caught.
+    Mail,
+    /// A task asks for permission.
+    NeedsPermission,
+    /// A task has a plan to approve.
+    PlanReady,
+    /// A task failed or stopped before it was done: on an error, at the Claude limit, or because
+    /// its check, its merge or bringing it back didn't work out.
+    Stopped,
+    /// A task's snooze ended.
+    SnoozeOver,
     /// A task's pull request was found merged on GitHub: shown without a sound, as no task
     /// just finished or needs the user.
     MergedOnGitHub,
     /// Vixen deleted old archived tasks by itself: shown without a sound.
     CleanedUp,
+}
+
+impl Alert {
+    /// What the end of a turn is: done, unless it stopped on an error or `waits` for an answer.
+    /// Only a plan still waits for one then, as other questions expire with their turn.
+    pub fn for_ended_turn(failed: bool, waits: bool) -> Self {
+        if failed {
+            Self::Stopped
+        } else if waits {
+            Self::PlanReady
+        } else {
+            Self::Finished
+        }
+    }
 }
 
 /// The choices on the Settings page.
@@ -521,6 +545,19 @@ pub struct Preferences {
     pub dictation: bool,
     /// The language dictated in, such as `nl-BE`; empty, also in older settings, is the Mac's.
     pub dictation_language: String,
+    /// The events the Mac notifies about, with a banner and a sound.
+    pub mac_events: Events,
+    /// The events the phone notifies about.
+    pub phone_events: Events,
+    /// Notify about nothing from `quiet_from` to `quiet_to`. Off in older settings.
+    pub quiet_hours: bool,
+    /// When quiet hours start, such as `22:00`.
+    pub quiet_from: String,
+    /// When quiet hours are over, on the next day when it's earlier than `quiet_from`.
+    pub quiet_to: String,
+    /// How many minutes this Mac goes unused before the user counts as away: one of
+    /// `phone::AWAY_AFTER`. Older settings get five, as it always was.
+    pub phone_away_after: String,
 }
 
 fn default_compact_at() -> String {
@@ -588,6 +625,12 @@ impl Default for Preferences {
             branch_prefix: branches::DEFAULT_PREFIX.into(),
             dictation: true,
             dictation_language: String::new(),
+            mac_events: Events::default(),
+            phone_events: Events::default(),
+            quiet_hours: false,
+            quiet_from: "22:00".into(),
+            quiet_to: "08:00".into(),
+            phone_away_after: "5".into(),
         }
     }
 }
@@ -650,6 +693,12 @@ impl Preferences {
         }
         check(&self.phone, crate::phone::SERVICES, "phone notification service")?;
         check(&self.phone_when, crate::phone::WHEN, "time to notify the phone")?;
+        check(&self.phone_away_after, crate::phone::AWAY_AFTER, "time until you count as away")?;
+        for time in [&self.quiet_from, &self.quiet_to] {
+            if !notify_rules::is_offered_time(time) {
+                return Err(format!("Unknown time for quiet hours: {time}"));
+            }
+        }
         for sound in [&self.sound, &self.needs_you_sound] {
             if !is_sound(sound) {
                 return Err(format!("Unknown sound: {sound}"));
@@ -702,6 +751,9 @@ impl Preferences {
         keep_offered(&mut self.terminal_position, &listed(TERMINAL_POSITIONS), defaults.terminal_position);
         keep_offered(&mut self.phone, &listed(crate::phone::SERVICES), defaults.phone);
         keep_offered(&mut self.phone_when, &listed(crate::phone::WHEN), defaults.phone_when);
+        keep_offered(&mut self.phone_away_after, &listed(crate::phone::AWAY_AFTER), defaults.phone_away_after);
+        keep_offered(&mut self.quiet_from, &notify_rules::is_offered_time, defaults.quiet_from);
+        keep_offered(&mut self.quiet_to, &notify_rules::is_offered_time, defaults.quiet_to);
         keep_offered(&mut self.sound, &is_sound, defaults.sound);
         keep_offered(&mut self.needs_you_sound, &is_sound, defaults.needs_you_sound);
         keep_offered(&mut self.writing_style, &listed(writing::STYLES), defaults.writing_style);
@@ -749,8 +801,8 @@ impl Preferences {
     /// The sound to play for this kind of notification; empty is silence.
     pub fn sound_for(&self, alert: Alert) -> &str {
         match alert {
-            Alert::Finished => &self.sound,
-            Alert::NeedsYou => &self.needs_you_sound,
+            Alert::Finished | Alert::Mail => &self.sound,
+            Alert::NeedsPermission | Alert::PlanReady | Alert::Stopped | Alert::SnoozeOver => &self.needs_you_sound,
             Alert::MergedOnGitHub | Alert::CleanedUp => "",
         }
     }
@@ -961,6 +1013,9 @@ mod tests {
             ("font name", Box::new(|p| p.code_font = "Menlo\n".into())),
             ("sound", Box::new(|p| p.sound = "../../etc/passwd".into())),
             ("sound", Box::new(|p| p.needs_you_sound = "../../etc/passwd".into())),
+            ("count as away", Box::new(|p| p.phone_away_after = "7".into())),
+            ("quiet hours", Box::new(|p| p.quiet_from = "22:15".into())),
+            ("quiet hours", Box::new(|p| p.quiet_to = "25:00".into())),
         ];
         for (what, change) in cases {
             let mut preferences = Preferences::default();
@@ -1074,9 +1129,46 @@ mod tests {
     fn vixens_own_sounds_are_accepted_for_either_kind_of_notification() {
         let preferences = Preferences { sound: "marimba".into(), needs_you_sound: "knock".into(), ..Preferences::default() };
         assert!(preferences.validate(&[]).is_ok());
-        assert_eq!((preferences.sound_for(Alert::Finished), preferences.sound_for(Alert::NeedsYou)), ("marimba", "knock"));
+        for done in [Alert::Finished, Alert::Mail] {
+            assert_eq!(preferences.sound_for(done), "marimba", "{done:?}");
+        }
+        for needs_you in [Alert::NeedsPermission, Alert::PlanReady, Alert::Stopped, Alert::SnoozeOver] {
+            assert_eq!(preferences.sound_for(needs_you), "knock", "{needs_you:?}");
+        }
         let silent = Preferences { needs_you_sound: String::new(), ..Preferences::default() };
         assert!(silent.validate(&[]).is_ok());
+    }
+
+    #[test]
+    fn settings_from_before_notifications_could_be_picked_hear_everything_and_count_as_away_after_five_minutes() {
+        let path = temp_path("before-notification-choices");
+        std::fs::write(&path, r#"{"preferences": {"banners": false, "sound": "Hero", "phone": "ntfy", "phone_when": "always"}}"#).unwrap();
+        let saved = Config::load(&path).preferences;
+        let as_before = Preferences { banners: false, sound: "Hero".into(), phone: "ntfy".into(), phone_when: "always".into(), ..Preferences::default() };
+        assert_eq!(saved, as_before);
+        assert_eq!((saved.mac_events, saved.phone_events), (Events::default(), Events::default()));
+        assert_eq!((saved.quiet_hours, saved.phone_away_after.as_str()), (false, "5"));
+        let partly: Preferences = serde_json::from_str(r#"{"phone_events": {"finished": false}}"#).unwrap();
+        assert_eq!(partly.phone_events, Events { finished: false, ..Events::default() }, "an event it doesn't name stays on");
+    }
+
+    #[test]
+    fn a_turn_ends_done_stopped_or_with_a_plan_to_approve() {
+        assert_eq!(Alert::for_ended_turn(false, false), Alert::Finished);
+        assert_eq!(Alert::for_ended_turn(false, true), Alert::PlanReady);
+        assert_eq!(Alert::for_ended_turn(true, false), Alert::Stopped);
+        assert_eq!(Alert::for_ended_turn(true, true), Alert::Stopped, "the error is the news: its plan was told before");
+    }
+
+    #[test]
+    fn quiet_times_and_an_away_time_this_vixen_doesnt_offer_go_back_and_the_switches_stay() {
+        let saved = r#"{"quiet_hours": true, "quiet_from": "25:00", "quiet_to": "06:30", "phone_away_after": "0", "mac_events": {"plan_ready": false}}"#;
+        let mut preferences: Preferences = serde_json::from_str(saved).unwrap();
+        assert!(preferences.repair(&[]));
+        assert_eq!((preferences.quiet_from.as_str(), preferences.quiet_to.as_str(), preferences.phone_away_after.as_str()), ("22:00", "06:30", "5"));
+        assert!(preferences.quiet_hours && !preferences.mac_events.plan_ready);
+        assert_eq!(preferences.validate(&[]), Ok(()));
+        assert!(!preferences.repair(&[]));
     }
 
     #[test]

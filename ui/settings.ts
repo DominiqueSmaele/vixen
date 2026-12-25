@@ -814,14 +814,52 @@ function soundControlHtml(view: SettingsView, key: SoundPreference): string {
 
 function notificationsSectionHtml(view: SettingsView): string {
     const preferences = view.preferences;
-    return sectionHtml(
+    const general = sectionHtml(
         'Notifications',
-        rowHtml('Banners', 'Notify when an agent needs you or finishes.', toggleHtml('banners', preferences.banners), { words: 'alerts' }) +
+        rowHtml('Banners', 'Off plays only the sound.', toggleHtml('banners', preferences.banners), { words: 'alerts notify' }) +
             rowHtml('Sound when done', 'A task finished, or a mail was caught.', soundControlHtml(view, 'sound'), { words: 'audio chime alert' }) +
             rowHtml('Sound when it needs you', 'A task asks for permission, has a plan, or failed.', soundControlHtml(view, 'needs_you_sound'), { words: 'audio chime alert' }) +
             rowHtml('New mail', 'Also notify when a mail is caught.', toggleHtml('mail_notifications', preferences.mail_notifications)) +
-            phoneRowsHtml(view),
+            quietHoursRowsHtml(preferences),
     );
+    const events = sectionHtml(
+        'Notify about',
+        Settings.notifyEvents.map((row) => eventRowHtml(preferences, row)).join(''),
+        '',
+        'The end of a snooze notifies you whatever you pick.',
+    );
+    return general + events + sectionHtml('Phone', phoneRowsHtml(view));
+}
+
+/** The switch for quiet hours, and once it's on, from when to when. */
+function quietHoursRowsHtml(preferences: Preferences): string {
+    const { quiet_hours: on, quiet_from: from, quiet_to: to } = preferences;
+    const row = rowHtml('Quiet hours', 'No banners, sounds or phone notifications.', toggleHtml('quiet_hours', on), {
+        words: 'do not disturb dnd night sleep silence mute focus time',
+    });
+    if (!on) return row;
+    return (
+        row +
+        rowHtml(
+            'Quiet from',
+            Settings.quietTimesHelp(from, to),
+            `<div class="control-group quiet-times">
+                 ${dropdownHtml('quiet_from', from, Settings.quietTimes)}
+                 <span>to</span>
+                 ${dropdownHtml('quiet_to', to, Settings.quietTimes)}
+             </div>`,
+            { words: 'quiet hours start end until' },
+        )
+    );
+}
+
+/** One thing tasks notify about, with a checkbox for each device that can. */
+function eventRowHtml(preferences: Preferences, { event, label, help, words }: (typeof Settings.notifyEvents)[number]): string {
+    const boxes = Settings.notifyDevices(preferences.phone).map(
+        (device) =>
+            `<label class="checkbox"><input type="checkbox" data-events="${device.key}" data-event="${event}" ${preferences[device.key][event] ? 'checked' : ''}> ${device.label}</label>`,
+    );
+    return rowHtml(label, help, `<div class="control-group event-devices">${boxes.join('')}</div>`, { words });
 }
 
 /** A test notification is on its way to the phone. */
@@ -857,13 +895,16 @@ function phoneRowsHtml(view: SettingsView): string {
     );
     const when = rowHtml(
         'When',
-        'Away means this Mac went unused for five minutes.',
+        escapeHtml(Settings.phoneAwayHelp(view.preferences.phone_away_after)),
         `<div class="control-group">
              ${saved ? `<button class="button button-ghost" type="button" data-test-phone ${phoneTesting ? 'disabled' : ''}>Send Test</button>` : ''}
              ${dropdownHtml('phone_when', view.preferences.phone_when, Settings.phoneWhen)}
          </div>`,
     );
-    return row.replace('<div class="settings-row ', '<div id="phone-row" class="settings-row ') + address + when;
+    const away = view.preferences.phone_when
+        ? ''
+        : rowHtml('Away after', '', dropdownHtml('phone_away_after', view.preferences.phone_away_after, Settings.phoneAwayAfter), { words: 'idle unused minutes phone' });
+    return row.replace('<div class="settings-row ', '<div id="phone-row" class="settings-row ') + address + when + away;
 }
 
 async function savePhoneAddress(service: string, address: string, token: string): Promise<void> {
@@ -1512,14 +1553,16 @@ function renderSettings() {
     // Keep the caret in a field that survives the redraw (such as the model search).
     const focused = document.activeElement instanceof HTMLElement && root.contains(document.activeElement) ? document.activeElement : null;
     const search = focused?.dataset.modelSearch;
-    const { size, step } = focused?.dataset ?? {};
+    const { size, step, events, event } = focused?.dataset ?? {};
     const focusKey = search
         ? `[data-model-search="${CSS.escape(search)}"]`
         : focused?.id === 'code-font'
           ? '#code-font'
           : size && step
             ? `[data-size="${CSS.escape(size)}"][data-step="${CSS.escape(step)}"]`
-            : null;
+            : events && event
+              ? `[data-events="${CSS.escape(events)}"][data-event="${CSS.escape(event)}"]`
+              : null;
     const caret = focused instanceof HTMLInputElement ? focused.selectionStart : null;
 
     // The search field stays as it is, with its caret; only what's around it is drawn again.
@@ -1546,7 +1589,7 @@ function renderSettings() {
     if (focusKey) {
         const field = root.querySelector<HTMLElement>(focusKey);
         field?.focus();
-        if (field instanceof HTMLInputElement) field.setSelectionRange(caret, caret);
+        if (field instanceof HTMLInputElement && field.type !== 'checkbox') field.setSelectionRange(caret, caret);
     }
     settingsRedrawn();
 }
@@ -2091,6 +2134,10 @@ function bindSettingsEvents() {
                 return;
             }
             changeProvider(provider.id, field === 'name' ? { name: value } : { base_url: value });
+            return;
+        }
+        if (target.dataset.events) {
+            void savePreferences(Settings.withEvent(loaded().preferences, target.dataset.events, target.dataset.event, target.checked));
             return;
         }
         if (target.dataset.modelId) {

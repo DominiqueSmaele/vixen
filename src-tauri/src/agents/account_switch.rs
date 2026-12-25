@@ -258,7 +258,7 @@ impl AgentManager {
         self.emit_entry(id, index);
         self.emit_agent(id);
         self.host.attention_changed();
-        self.host.notify(Alert::NeedsYou, &title, &format!("Couldn't go on on “{to}”. It still waits for the reset."));
+        self.host.notify(Alert::Stopped, &title, &format!("Couldn't go on on “{to}”. It still waits for the reset."));
         self.refresh_standing(id);
         self.start_queued();
         true
