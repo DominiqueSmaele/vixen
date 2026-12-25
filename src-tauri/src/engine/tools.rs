@@ -729,6 +729,7 @@ const SECRETS: &[&str] = &[
     ".codex/auth.json",
     ".gemini/oauth_creds",
     ".claude/.credentials",
+    "/.credentials.json",
 ];
 
 /// The scripts a command hands a shell to run (sh -c '…', bash -lc "…", find -exec sh -c …),

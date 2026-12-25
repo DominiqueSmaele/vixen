@@ -6,6 +6,7 @@ use super::*;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+mod accounts;
 mod actions;
 mod archive_interrupted;
 mod clean_up;
@@ -26,6 +27,13 @@ mod title;
 const WAIT_LIMIT: Duration = Duration::from_secs(10);
 
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
+# Signing in and out, kept per config folder: the file signed-in names the organization.
+if [ "$1" = auth ]; then
+  if [ "$2" = logout ]; then rm -f "$CLAUDE_CONFIG_DIR/signed-in"; exit 0; fi
+  if [ ! -f "$CLAUDE_CONFIG_DIR/signed-in" ]; then echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; fi
+  echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max","email":"ann@example.com","orgId":"'"$(cat "$CLAUDE_CONFIG_DIR/signed-in")"'","configDirectory":"'"$CLAUDE_CONFIG_DIR"'"}'
+  exit 0
+fi
 # Naming a task: a one-off question, answered only for prompts that ask for it.
 case "$*" in *"--output-format json"*)
   case "$*" in
@@ -64,10 +72,14 @@ echo "$@" >> "$FAKE_CLAUDE_LOG"
 # How it reaches Vixen's tools: the config file's permissions and what it holds.
 mcp_config=$(echo "$*" | sed -n 's/.*--mcp-config \([^ ]*\).*/\1/p')
 if [ -f "$mcp_config" ]; then echo "mcp-config $(stat -f %Lp "$mcp_config") $(cat "$mcp_config")" >> "$FAKE_CLAUDE_LOG"; fi
-echo "env BASE=${ANTHROPIC_BASE_URL-unset} TOKEN=${ANTHROPIC_AUTH_TOKEN-unset} KEY=${ANTHROPIC_API_KEY-unset} HAIKU=${ANTHROPIC_DEFAULT_HAIKU_MODEL-unset} MCP_TIMEOUT=${MCP_TOOL_TIMEOUT-unset} COMPACT=${CLAUDE_CODE_AUTO_COMPACT_WINDOW-unset}" >> "$FAKE_CLAUDE_LOG"
+echo "env BASE=${ANTHROPIC_BASE_URL-unset} TOKEN=${ANTHROPIC_AUTH_TOKEN-unset} KEY=${ANTHROPIC_API_KEY-unset} HAIKU=${ANTHROPIC_DEFAULT_HAIKU_MODEL-unset} MCP_TIMEOUT=${MCP_TOOL_TIMEOUT-unset} COMPACT=${CLAUDE_CODE_AUTO_COMPACT_WINDOW-unset} CONFIG=${CLAUDE_CONFIG_DIR-unset}" >> "$FAKE_CLAUDE_LOG"
 # Like Claude Code, it keeps conversations by folder and resumes only those of its own folder;
 # a fork gets a session of its own.
 sid=sess-1
+if [ -f "$CLAUDE_CONFIG_DIR/crashes" ]; then echo "crashed on start" >&2; exit 1; fi
+# The default account's limit, or an extra account's own.
+limited=$FAKE_CLAUDE_LOG.limited
+case "$CLAUDE_CONFIG_DIR" in */claude-accounts/*) limited=$CLAUDE_CONFIG_DIR/limited ;; esac
 case "$*" in *--fork-session*) sid=sess-fork ;; esac
 if [ -n "$CLAUDE_CONFIG_DIR" ]; then
   sessions="$CLAUDE_CONFIG_DIR/projects/$(pwd -P | sed 's/[^A-Za-z0-9]/-/g')"
@@ -111,12 +123,18 @@ while IFS= read -r line; do
   esac
   # While the test says the Claude plan is used up, every message ends at its limit: the file
   # holds what Claude Code reports about it.
-  if [ -f "$FAKE_CLAUDE_LOG.limited" ]; then
+  while [ -f "$CLAUDE_CONFIG_DIR/hold" ]; do sleep 0.05; done
+  if [ -f "$CLAUDE_CONFIG_DIR/refuses" ]; then
+    echo '{"type":"assistant","error":"authentication_failed","message":{"content":[{"type":"text","text":"Please sign in again"}]},"parent_tool_use_id":null}'
+    echo '{"type":"result","subtype":"success","is_error":true,"duration_ms":1,"total_cost_usd":0,"result":"Please sign in again","session_id":"'$sid'"}'
+    continue
+  fi
+  if [ -f "$limited" ]; then
     case "$line" in
       *control_re*) ;;
       *)
         printf '%s\n' "$line" >> "$FAKE_CLAUDE_LOG.stdin"
-        echo '{"type":"rate_limit_event","rate_limit_info":'"$(cat "$FAKE_CLAUDE_LOG.limited")"',"session_id":"'$sid'"}'
+        echo '{"type":"rate_limit_event","rate_limit_info":'"$(cat "$limited")"',"session_id":"'$sid'"}'
         echo '{"type":"assistant","error":"rate_limit","message":{"content":[{"type":"text","text":"You have hit your limit"}]},"parent_tool_use_id":null}'
         report success true
         continue ;;
@@ -5631,6 +5649,8 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 note: None,
                 interrupted: false,
                 limit_wait: None,
+                claude_account: None,
+                account_move: None,
                 looking: false,
                 budget_usd: None,
                 pull_request_watch: pull_request::Watch::default(),

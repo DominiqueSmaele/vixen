@@ -312,6 +312,8 @@ impl AgentManager {
             note: None,
             interrupted: false,
             limit_wait: None,
+            claude_account: author.claude_account.clone(),
+            account_move: None,
             looking: false,
             // A reviewer spends too, on every round merging when ready starts: it keeps to the limit other agents get.
             budget_usd: self.options.lock().unwrap().budget_usd,

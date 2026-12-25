@@ -7,6 +7,8 @@
 //!   message that has it go on ends the wait with it, in one step under the `agents` lock.
 //! - Anything else sent to it, archiving it, or the user cancelling it, ends the wait.
 //! - Only agents on Claude Code's own sign-in wait; other providers have their own limits.
+//! - Each Claude account has its own limit: one that's used up holds only the tasks on it. The
+//!   user can have a task go on on another one instead (`account_switch.rs`).
 //! - A task on hold doesn't go on: it still waits, and goes on once it's back.
 //! - The limit on how many agents work at once counts here too.
 //! - A task that waits isn't done: it's not checked, reported, or merged on its own.
@@ -17,6 +19,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use super::accounts::Accounts;
 use super::stream::{Event, PlanLimit, Usage};
 use super::{Agent, AgentManager, AgentOptions, ModelChoice, Runtime, Saved, hold, queue};
 use crate::clock::Stamp;
@@ -49,7 +52,7 @@ pub struct LimitWait {
     /// Vixen is having it go on now: it takes up room already.
     #[serde(skip)]
     #[ts(skip)]
-    going_on: bool,
+    pub(super) going_on: bool,
 }
 
 /// What an agent's Claude Code said about the plan's limits.
@@ -61,7 +64,8 @@ pub(super) struct Heard {
     reached: bool,
 }
 
-fn now() -> i64 {
+/// The time in Unix seconds, as Claude tells when a limit resets.
+pub(super) fn now() -> i64 {
     Stamp::now().millis() / 1000
 }
 
@@ -78,12 +82,18 @@ fn limit_in(usage: &Usage) -> Option<PlanLimit> {
     Some(PlanLimit { resets_at, whole_plan: true })
 }
 
-/// Whether a task on `choice` shouldn't start yet: it would run on the Claude plan, whose limit
-/// stopped another task and hasn't reset.
-pub(super) fn holds(agents: &HashMap<String, Saved>, options: &AgentOptions, choice: Option<&ModelChoice>) -> bool {
+/// Whether a task on `choice` shouldn't start yet: it would run on the Claude plan of `account`,
+/// whose limit stopped another task and hasn't reset.
+pub(super) fn holds(agents: &HashMap<String, Saved>, options: &AgentOptions, choice: Option<&ModelChoice>, account: Option<&str>, accounts: &Accounts) -> bool {
+    options.continue_after_limit && options.runtime(choice) == Runtime::ClaudeCode && used_up(agents, account, accounts)
+}
+
+/// Whether the plan of `account` is known to be used up: a task on it waits for the reset, or did
+/// until it moved to another account.
+pub(super) fn used_up(agents: &HashMap<String, Saved>, account: Option<&str>, accounts: &Accounts) -> bool {
     let now = now();
-    let used_up = |agent: &Agent| agent.archived.is_none() && agent.limit_wait.is_some_and(|wait| wait.whole_plan && wait.until > now);
-    options.continue_after_limit && options.runtime(choice) == Runtime::ClaudeCode && agents.values().any(|saved| used_up(&saved.agent))
+    let waits = |agent: &Agent| agent.archived.is_none() && agent.claude_account.as_deref() == account && agent.limit_wait.is_some_and(|wait| wait.whole_plan && wait.until > now);
+    accounts.limited_until(account, now).is_some() || agents.values().any(|saved| waits(&saved.agent))
 }
 
 /// Whether Vixen is having the task go on right now.
@@ -135,8 +145,18 @@ impl AgentManager {
         if !self.options.lock().unwrap().continue_after_limit {
             return None;
         }
-        let limit = limit.or_else(|| limit_in(self.usage.lock().unwrap().as_ref()?))?;
+        let account = self.with_agent(id, |saved| saved.agent.claude_account.clone()).ok()?;
+        let usage = account.map_or_else(|| self.usage(), |account| self.accounts.usage(&account));
+        let limit = limit.or_else(|| limit_in(usage.as_ref()?))?;
         wait_for(limit, now())
+    }
+
+    /// Whether the limit is what ended the agent's turn, and how long a task would wait for it
+    /// when that's known: for a task that just moved, which goes back rather than wait here.
+    pub(super) fn take_heard_limit(&self, id: &str) -> (bool, Option<LimitWait>) {
+        let mut limits = self.limits.lock().unwrap();
+        let Some(heard) = limits.get_mut(id) else { return (false, None) };
+        (std::mem::take(&mut heard.reached), heard.limit.and_then(|limit| wait_for(limit, now())))
     }
 
     /// Have a task the limit stopped go on now, whether or not the limit has reset.

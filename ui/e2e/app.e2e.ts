@@ -4411,6 +4411,82 @@ test('a task the Claude limit stopped says when it goes on, and can go on now or
     await page.waitFor(`document.querySelector('.status-line')?.innerText.includes('Stopped at')`, 'the stopped task again');
 });
 
+test('a task the Claude limit stopped goes on on another account the user picks', async () => {
+    const seconds = Math.floor(Date.now() / 1000);
+    const stopped = agent({ id: 'stopped', project_id: 'shop', title: 'Work all night', runtime: 'claude_code', limit_wait: { until: seconds + 4 * 86400, whole_plan: true } });
+    const signIn = (id: string, same_as: string | null = null) => ({ id, signed_in: true, plan: 'Claude Max plan', email: `${id}@example.com`, same_as });
+    const account = (id: string, name: string, limited_until: number | null = null) => ({
+        id,
+        name,
+        usage: { session: { utilization: 0.4, resets_at: seconds + 600, status: 'allowed' }, weekly: null },
+        limited_until,
+    });
+    const page = await open(
+        {
+            agents: [stopped],
+            transcripts: { stopped: [] },
+            accounts: [account('work', 'Work <b>'), account('full', 'Full', seconds + 3600), account('twin', 'Twin'), account('out', 'Signed out')],
+            signIns: [signIn(''), signIn('work'), signIn('full'), signIn('twin', 'Default')],
+        },
+        { width: 1000, height: 700 },
+    );
+    await page.click('.task-card[data-agent="stopped"]');
+    await page.waitFor(`document.querySelector('[data-action="other-account"]')`, 'the way to another account');
+    expect(await page.clipped('#agent-main')).toEqual([]);
+    expect(await page.visible('#panel-account'), 'nothing to say on the default account').toBe(false);
+    await page.click('[data-action="other-account"]');
+    await page.waitFor(`document.querySelector('.context-menu')`, 'the accounts');
+    const items = await page.eval<[string, boolean][]>(`[...document.querySelectorAll('.context-item')].map((item) => [item.innerText.trim(), item.disabled])`);
+    expect(items.map(([label, disabled]) => [label.replace(/until .*/, 'until …'), disabled])).toEqual([
+        ['Work <b> · Session 40%', false],
+        ['Full · At its limit until …', true],
+        ['Twin · Same sign-in, same limit', true],
+        ['Manage Accounts…', false],
+    ]);
+    await page.clickText('.context-item', 'Work <b> · Session 40%');
+    await page.waitFor(`document.querySelector('#panel-account')?.innerText.includes('Work <b>')`, 'the account the task runs on');
+    expect(await page.calls('continue_on_account')).toEqual([{ id: 'stopped', account: 'work' }]);
+    await page.waitFor(`!document.querySelector('[data-action="other-account"]')`, 'the wait to be over');
+});
+
+test('Claude accounts are added, renamed and removed on the Claude Code card', async () => {
+    const page = await open({
+        kinds: [kind({ id: 'claude_code', name: 'Claude Code', auth: 'none', api: 'claude_code', builtin: true })],
+        providers: [provider({ id: 'claude_code', kind: 'claude_code', name: 'Claude Code', key_hint: '', models: ['opus'], available: [model('opus', 'Opus')] })],
+        agents: [agent({ id: 'stopped', project_id: 'shop', title: 'Work all night', limit_wait: { until: Math.floor(Date.now() / 1000) + 3600, whole_plan: true } })],
+        transcripts: { stopped: [] },
+    });
+    // From a stopped task, with only the default account.
+    await page.click('.task-card[data-agent="stopped"]');
+    await page.waitFor(`document.querySelector('[data-action="other-account"]')`, 'the way to another account');
+    await page.click('[data-action="other-account"]');
+    await page.waitFor(`document.querySelector('.context-menu')?.innerText.includes('No other account is signed in.')`, 'that there is none');
+    await page.clickText('.context-item', 'Manage Accounts…');
+    await page.waitFor(`document.querySelector('[data-claude-account=""]')?.innerText.includes('ann@example.com')`, 'the default account');
+
+    await page.click('[data-account-action="add"]');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the name');
+    await page.type('Work');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('[data-claude-account="account-1"]')?.innerText.includes('Not signed in.')`, 'the new account');
+    expect(await page.calls('add_claude_account')).toEqual([{ name: 'Work' }]);
+    expect(await page.clipped('#claude-accounts')).toEqual([]);
+
+    await page.click('[data-account="account-1"][data-account-action="rename"]');
+    await page.waitFor(`document.querySelector('#dialog input')?.value === 'Work'`, 'its name to change');
+    await page.type('Studio');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('[data-claude-account="account-1"]')?.innerText.includes('Studio')`, 'the new name');
+
+    await page.click('[data-account="account-1"][data-account-action="sign-in"]');
+    await page.waitFor(`window.vixenFake.callsOf('sign_in_to_claude_account').length === 1`, 'Terminal to open');
+    await page.click('[data-account="account-1"][data-account-action="remove"]');
+    await page.waitFor(`document.querySelector('#dialog').innerText.includes('conversations stay')`, 'what removing does');
+    await page.clickText('#dialog button', 'Remove');
+    await page.waitFor(`!document.querySelector('[data-claude-account="account-1"]')`, 'it to be gone');
+    expect(await page.calls('remove_claude_account')).toEqual([{ id: 'account-1' }]);
+});
+
 test('going on after the Claude limit is on until turned off in Settings', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');

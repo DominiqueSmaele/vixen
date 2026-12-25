@@ -57,6 +57,7 @@ import { applyLook } from './look.ts';
 import * as Settings from './settings-logic.ts';
 import { checkResult } from './updates-logic.ts';
 import { refreshUpdateStatus, restartToUpdate, updateState } from './updates.ts';
+import { claudeAccountsHtml, refreshSignIns } from './claude-accounts.ts';
 import { webhooksSectionHtml } from './webhooks.ts';
 
 type SettingsState = {
@@ -1231,6 +1232,7 @@ function providerBodyHtml(provider: Provider, kind: KindInfo): string {
         <div class="provider-body ${settingsState.entering.provider === provider.id ? 'entering' : ''}">
             ${rowHtml('Name', '', `<input type="text" class="input input-wide" data-provider-field="name" data-id="${id}" value="${escapeHtml(provider.name)}" spellcheck="false" maxlength="60">`)}
             ${keyRow}
+            ${kind.id === 'claude_code' ? claudeAccountsHtml() : ''}
             ${
                 kind.builtin
                     ? ''
@@ -1809,6 +1811,7 @@ function bindSettingsEvents() {
                 settingsState.entering.provider = settingsState.openProvider;
                 settingsState.openMenu = null;
                 renderSettings();
+                if (settingsState.openProvider === 'claude_code') void refreshSignIns().catch(() => {});
             }
             return;
         }

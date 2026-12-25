@@ -26,6 +26,8 @@
 //! - **Merging when ready** pauses, and goes on from the step it left (`OnHold::owes_step`).
 //! - **Archiving by itself** leaves it alone. Merged or closed on GitHub, it comes back first.
 //! - **The Claude limit**: one that waits for it goes on once it's back, not before.
+//!   The user having it go on on another Claude account brings it back; while it moves there,
+//!   it can't be put on hold.
 //! - Committing, pushing, merging and archiving by hand work as ever.
 
 use std::collections::HashMap;
@@ -93,6 +95,9 @@ fn team(agents: &HashMap<String, Saved>, id: &str) -> Vec<String> {
 /// Why `agent` can't go on hold now, if its status is why.
 fn refusal(agent: &Agent) -> Option<String> {
     let title = &agent.title;
+    if agent.account_move.is_some() {
+        return Some(super::account_switch::MOVING.into());
+    }
     match agent.status {
         AgentStatus::Working => Some(format!("“{title}” is working. Stop it, or wait until it's done, then put it on hold.")),
         AgentStatus::NeedsYou => Some(format!("“{title}” waits for your answer. Answer or stop it, then put it on hold.")),

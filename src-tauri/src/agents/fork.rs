@@ -195,6 +195,9 @@ impl AgentManager {
             note,
             interrupted: false,
             limit_wait: None,
+            // Its conversation is in the source's account.
+            claude_account: source.claude_account.clone(),
+            account_move: None,
             looking: false,
             budget_usd: self.options.lock().unwrap().budget_usd,
             pull_request_watch: super::pull_request::Watch::default(),
@@ -309,14 +312,14 @@ impl AgentManager {
     /// Put the source's Claude Code conversation where Claude Code looks for it from the fork's
     /// worktree: it keeps conversations by folder. Without it, the fork gets a summary instead.
     fn copy_claude_session(&self, id: &str) {
-        let Ok((Some(session), true, worktree)) = self.with_agent(id, |saved| {
+        let Ok((Some(session), true, worktree, account)) = self.with_agent(id, |saved| {
             let in_claude_code = saved.agent.session_runtime.unwrap_or(Runtime::ClaudeCode) == Runtime::ClaudeCode;
-            (saved.agent.session_id.clone(), in_claude_code && saved.agent.session_fork.is_some(), saved.agent.worktree.clone())
+            (saved.agent.session_id.clone(), in_claude_code && saved.agent.session_fork.is_some(), saved.agent.worktree.clone(), saved.agent.claude_account.clone())
         }) else {
             return;
         };
-        let env = self.launch.wait().env.clone();
-        if let Err(problem) = copy_session(&env, &session, &worktree) {
+        let copied = self.launch_on(account.as_deref()).and_then(|launch| copy_session(&launch.env, &session, &worktree));
+        if let Err(problem) = copied {
             let notice = self.update(id, |saved| {
                 saved.agent.session_id = None;
                 saved.agent.session_fork = None;
@@ -349,14 +352,12 @@ fn copy_session(env: &[(String, String)], session: &str, worktree: &Path) -> Res
 
 /// Where Claude Code keeps its conversations, one folder per working folder.
 fn claude_projects(env: &[(String, String)]) -> Option<PathBuf> {
-    let get = |key: &str| env.iter().find(|(name, _)| name == key).map(|(_, value)| value.clone()).filter(|value| !value.is_empty());
-    let config = get("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| get("HOME").or_else(|| std::env::var("HOME").ok()).map(|home| PathBuf::from(home).join(".claude")))?;
-    Some(config.join("projects"))
+    Some(super::accounts::config_folder(env)?.join("projects"))
 }
 
 /// The folder Claude Code keeps the conversations it has in `folder` in: the folder's path with
 /// every character but letters and digits made a dash. None for a path too long to name so.
-fn session_folder(projects: &Path, folder: &Path) -> Option<PathBuf> {
+pub(super) fn session_folder(projects: &Path, folder: &Path) -> Option<PathBuf> {
     let name: String = folder.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     (name.chars().count() <= SESSION_FOLDER_CHARS).then(|| projects.join(name))
 }

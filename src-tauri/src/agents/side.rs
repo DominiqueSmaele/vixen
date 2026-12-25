@@ -12,6 +12,7 @@
 //! - A process started for a side conversation only reads until it ends, also when the
 //!   conversation is kept as a task during its turn.
 //! - What it spends counts towards its task's spending limit while it is beside that task.
+//! - It runs on the Claude account its task was on when it was opened, and stays there.
 //! - The snapshot goes along until the agent answered once, so a failed start loses nothing.
 //!
 //! In every runtime it runs in a new session, in the empty folder its own worktree would be in,
@@ -136,6 +137,7 @@ impl AgentManager {
             title,
             named_by_user: false,
             pinned: false,
+            on_hold: None,
             branch,
             worktree,
             base_branch,
@@ -171,6 +173,9 @@ impl AgentManager {
             note: None,
             interrupted: false,
             limit_wait: None,
+            // Set from its task as it's added.
+            claude_account: None,
+            account_move: None,
             looking: true,
             // Its task's limit holds for it: see `allowance`.
             budget_usd: None,
@@ -193,6 +198,8 @@ impl AgentManager {
         if let Some(other) = agents.values().find(|other| other.agent.side_of.as_deref() == Some(id)) {
             return Ok((other.agent.id.clone(), false));
         }
+        // Read under the lock: an account its task is on can't be removed.
+        saved.agent.claude_account.clone_from(&source.agent.claude_account);
         saved.background = snapshot(&source.agent.title, &source.transcript.entries);
         agents.insert(side.clone(), saved);
         Ok((side, true))

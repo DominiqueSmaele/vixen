@@ -32,12 +32,12 @@ fn claim(saved: &mut Saved) -> (String, String) {
 }
 
 impl AgentManager {
-    /// Whether another agent on `choice` may start working now: there's room, and the Claude
-    /// limit doesn't hold it.
-    pub(super) fn may_start(&self, choice: Option<&ModelChoice>) -> bool {
+    /// Whether another agent on `choice` and the Claude account `account` may start working now:
+    /// there's room, and that account's limit doesn't hold it.
+    pub(super) fn may_start(&self, choice: Option<&ModelChoice>, account: Option<&str>) -> bool {
         let options = self.options.lock().unwrap().clone();
         let agents = self.agents.lock().unwrap();
-        room(&agents, options.max_agents) && !limits::holds(&agents, &options, choice)
+        room(&agents, options.max_agents) && !limits::holds(&agents, &options, choice, account, &self.accounts)
     }
 
     /// Start waiting tasks, oldest first, while there's room. Tasks that follow another wait for its merge,
@@ -58,7 +58,7 @@ impl AgentManager {
                     .values()
                     .filter(|saved| saved.agent.archived.is_none() && saved.agent.status == AgentStatus::Queued && saved.agent.after.is_none())
                     .filter(|saved| !hold::is_held(&agents, &saved.agent.id))
-                    .filter(|saved| !limits::holds(&agents, &options, saved.agent.choice.as_ref()))
+                    .filter(|saved| !limits::holds(&agents, &options, saved.agent.choice.as_ref(), saved.agent.claude_account.as_deref(), &self.accounts))
                     .min_by_key(|saved| saved.agent.created_at)
                     .map(|saved| saved.agent.id.clone());
                 let Some(saved) = next.and_then(|id| agents.get_mut(&id)) else { return };

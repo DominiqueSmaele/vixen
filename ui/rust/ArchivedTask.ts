@@ -170,6 +170,11 @@ interrupted: boolean,
  */
 limit_wait: LimitWait | null, 
 /**
+ * The extra Claude account it runs on. None, as in agents saved before there were any, is
+ * Claude Code's own sign-in.
+ */
+claude_account: string | null, 
+/**
  * Only looking so far: it reads the project in place, from the empty folder its
  * worktree will be in, and Vixen sets the worktree up the first time it changes something.
  */

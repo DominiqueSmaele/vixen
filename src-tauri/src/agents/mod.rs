@@ -3,6 +3,8 @@
 //! in Vixen's own engine on any provider's API; all report the same events, so Vixen draws the
 //! conversation itself.
 
+mod account_switch;
+pub mod accounts;
 pub mod actions;
 mod archive;
 mod attachments;
@@ -379,6 +381,14 @@ pub struct Agent {
     /// The Claude limit stopped its last turn part-way: Vixen has it go on once that resets.
     #[serde(default)]
     pub limit_wait: Option<limits::LimitWait>,
+    /// The extra Claude account it runs on. None, as in agents saved before there were any, is
+    /// Claude Code's own sign-in.
+    #[serde(default)]
+    pub claude_account: Option<String>,
+    /// On its way to another Claude account, until Claude answers there.
+    #[serde(default)]
+    #[ts(skip)]
+    pub account_move: Option<account_switch::AccountMove>,
     /// Only looking so far: it reads the project in place, from the empty folder its
     /// worktree will be in, and Vixen sets the worktree up the first time it changes something.
     #[serde(default)]
@@ -653,6 +663,8 @@ enum Sender {
     ByItself,
     /// Vixen, having a task the Claude limit stopped go on: only while it still waits.
     AfterLimit,
+    /// Vixen, having a task the Claude limit stopped go on on the account the user picked.
+    Moved,
     /// The user, asking again what the reply at `reply` answered: only while it is the last.
     Redo {
         reply: usize,
@@ -682,6 +694,8 @@ pub struct AgentManager {
     options: Mutex<AgentOptions>,
     /// The Claude plan's session and weekly usage, as last reported by any agent.
     usage: Mutex<Option<Usage>>,
+    /// The extra Claude accounts, and until when each account is at its limit.
+    accounts: accounts::Accounts,
     /// What each agent's Claude Code last said about the plan's limits. Never held while
     /// another lock is taken.
     limits: Mutex<HashMap<String, limits::Heard>>,
@@ -962,6 +976,9 @@ impl AgentManager {
             };
             saved.transcript.expire_permissions();
             archive::settle_after_closing(&mut saved);
+            if account_switch::put_back(&mut saved.agent) {
+                saved.transcript.push(Entry::Notice { text: "Vixen closed before the task went on on the other account, so it stays on this one.".into(), is_error: false });
+            }
             match saved.agent.status {
                 AgentStatus::Preparing => {
                     saved.agent.status = AgentStatus::Failed;
@@ -985,6 +1002,7 @@ impl AgentManager {
         let usage = crate::config::read_or_set_aside(&data_dir_usage(&data_dir));
         let ledger = crate::config::read_or_set_aside(&data_dir.join(SPENDING_FILE)).unwrap_or_default();
         let code_maps = crate::code_map::CodeMaps::new(data_dir.join("code_maps"));
+        let accounts = accounts::Accounts::load(&data_dir);
         let launch_slot = Arc::new(OnceLock::new());
         let slot = launch_slot.clone();
         std::thread::spawn(move || {
@@ -1005,6 +1023,7 @@ impl AgentManager {
             written: Mutex::new(HashMap::new()),
             plans: Mutex::new(HashMap::new()),
             options: Mutex::new(AgentOptions::default()),
+            accounts,
             limits: Mutex::default(),
             usage: Mutex::new(usage),
             spending: Mutex::new(ledger),
@@ -1439,7 +1458,7 @@ impl AgentManager {
         let stacked_on = below.map(|below| below.id);
         let title = title_from(prompt);
         let (branch, worktree) = self.free_branch(&project, &git::slugify(&title), None)?;
-        let starts_now = after.is_none() && self.may_start(choice.as_ref());
+        let starts_now = after.is_none() && self.may_start(choice.as_ref(), parent.and_then(|parent| parent.claude_account.as_deref()));
         let now = Stamp::now();
 
         let agent = Agent {
@@ -1493,6 +1512,9 @@ impl AgentManager {
             note: None,
             interrupted: false,
             limit_wait: None,
+            // An agent a task starts is part of it, so it runs on the same account.
+            claude_account: parent.and_then(|parent| parent.claude_account.clone()),
+            account_move: None,
             looking: false,
             budget_usd: self.options.lock().unwrap().budget_usd,
             pull_request_watch: pull_request::Watch::default(),
@@ -1698,6 +1720,9 @@ impl AgentManager {
         if compact.is_some() && matches!(self.with_agent(id, |saved| saved.agent.status)?, AgentStatus::Working | AgentStatus::NeedsYou) {
             return Err(commands::COMPACT_WHILE_BUSY.into());
         }
+        if sender != Sender::Moved && self.with_agent(id, |saved| saved.agent.account_move.is_some())? {
+            return Err(account_switch::MOVING.into());
+        }
         // Its branch is being changed under it: a turn now would work in a half-done rebase.
         if self.is_settling(id) {
             return Err(stack::SETTLING.into());
@@ -1743,9 +1768,16 @@ impl AgentManager {
         let snapshot = if matches!(status, AgentStatus::Idle | AgentStatus::Failed) { self.snapshot(id) } else { None };
         let images = [kept.to_vec(), self.store_images(id, uploads)?].concat();
         let started = self.change_held(id, true, |saved, held| {
+            // Claimed for a move since the look above: only that may have it go on now.
+            if sender != Sender::Moved && saved.agent.account_move.is_some() {
+                return Err(account_switch::MOVING);
+            }
             // Only the user, or news for them, brings a task back from hold: the start below does.
             if held && matches!(sender, Sender::AfterLimit | Sender::ByItself) {
                 return Err(hold::HELD);
+            }
+            if sender == Sender::Moved && !account_switch::take_off(&mut saved.agent) {
+                return Err(limits::NOT_WAITING);
             }
             // Looked at again as it's set: another message may have started a turn meanwhile.
             if compact.is_some() && matches!(saved.agent.status, AgentStatus::Working | AgentStatus::NeedsYou) {
@@ -2025,6 +2057,9 @@ impl AgentManager {
         }
         // Waiting for its CLI's update: it doesn't start once that's done.
         if self.coding_tools.stop_waiting(id) {
+            if self.give_up_move(id, "You stopped it before it started.") {
+                return Ok(());
+            }
             let index = self.update(id, |saved| {
                 saved.agent.status = AgentStatus::Idle;
                 saved.transcript.push(Entry::Notice { text: "Stopped before it started.".into(), is_error: false })
@@ -2657,8 +2692,7 @@ impl AgentManager {
         } else {
             // A quick question doesn't wait for Claude Code to finish updating.
             let _lease = self.coding_tools.try_use(cli::CLAUDE.program)?;
-            let launch = self.launch.clone();
-            let launch = tokio::task::spawn_blocking(move || launch.wait().clone()).await.ok()?;
+            let launch = self.launch_for(id).await.ok()?;
             ask_claude_once(&launch, &self.data_dir, Some(SMALL_CLAUDE_MODEL), system, question).await
         }
     }
@@ -2679,8 +2713,7 @@ impl AgentManager {
             // Without a model of its own, the agent runs on Claude Code's default, and so does the question.
             (Runtime::ClaudeCode, _, model) => {
                 let _lease = self.coding_tools.try_use(cli::CLAUDE.program)?;
-                let launch = self.launch.clone();
-                let launch = tokio::task::spawn_blocking(move || launch.wait().clone()).await.ok()?;
+                let launch = self.launch_for(id).await.ok()?;
                 tokio::time::timeout(room.timeout, ask_claude_once(&launch, &self.data_dir, model.as_deref(), system, question)).await.ok().flatten()
             }
             _ => None,
@@ -3102,8 +3135,10 @@ impl AgentManager {
         if let Some(tools) = &tools {
             instructions.push_str(&tools.instructions(id));
         }
-        let launch = self.launch.wait();
         let runtime = if endpoint.is_some() { Runtime::Engine } else { options.cli(choice.as_ref()) };
+        // Read once, so the whole run is on one account.
+        let account = agent_now.claude_account.clone().filter(|_| runtime == Runtime::ClaudeCode);
+        let launch = self.launch_on(account.as_deref())?;
         // A conversation another CLI kept can't go on in this one: it starts afresh.
         let session_id = session_id.filter(|_| session_runtime.unwrap_or(Runtime::ClaudeCode) == runtime);
         if matches!(runtime, Runtime::Codex | Runtime::Gemini) {
@@ -3344,6 +3379,12 @@ impl AgentManager {
                 let mut turn_cost = 0.0;
                 for mut event in stream::parse_line(&line) {
                     match &mut event {
+                        // Told here, where it's sure which account this process runs on.
+                        Event::Usage(usage) => {
+                            manager.take_account_usage(account.as_deref(), usage.clone());
+                            continue;
+                        }
+                        Event::PlanLimit(None) => manager.set_account_limited(account.as_deref(), None),
                         Event::Init { session_id, .. } => spent.in_session(session_id),
                         Event::RunningTotal { session_id, total_usd } => {
                             spent.in_session(session_id);
@@ -3404,6 +3445,9 @@ impl AgentManager {
         }
         if let Event::Context(context) = event {
             self.take_context(id, context);
+            return;
+        }
+        if self.settle_move(id, &event) {
             return;
         }
         if event == Event::Requested {
@@ -3634,6 +3678,9 @@ impl AgentManager {
     }
 
     fn fail(&self, id: &str, error: String) {
+        if self.give_up_move(id, &error) {
+            return;
+        }
         let index = self.update(id, |saved| {
             saved.agent.status = AgentStatus::Failed;
             saved.agent.limit_wait = None;
@@ -3917,7 +3964,7 @@ impl AgentManager {
     /// in its worktree with only the tools `mcp_config` reaches, all of them allowed. What it
     /// costs is added to the agent's.
     pub async fn research(&self, id: &str, mcp_config: &str, allowed: &[String], model: Option<&str>, prompt: &str) -> Result<String, String> {
-        let launch = self.launch.get().cloned().ok_or("Claude Code isn't ready yet. Try again in a moment.")?;
+        let launch = self.launch_for(id).await?;
         let worktree = self.workplace(id)?;
         let _lease = self.coding_tools.wait_to_use(cli::CLAUDE.program).await;
         let system = format!("{}\n\nThe project root is {}. Today is {}.", engine::TASK_SYSTEM, worktree.display(), crate::clock::today());

@@ -143,6 +143,8 @@ test('the Claude limit holds queued tasks on the Claude plan until its last rese
     expect(logic.heldByLimitUntil(on('openai'), agents, '', 100)).toBeNull();
     expect(logic.heldByLimitUntil(on('claude_code'), agents, '', 300), 'reset').toBeNull();
     expect(logic.heldByLimitUntil(on('claude_code'), [stopped(300, false)], '', 100), 'one model’s own limit').toBeNull();
+    const elsewhere = agent({ choice: null, claude_account: 'work' });
+    expect(logic.heldByLimitUntil(elsewhere, agents, '', 100), 'another account has its own limit').toBeNull();
 });
 
 test('knows which agents need attention', () => {
