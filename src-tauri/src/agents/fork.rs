@@ -155,6 +155,7 @@ impl AgentManager {
             named_by_user: source.named_by_user,
             // The source was pinned, not this one.
             pinned: false,
+            on_hold: None,
             branch,
             worktree,
             base_branch: source.base_branch.clone(),

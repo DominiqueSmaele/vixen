@@ -27,6 +27,7 @@ mod fork;
 mod gemini;
 pub mod git;
 pub mod handoff;
+mod hold;
 mod limits;
 mod mcp_file;
 mod plan;
@@ -292,6 +293,10 @@ pub struct Agent {
     /// Kept on top of the sidebar. False in agents saved before tasks could be pinned.
     #[serde(default)]
     pub pinned: bool,
+    /// Put aside by the user, with its workers and reviewers; None on those, which go by the hold of
+    /// the task they belong to. None in agents saved before tasks could be put on hold.
+    #[serde(default)]
+    pub on_hold: Option<hold::OnHold>,
     /// Put away in the archive: its worktree, app and database are gone, its branch and
     /// conversation stay. None while it is in the task list.
     #[serde(default)]
@@ -632,6 +637,8 @@ enum Sender {
     User,
     /// Vixen, or another agent through it.
     Vixen,
+    /// Vixen, passing on a report or a review by itself: not to a task on hold.
+    ByItself,
     /// Vixen, having a task the Claude limit stopped go on: only while it still waits.
     AfterLimit,
     /// The user, asking again what the reply at `reply` answered: only while it is the last.
@@ -1448,6 +1455,7 @@ impl AgentManager {
             unseen: false,
             named_by_user: false,
             pinned: false,
+            on_hold: None,
             archived: None,
             restoring: None,
             choice,
@@ -1716,21 +1724,25 @@ impl AgentManager {
         // while the agent works joins that turn.
         let snapshot = if matches!(status, AgentStatus::Idle | AgentStatus::Failed) { self.snapshot(id) } else { None };
         let images = [kept.to_vec(), self.store_images(id, uploads)?].concat();
-        let started = self.update(id, |saved| {
+        let started = self.change_held(id, true, |saved, held| {
+            // Only the user, or news for them, brings a task back from hold: the start below does.
+            if held && matches!(sender, Sender::AfterLimit | Sender::ByItself) {
+                return Err(hold::HELD);
+            }
             // Looked at again as it's set: another message may have started a turn meanwhile.
             if compact.is_some() && matches!(saved.agent.status, AgentStatus::Working | AgentStatus::NeedsYou) {
-                return None;
+                return Err(commands::COMPACT_WHILE_BUSY);
             }
             // The same for a task that goes on after the limit: a message sent meanwhile, or
             // the user cancelling it, ended the wait.
             if sender == Sender::AfterLimit && saved.agent.limit_wait.is_none() {
-                return None;
+                return Err(limits::NOT_WAITING);
             }
             // And for a reply redone: only once, and not when the task went on meanwhile.
             if let Sender::Redo { reply } = sender
                 && !(matches!(saved.agent.status, AgentStatus::Idle | AgentStatus::Failed) && redo::is_last_reply(&saved.transcript.entries, reply))
             {
-                return None;
+                return Err(redo::MOVED_ON);
             }
             saved.agent.limit_wait = None;
             saved.agent.status = AgentStatus::Working;
@@ -1740,13 +1752,9 @@ impl AgentManager {
             if by_user {
                 saved.agent.check.failures = 0;
             }
-            Some((saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone() }), saved.agent.last_message.clone()))
+            Ok((saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone() }), saved.agent.last_message.clone()))
         })?;
-        let (index, after) = started.ok_or(match sender {
-            Sender::AfterLimit => limits::NOT_WAITING,
-            Sender::Redo { .. } => redo::MOVED_ON,
-            Sender::User | Sender::Vixen => commands::COMPACT_WHILE_BUSY,
-        })?;
+        let (index, after) = started?;
         self.keep_checkpoint(id, index, snapshot, after);
         // One sent while the agent works joins a turn whose model is noted already.
         if matches!(status, AgentStatus::Idle | AgentStatus::Failed) {
@@ -1783,6 +1791,8 @@ impl AgentManager {
     /// Claude limit was reached.
     pub fn continue_agent(self: &Arc<Self>, id: &str) -> Result<(), String> {
         if self.with_agent(id, |saved| saved.agent.limit_wait.is_some())? {
+            // Asked by the user, so also when it's on hold.
+            self.take_off_hold(id)?;
             return self.go_on_after_limit(id);
         }
         let (status, interrupted) = self.with_agent(id, |saved| (saved.agent.status, saved.agent.interrupted))?;
@@ -2321,6 +2331,7 @@ impl AgentManager {
             || !ready
             || !has_port
             || self.is_archived(id)
+            || self.is_on_hold(id)
             || self.dev_stopped.lock().unwrap().contains(id)
             || environment::dev_command(&project.settings.dev_command, &worktree).is_none()
         {
@@ -2330,6 +2341,10 @@ impl AgentManager {
             && let Ok(index) = self.update(id, |saved| saved.transcript.push(Entry::Notice { text: format!("Couldn't start the app by itself: {error}"), is_error: true }))
         {
             self.emit_entry(id, index);
+        }
+        // Put on hold as it started: of the two, one sees the other.
+        if self.is_on_hold(id) {
+            self.stop_dev_server(id);
         }
     }
 
@@ -3325,8 +3340,8 @@ impl AgentManager {
             self.take_usage(usage);
             return;
         }
-        // What an agent still says while it's stopped for the archive is left out.
-        if self.is_archived(id) {
+        // What an agent still says while it's stopped for the archive, or for being on hold, is left out.
+        if self.is_archived(id) || self.is_on_hold(id) {
             return;
         }
         if let Event::Context(context) = event {
@@ -3390,8 +3405,12 @@ impl AgentManager {
             Event::TurnEnded { is_error: false, .. } if limit_wait.is_none() => self.check_command(id),
             _ => None,
         };
-        let outcome = self.change(id, save, |saved| {
+        let outcome = self.change_held(id, save, |saved, on_hold| {
             let before = saved.agent.status;
+            // Put on hold since this was looked at: its process is on its way out.
+            if on_hold {
+                return None;
+            }
             let worktree = saved.agent.worktree.to_string_lossy().into_owned();
             let index = saved.transcript.apply(&event, &worktree);
             let settled = saved.transcript.take_settled().filter(|settled| Some(*settled) != index);
@@ -3437,11 +3456,11 @@ impl AgentManager {
                         // Its lead hears once it's really done.
                         saved.agent.unreported = false;
                         notification = Some((Alert::NeedsYou, saved.agent.title.clone(), "Stopped at the Claude limit. It goes on once that resets.".to_string()));
-                        return (index, settled, before != saved.agent.status);
+                        return Some((index, settled, before != saved.agent.status));
                     }
                     if check.is_some() {
                         saved.agent.status = AgentStatus::Working;
-                        return (index, settled, before != saved.agent.status);
+                        return Some((index, settled, before != saved.agent.status));
                     }
                     saved.agent.unreported = saved.agent.reports;
                     saved.agent.unseen = true;
@@ -3461,10 +3480,10 @@ impl AgentManager {
                     }
                 }
             }
-            (index, settled, before != saved.agent.status)
+            Some((index, settled, before != saved.agent.status))
         });
 
-        let Ok((index, settled, status_changed)) = outcome else { return };
+        let Ok(Some((index, settled, status_changed))) = outcome else { return };
         for expired in expired {
             self.emit_entry(id, expired);
         }
@@ -3962,18 +3981,32 @@ impl AgentManager {
     }
 
     fn change<T>(&self, id: &str, save: bool, change: impl FnOnce(&mut Saved) -> T) -> Result<T, String> {
+        self.change_held(id, save, |saved, _| change(saved))
+    }
+
+    /// `change`, told whether the agent is on hold. A change that starts a turn or asks for the user
+    /// ends that hold in the same step, so an agent on hold is never busy or unread.
+    fn change_held<T>(&self, id: &str, save: bool, change: impl FnOnce(&mut Saved, bool) -> T) -> Result<T, String> {
         let mut agents = self.agents.lock().unwrap();
+        let held = hold::is_held(&agents, id);
         let saved = agents.get_mut(id).ok_or_else(|| "That agent no longer exists.".to_string())?;
-        let result = change(saved);
-        let pending = save.then(|| {
+        let result = change(saved, held);
+        if save {
             saved.agent.updated_at = Stamp::now();
-            Self::serialize(saved)
-        });
+        }
+        let back = if held { hold::end_if_active(&mut agents, id) } else { None };
+        // The hold is on the task at the top of a team, which may be another agent.
+        let top = back.as_ref().map(|(top, _)| top.as_str());
+        let pending: Vec<PendingSave> =
+            [Some(id).filter(|id| save && top != Some(*id)), top].into_iter().flatten().filter_map(|id| agents.get(id)).filter_map(Self::serialize).collect();
         // Written once `agents` is free: a long transcript takes a while to write, and every
         // other agent and the screen wait on that lock.
         drop(agents);
-        if let Some(Some(pending)) = pending {
+        for pending in pending {
             self.write_saved(pending);
+        }
+        if let Some((top, hold)) = back {
+            self.came_back(&top, &hold);
         }
         Ok(result)
     }

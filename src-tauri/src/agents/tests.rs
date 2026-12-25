@@ -13,6 +13,7 @@ mod cli_agents;
 mod cli_updates;
 mod commands;
 mod engine_replies;
+mod hold;
 mod limits;
 mod outside_agents;
 mod races;
@@ -5646,6 +5647,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 title: id.into(),
                 named_by_user: false,
                 pinned: false,
+                on_hold: None,
                 branch: format!("vixen/{id}"),
                 worktree: test.root.join(id),
                 base_branch: "main".into(),
