@@ -5928,22 +5928,41 @@ test('an open terminal takes its new size and font at once, and tells its shell'
     expect(await rowStyle('fontFamily')).toMatch(/^"Courier New", "SF Mono"/);
 });
 
-test('the code font is used as it’s typed, falls back when missing, and can’t break the page', async () => {
+test('the code font is picked from a menu, and code shows in it at once', async () => {
     const page = await open();
     await openTask(page, 'ready');
     await page.click('[data-agent-view="changes"]');
     await page.waitFor(`document.querySelector('.diff-table')`, 'the changes');
+    const family = () => page.eval<string>(`getComputedStyle(document.querySelector('.diff-table')).fontFamily`);
     await page.click('.nav-item[data-view="settings"]');
-    await page.click('#code-font');
+    await page.click('[data-dropdown="code_font"]');
+    expect(await page.eval(`[...document.querySelectorAll('[data-pref="code_font"]')].map((option) => option.innerText.trim())`)).toEqual([
+        'SF Mono (default)',
+        'Courier New',
+        'Menlo',
+    ]);
+    await page.click('[data-pref="code_font"][data-value="Courier New"]');
+    expect((await page.calls('save_preferences')).at(-1)?.preferences).toMatchObject({ code_font: 'Courier New' });
+    expect(await page.eval(`document.querySelector('[data-dropdown="code_font"]').innerText.trim()`)).toBe('Courier New');
+    expect(await family()).toMatch(/^"Courier New", "SF Mono"/);
+
+    await page.click('[data-dropdown="code_font"]');
+    await page.click('[data-pref="code_font"][data-value=""]');
+    expect((await page.calls('save_preferences')).at(-1)?.preferences).toMatchObject({ code_font: '' });
+    expect(await family()).toMatch(/^"SF Mono"/);
+});
+
+test('a saved code font this Mac doesn’t have stays picked, falls back, and can’t break the page', async () => {
     const nasty = `x"; } body { display: none } <img src=x onerror=alert(1)>`;
-    await page.type(nasty);
-    await page.waitFor(`window.vixenFake.callsOf('save_preferences').at(-1)?.args.preferences.code_font === ${JSON.stringify(nasty)}`, 'the font to be saved');
+    const page = await open({ preferences: { code_font: nasty } });
+    await openTask(page, 'ready');
+    await page.click('[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelector('.diff-table')`, 'the changes');
     expect(await page.eval(`getComputedStyle(document.body).display`)).toBe('block');
-    const family = await page.eval<string>(`getComputedStyle(document.querySelector('.diff-table')).fontFamily`);
-    expect(family).toContain('"SF Mono", ui-monospace');
-    // Drawn again, as when another setting changes: the name is still the field's text, and nothing else.
-    await page.click('[data-size="code_size"][data-step="1"]');
-    expect(await page.eval(`document.querySelector('#code-font').value`)).toBe(nasty);
+    expect(await page.eval<string>(`getComputedStyle(document.querySelector('.diff-table')).fontFamily`)).toContain('"SF Mono", ui-monospace');
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-dropdown="code_font"]');
+    expect(await page.eval(`document.querySelector('[data-pref="code_font"].selected').dataset.value`)).toBe(nasty);
     expect(await page.eval(`document.querySelectorAll('#settings img').length`)).toBe(0);
 });
 

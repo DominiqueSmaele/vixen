@@ -6,6 +6,7 @@ mod coding_agents;
 mod config;
 mod dictation;
 mod engine;
+mod fonts;
 mod hub;
 mod instance;
 mod kept;
@@ -1692,6 +1693,12 @@ fn stop_dictation(dictation: State<dictation::Dictation>, session: String, keep_
     dictation.stop(session, keep_last_words);
 }
 
+/// The fonts Settings offers for code.
+#[tauri::command]
+async fn code_fonts() -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(fonts::code_fonts).await.map_err(|e| format!("Vixen couldn't list this Mac's fonts: {e}"))
+}
+
 /// The languages Settings offers for dictation.
 #[tauri::command]
 async fn dictation_languages(dictation: State<'_, dictation::Dictation>) -> Result<Vec<dictation::DictationLanguage>, String> {
@@ -2599,6 +2606,7 @@ fn main() {
             start_dictation,
             stop_dictation,
             dictation_languages,
+            code_fonts,
             add_provider,
             save_provider,
             remove_provider,
