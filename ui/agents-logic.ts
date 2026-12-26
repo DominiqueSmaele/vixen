@@ -919,6 +919,11 @@ function overlaps(agent: AgentView | null | undefined, agents: AgentView[]): { a
         .filter((overlap) => overlap.files.length > 0);
 }
 
+/** The branch the agent takes in to be up to date: the remote's, such as origin/main, once the local one lags behind it. */
+function newestBase(agent: Pick<AgentView, 'newest_base' | 'base_branch'>): string {
+    return agent.newest_base || agent.base_branch;
+}
+
 /**
  * Files that conflict between the agent and what its base branch gained since it branched off.
  * Until Vixen merged the two in memory, or when git couldn't tell, every file both changed.
@@ -1279,6 +1284,7 @@ export {
     stackChoiceShown,
     afterChoiceShown,
     overlaps,
+    newestBase,
     baseClashes,
     fileList,
     filterAgents,

@@ -574,6 +574,11 @@ test('once Vixen merged the work in memory, only files that really conflict are 
     expect(logic.baseClashes({ ...mine, base_conflicts: ['mod.rs'] })).toStrictEqual(['mod.rs']);
 });
 
+test('an agent takes in the remote branch once the local base branch lags behind it', () => {
+    expect(logic.newestBase(agent({ base_branch: 'main' }))).toBe('main');
+    expect(logic.newestBase(agent({ base_branch: 'main', newest_base: 'origin/main' }))).toBe('origin/main');
+});
+
 test('queued tasks get a section of their own, oldest first, and only open tasks can be followed', () => {
     const agents = [
         agent({ id: 'q2', status: 'queued', created_at: '2026-12-15T10:02', updated_at: '2026-12-15T10:09', project_id: 'p' }),

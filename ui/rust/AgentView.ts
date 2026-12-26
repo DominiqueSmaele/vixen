@@ -150,6 +150,11 @@ behind: number, base_files: Array<string>,
  */
 base_conflicts: Array<string> | null, 
 /**
+ * The branch it was last held against, when that isn't the local base branch but the remote's,
+ * such as origin/main, which has commits the local one doesn't yet. Empty for the local one.
+ */
+newest_base: string, 
+/**
  * For each other agent of the project that changed some of the same files, by id: the files
  * that really conflict when both are merged. An agent left out wasn't checked, and the screen
  * then warns about every file both changed.

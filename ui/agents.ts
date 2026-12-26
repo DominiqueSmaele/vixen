@@ -1169,7 +1169,7 @@ function standingHtml(agent: AgentView): string {
         const commits = `${agent.behind} new ${agent.behind === 1 ? 'commit' : 'commits'}`;
         rows.push(`
             <div class="panel-row static ${clashes.length ? 'warning-row' : ''}" title="${escapeHtml(clashes.length ? `${agent.base_conflicts ? 'Conflicts in' : 'Both changed'} ${clashes.join(', ')}` : `Changed since: ${(agent.base_files ?? []).join(', ')}`)}">
-                ${agentIcons.branch}<span>${escapeHtml(agent.base_branch)} has ${commits}</span>${clashes.length ? `<span class="panel-value mono">${escapeHtml(Agents.fileList(clashes, 2))}</span>` : ''}
+                ${agentIcons.branch}<span>${escapeHtml(Agents.newestBase(agent))} has ${commits}</span>${clashes.length ? `<span class="panel-value mono">${escapeHtml(Agents.fileList(clashes, 2))}</span>` : ''}
             </div>
             ${menuRowHtml('update', agentIcons.refresh, 'Update')}`);
     }
@@ -1190,9 +1190,11 @@ async function updateFromBase(agent: AgentView): Promise<void> {
 
 function askToUpdate(agent: AgentView): void {
     const clashes = Agents.baseClashes(agent);
+    // The local branch may lack what was merged on GitHub: then the remote's is the one to take in.
+    const base = Agents.newestBase(agent);
     const text =
-        `${agent.base_branch} has moved on since you started (${agent.behind} new ${agent.behind === 1 ? 'commit' : 'commits'}). ` +
-        `Bring this branch up to date: commit your work, run \`git ${agent.existing_branch ? 'merge' : 'rebase'} ${agent.base_branch}\`, resolve any conflicts keeping what both sides meant, and run the tests.` +
+        `${base} has moved on since you started (${agent.behind} new ${agent.behind === 1 ? 'commit' : 'commits'}). ` +
+        `Bring this branch up to date: commit your work, run \`git ${agent.existing_branch ? 'merge' : 'rebase'} ${base}\`, resolve any conflicts keeping what both sides meant, and run the tests.` +
         (clashes.length ? (agent.base_conflicts ? ` These files conflict: ${clashes.join(', ')}.` : ` It changed some of the files you did: ${clashes.join(', ')}.`) : '');
     call('send_to_agent', { id: agent.id, text }).catch(() => {});
 }

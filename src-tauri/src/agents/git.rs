@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 /// Given to every git command Vixen runs. It runs them outside the sandbox, in worktrees that
 /// agents' commands change, so it never starts the file watcher a repository's settings name.
@@ -190,9 +190,23 @@ fn copy_refs(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The gate of a worktree's folder: shared by whoever stages its files, held alone while it's
+/// removed. Taken away file by file, the folder loses its `.gitignore` before the build output that
+/// names, and staging it then would put all of that in the repository. Held only in this file, and
+/// taken before a repository's `worktrees_of`.
+fn folder_gate(worktree: &Path) -> Arc<RwLock<()>> {
+    static GATES: LazyLock<Mutex<HashMap<PathBuf, Arc<RwLock<()>>>>> = LazyLock::new(Mutex::default);
+    let mut gates = GATES.lock().unwrap();
+    // Those nobody holds now are of folders that may be long gone.
+    gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+    gates.entry(worktree.to_path_buf()).or_default().clone()
+}
+
 /// `git add --all`, without looking inside submodules (see `command`), which `add` has no
 /// option for: they're left out, and then only the commit each is at is staged.
 fn stage_all(worktree: &Path, env: &[(&str, &Path)]) -> Result<(), String> {
+    let gate = folder_gate(worktree);
+    let _staging = gate.read().unwrap();
     let submodules = submodules(worktree, env)?;
     if submodules.is_empty() {
         return run_with(worktree, &["add", "--all"], env).map(|_| ());
@@ -262,6 +276,11 @@ pub fn snapshot(worktree: &Path) -> Result<String, String> {
 /// memory with `git merge-tree`: no worktree, index, branch or ref changes. Empty when they merge
 /// cleanly; an error when git can't tell, such as a git older than 2.38.
 pub fn conflicts(dir: &Path, ours: &str, theirs: &str) -> Result<Vec<String>, String> {
+    merged_with_conflicts(dir, ours, theirs).map(|(_, files)| files)
+}
+
+/// The tree merging `ours` and `theirs` gives, conflict markers and all, and the files that conflict, as `conflicts` does.
+fn merged_with_conflicts(dir: &Path, ours: &str, theirs: &str) -> Result<(String, Vec<String>), String> {
     let output = Command::new("git")
         .args(SAFE_SETTINGS)
         .args(["--no-optional-locks", "merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs])
@@ -269,22 +288,58 @@ pub fn conflicts(dir: &Path, ours: &str, theirs: &str) -> Result<Vec<String>, St
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .map_err(|e| format!("Couldn't run git: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let tree = stdout.lines().next().unwrap_or_default().to_string();
     match output.status.code() {
-        Some(0) => Ok(Vec::new()),
+        Some(0) => Ok((tree, Vec::new())),
         // The merged tree's id, then each conflicting file. Git also exits with 1 when it couldn't
         // merge at all, such as for a branch it doesn't know: then it writes no tree.
         Some(1) => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
             let mut files: Vec<String> = stdout.lines().skip(1).take_while(|line| !line.is_empty()).map(str::to_string).collect();
             if files.is_empty() {
                 return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
             }
             files.sort();
             files.dedup();
-            Ok(files)
+            Ok((tree, files))
         }
         _ => Err(String::from_utf8_lossy(&output.stderr).trim().to_string()),
     }
+}
+
+/// A file that conflicts, and the lines its conflicts are on once merged, markers included. No
+/// lines when git marks none, as for a binary file or one that a side deleted.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Conflict {
+    pub file: String,
+    pub lines: Vec<(usize, usize)>,
+}
+
+/// Where merging `theirs` into `ours` conflicts, as `conflicts` finds it.
+pub fn conflicting_lines(dir: &Path, ours: &str, theirs: &str) -> Result<Vec<Conflict>, String> {
+    let (tree, files) = merged_with_conflicts(dir, ours, theirs)?;
+    Ok(files
+        .into_iter()
+        .map(|file| {
+            let merged = run(dir, &["--no-optional-locks", "cat-file", "blob", &format!("{tree}:{file}")]).unwrap_or_default();
+            Conflict { lines: marked_lines(&merged), file }
+        })
+        .collect())
+}
+
+/// The first and last line of each conflict marked in `text`, counting from 1.
+fn marked_lines(text: &str) -> Vec<(usize, usize)> {
+    let (mut found, mut start) = (Vec::new(), None);
+    for (at, line) in text.lines().enumerate() {
+        if line.starts_with("<<<<<<< ") {
+            start = Some(at + 1);
+        } else if line.starts_with(">>>>>>> ")
+            && let Some(start) = start.take()
+        {
+            found.push((start, at + 1));
+        }
+    }
+    found
 }
 
 /// Put the worktree's files and branch back as `checkpoint` saved them. Files created since
@@ -403,10 +458,24 @@ pub fn remote_of(repo: &Path, branch: &str) -> Option<String> {
     })
 }
 
+/// The turn to fetch a branch into the repository `dir` is in, a worktree of it included: git
+/// refuses to move a remote branch that another fetch is moving. Held only by `fetch_branch`.
+fn fetches_of(dir: &Path) -> Arc<Mutex<()>> {
+    static TURNS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+    // A worktree's `.git` names its own folder in the repository's: `<repository>/worktrees/<name>`.
+    let git = dir.join(".git");
+    let named = std::fs::read_to_string(&git).ok().and_then(|link| Path::new(link.trim().strip_prefix("gitdir: ")?).ancestors().nth(2).map(Path::to_path_buf));
+    let repository = named.unwrap_or(git);
+    let repository = repository.canonicalize().unwrap_or(repository);
+    TURNS.lock().unwrap().entry(repository).or_default().clone()
+}
+
 /// Fetch one remote branch, such as origin/main, giving up quietly after a while. True when
 /// it was fetched.
 pub fn fetch_branch(repo: &Path, remote_branch: &str) -> bool {
     let Some((remote, branch)) = remote_branch.split_once('/') else { return false };
+    let turn = fetches_of(repo);
+    let _fetching = turn.lock().unwrap();
     let Ok(mut child) = fetch_command(repo, &[remote, branch]).spawn() else { return false };
     let deadline = std::time::Instant::now() + FETCH_BRANCH_TIMEOUT;
     while std::time::Instant::now() < deadline {
@@ -428,9 +497,17 @@ pub fn fetch_branch(repo: &Path, remote_branch: &str) -> bool {
 pub fn freshest_start(repo: &Path, branch: &str) -> String {
     let Some(remote) = remote_of(repo, branch) else { return branch.to_string() };
     fetch_branch(repo, &remote);
-    let behind = run(repo, &["rev-list", "--count", &format!("{branch}..{remote}")]).ok().and_then(|count| count.trim().parse::<u32>().ok()).unwrap_or(0);
-    let only_behind = behind > 0 && run(repo, &["merge-base", "--is-ancestor", branch, &remote]).is_ok();
-    if only_behind { remote } else { branch.to_string() }
+    if is_only_behind(repo, branch, &remote) { remote } else { branch.to_string() }
+}
+
+/// `freshest_start`, going by what was fetched before: it only reads, and asks no remote.
+pub fn freshest_known(repo: &Path, branch: &str) -> String {
+    remote_of(repo, branch).filter(|remote| is_only_behind(repo, branch, remote)).unwrap_or_else(|| branch.to_string())
+}
+
+/// Whether `remote` has commits `branch` doesn't, and `branch` none of its own.
+fn is_only_behind(repo: &Path, branch: &str, remote: &str) -> bool {
+    matches!(ahead_behind(repo, branch, remote), Some((0, behind)) if behind > 0)
 }
 
 /// Move the local `branch` up to the remote branch it follows when it's only behind it, as
@@ -538,29 +615,35 @@ pub fn changed_files(worktree: &Path, base_commit: &str) -> Result<Vec<String>, 
 /// Where the worktree stands against its base branch: the commit they last shared, how many
 /// commits the base branch has gained since `base_commit`, and the files those changed.
 pub struct Standing {
+    /// What it was held against: the base branch, or the remote branch that follows on from it.
+    pub base: String,
     pub merge_base: String,
     pub behind: u32,
     pub base_files: Vec<String>,
 }
 
-pub fn standing(worktree: &Path, base_commit: &str, base_branch: &str) -> Result<Standing, String> {
+/// `standing` of the worktree. With `with_remote`, against the remote branch its base follows
+/// when the local base is only behind that, as it is once pull requests are merged on GitHub.
+pub fn standing(worktree: &Path, base_commit: &str, base_branch: &str, with_remote: bool) -> Result<Standing, String> {
     // The branch took in its base since (a rebase or merge), or what is pushed to the remote
     // branch its base follows, such as pull requests merged on GitHub: count from there, as
     // those commits aren't the agent's work.
     let mut from = base_commit.to_string();
     let shared = run(worktree, &["--no-optional-locks", "merge-base", "HEAD", base_branch])?;
-    let remote_shared = remote_of(worktree, base_branch).and_then(|remote| run(worktree, &["--no-optional-locks", "merge-base", "HEAD", &remote]).ok());
+    let remote = remote_of(worktree, base_branch);
+    let remote_shared = remote.as_ref().and_then(|remote| run(worktree, &["--no-optional-locks", "merge-base", "HEAD", remote]).ok());
+    let base = remote.filter(|remote| with_remote && is_only_behind(worktree, base_branch, remote)).unwrap_or_else(|| base_branch.to_string());
     for shared in std::iter::once(shared).chain(remote_shared) {
         let shared = shared.trim();
         if !shared.is_empty() && shared != from && run(worktree, &["--no-optional-locks", "merge-base", "--is-ancestor", &from, shared]).is_ok() {
             from = shared.to_string();
         }
     }
-    let behind = run(worktree, &["--no-optional-locks", "rev-list", "--count", &format!("{from}..{base_branch}")])?.trim().parse().unwrap_or(0);
+    let behind = run(worktree, &["--no-optional-locks", "rev-list", "--count", &format!("{from}..{base}")])?.trim().parse().unwrap_or(0);
     // Three dots: only what the base branch changed since they parted, also when the branch
     // is ahead of the local base branch.
-    let files = run(worktree, &["--no-optional-locks", "diff", "--name-only", "--no-renames", &format!("{from}...{base_branch}")])?;
-    Ok(Standing { merge_base: from, behind, base_files: files.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect() })
+    let files = run(worktree, &["--no-optional-locks", "diff", "--name-only", "--no-renames", &format!("{from}...{base}")])?;
+    Ok(Standing { base, merge_base: from, behind, base_files: files.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect() })
 }
 
 /// Refuse, changing nothing, unless the worktree is on `branch` with no rebase, merge,
@@ -568,9 +651,15 @@ pub fn standing(worktree: &Path, base_commit: &str, base_branch: &str) -> Result
 /// commit conflict markers, or leave out commits made on another branch or a detached HEAD.
 pub fn check_worktree(worktree: &Path, branch: &str) -> Result<(), String> {
     let under_way = [("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")];
-    for (marker, command) in under_way {
-        let path = run(worktree, &["rev-parse", "--path-format=absolute", "--git-path", marker])?;
-        if Path::new(path.trim()).exists() {
+    // All in one question: this runs before every git step, and starting git is most of what it takes.
+    let mut args = vec!["rev-parse", "--path-format=absolute"];
+    args.extend(under_way.iter().flat_map(|(marker, _)| ["--git-path", marker]));
+    let paths = run(worktree, &args)?;
+    if paths.lines().count() != under_way.len() {
+        return Err(format!("Vixen couldn't tell what git is doing in the worktree of {branch}, so it changed nothing."));
+    }
+    for (path, (_, command)) in paths.lines().zip(under_way) {
+        if Path::new(path).exists() {
             return Err(format!(
                 "Git is in the middle of a {command} in the worktree of {branch}, so Vixen changed nothing. Finish it (git {command} --continue) or undo it (git {command} --abort), or ask the agent to, then try again."
             ));
@@ -797,7 +886,11 @@ pub fn push_branch_over(repo: &Path, branch: &str, replacing: Option<&str>) -> R
 
 /// The commit the remote's copy of `branch` was at when last fetched or pushed, if it has one.
 pub fn remote_tip(repo: &Path, branch: &str) -> Option<String> {
-    let remote = push_remote(repo, branch)?;
+    tip_on(repo, &push_remote(repo, branch)?, branch)
+}
+
+/// `remote_tip`, of the copy on `remote`.
+fn tip_on(repo: &Path, remote: &str, branch: &str) -> Option<String> {
     run(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{remote}/{branch}")]).ok().map(|tip| tip.trim().to_string()).filter(|tip| !tip.is_empty())
 }
 
@@ -809,6 +902,8 @@ pub struct Unfinished {
     /// None without a remote to push to.
     pub to_push: Option<u32>,
     pub ahead: u32,
+    /// The remote it's pushed to, if there's one to pick.
+    pub remote: Option<String>,
 }
 
 /// What's `Unfinished` in the worktree on `branch`, whose work starts at `base_commit`.
@@ -822,18 +917,17 @@ pub fn unfinished(worktree: &Path, branch: &str, base_commit: &str) -> Result<Un
         count.trim().parse().map_err(|_| "Git didn't say how many commits there are.".to_string())
     };
     let ahead = since(base_commit)?;
-    let to_push = match (push_remote(worktree, branch), remote_tip(worktree, branch)) {
-        (None, _) => None,
-        (Some(_), Some(tip)) => Some(since(&tip)?),
-        (Some(_), None) => Some(ahead),
+    let remote = push_remote(worktree, branch);
+    let to_push = match &remote {
+        None => None,
+        Some(remote) => Some(tip_on(worktree, remote, branch).map_or(Ok(ahead), |tip| since(&tip))?),
     };
-    Ok(Unfinished { to_commit: u32::try_from(changed.lines().count()).unwrap_or(u32::MAX), to_push, ahead, head })
+    Ok(Unfinished { to_commit: u32::try_from(changed.lines().count()).unwrap_or(u32::MAX), to_push, ahead, head, remote })
 }
 
-/// Whether the remote `branch` is pushed to may be on GitHub: it has a host, which isn't known to
+/// Whether `remote` may be on GitHub: it has a host, which isn't known to
 /// be another service's. A host of a company's own may run GitHub, and an SSH alias can have any name.
-pub fn may_be_on_github(repo: &Path, branch: &str) -> bool {
-    let Some(remote) = push_remote(repo, branch) else { return false };
+pub fn may_be_on_github(repo: &Path, remote: &str) -> bool {
     let Ok(address) = run(repo, &["config", "--get", &format!("remote.{remote}.url")]) else { return false };
     let address = address.trim().to_lowercase();
     let host = match address.split_once("://") {
@@ -869,6 +963,8 @@ pub fn remove_worktree(repo: &Path, worktree: &Path, branch: &str) -> Result<(),
 
 /// Remove the worktree folder but keep its branch, so a worktree can be made on it again.
 pub fn remove_worktree_folder(repo: &Path, worktree: &Path) -> Result<(), String> {
+    let gate = folder_gate(worktree);
+    let _removing = gate.write().unwrap();
     let list = worktrees_of(repo);
     let _changing = list.lock().unwrap();
     if worktree.exists() {
@@ -1041,6 +1137,77 @@ pub mod tests {
 
         drop_checkpoints(&test.repo, "agent-1");
         assert_eq!(run(&test.repo, &["for-each-ref", "refs/vixen/"]).unwrap(), "");
+    }
+
+    #[test]
+    fn looking_at_a_worktree_while_it_is_removed_keeps_no_ignored_files() {
+        let test = TestRepo::new("removed-while-read");
+        std::fs::write(test.repo.join(".gitignore"), "/src-tauri/target\n").unwrap();
+        std::fs::create_dir_all(test.repo.join("src-tauri")).unwrap();
+        std::fs::write(test.repo.join("src-tauri/Cargo.toml"), "[package]\n").unwrap();
+        commit_all(&test.repo, "Ignore build output").unwrap();
+        for round in 0..6 {
+            let worktree = test.worktree(&format!("wt-{round}"));
+            create_worktree(&test.repo, &worktree, &format!("vixen/{round}"), "main").unwrap();
+            // Enough build output that taking it away lasts a while.
+            for folder in 0..20 {
+                let folder = worktree.join(format!("src-tauri/target/{folder}"));
+                std::fs::create_dir_all(&folder).unwrap();
+                for file in 0..100 {
+                    std::fs::write(folder.join(file.to_string()), format!("built {round} {}", folder.join(file.to_string()).display())).unwrap();
+                }
+            }
+            std::thread::scope(|scope| {
+                for _ in 0..3 {
+                    scope.spawn(|| while fingerprint(&worktree).is_ok() {});
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                remove_worktree_folder(&test.repo, &worktree).unwrap();
+            });
+        }
+        let kept = run(&test.repo, &["cat-file", "--batch-all-objects", "--batch"]).unwrap();
+        assert_eq!(kept.matches("built ").count(), 0, "build output went into the repository");
+    }
+
+    #[test]
+    fn a_branch_fetched_from_several_worktrees_at_once_is_fetched_by_all() {
+        let test = TestRepo::new("fetch-at-once");
+        run(&test.root, &["clone", "--quiet", "project", "clone"]).unwrap();
+        let clone = test.root.join("clone");
+        let worktree = test.worktree("fetching");
+        create_worktree(&clone, &worktree, "vixen/fetching", "main").unwrap();
+        for round in 0..10 {
+            std::fs::write(test.repo.join("readme.md"), format!("{round}\n")).unwrap();
+            commit_all(&test.repo, "Merged").unwrap();
+            std::thread::scope(|scope| {
+                let fetches: Vec<_> = [&clone, &worktree, &clone, &worktree].map(|dir| scope.spawn(|| fetch_branch(dir, "origin/main"))).into_iter().collect();
+                assert!(fetches.into_iter().all(|fetch| fetch.join().unwrap()));
+            });
+        }
+        assert_eq!(run(&clone, &["rev-parse", "origin/main"]).unwrap(), run(&test.repo, &["rev-parse", "main"]).unwrap());
+    }
+
+    #[test]
+    fn a_conflict_is_found_on_the_lines_the_merge_marks() {
+        let test = TestRepo::new("conflict-lines");
+        std::fs::write(test.repo.join("list.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(test.repo.join("gone.txt"), "here\n").unwrap();
+        commit_all(&test.repo, "Lists").unwrap();
+        let worktree = test.worktree("lines");
+        create_worktree(&test.repo, &worktree, "vixen/lines", "main").unwrap();
+        std::fs::write(worktree.join("list.txt"), "one\nTWO\nthree\n").unwrap();
+        std::fs::remove_file(worktree.join("gone.txt")).unwrap();
+        std::fs::write(test.repo.join("list.txt"), "one\n2\nthree\n").unwrap();
+        std::fs::write(test.repo.join("gone.txt"), "still here\n").unwrap();
+        commit_all(&test.repo, "Main's").unwrap();
+
+        let found = conflicting_lines(&worktree, &snapshot(&worktree).unwrap(), "main").unwrap();
+        assert_eq!(found, [Conflict { file: "gone.txt".into(), lines: vec![] }, Conflict { file: "list.txt".into(), lines: vec![(2, 6)] }]);
+
+        // The same lines the merge itself leaves.
+        commit_all(&worktree, "Mine").unwrap();
+        run(&worktree, &["merge", "main"]).unwrap_err();
+        assert_eq!(marked_lines(&std::fs::read_to_string(worktree.join("list.txt")).unwrap()), [(2, 6)]);
     }
 
     #[test]
@@ -1603,11 +1770,11 @@ pub mod tests {
     #[test]
     fn a_remote_may_be_on_github_unless_its_a_folder_or_another_service() {
         let repo = TestRepo::new("maybe-github");
-        assert!(!may_be_on_github(&repo.repo, "main"), "no remote");
+        assert!(!may_be_on_github(&repo.repo, "origin"), "no remote");
         run(&repo.repo, &["remote", "add", "origin", "x"]).unwrap();
         let may = |address: &str| {
             run(&repo.repo, &["remote", "set-url", "origin", address]).unwrap();
-            may_be_on_github(&repo.repo, "main")
+            may_be_on_github(&repo.repo, "origin")
         };
         for address in ["https://github.com/acme/app.git", "git@github.com:acme/app.git", "git@work:acme/app.git", "ssh://git@git.acme.com:22/acme/app"] {
             assert!(may(address), "{address}");
