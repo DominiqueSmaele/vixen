@@ -36,7 +36,7 @@ pub struct MergeWhenReady {
     /// The files last pushed to its pull request.
     #[ts(skip)]
     pub pushed: Option<String>,
-    /// Its pull request's head commit, seen once without any checks: seen so again, there are none to wait for.
+    /// Its pull request's head commit, seen once without any checks: seen so again after a while, there are none to wait for.
     #[ts(skip)]
     pub quiet_head: Option<String>,
     /// What GitHub waits for that only a person can give, as said in the conversation once.
@@ -54,7 +54,8 @@ pub fn verdict(review: &str) -> Option<bool> {
     Some(said.trim_end_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace()) == "ready to merge")
 }
 
-/// Whether a pull request may be merged now, as `gh pr view` describes it.
+/// Whether a pull request may be merged now, as `gh pr view` describes it. Without checks, only
+/// once its head is `quiet_head`: the commit known to have none.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Checks {
     /// Every check passed, or there are none.
@@ -410,7 +411,12 @@ impl AgentManager {
         if !agent.restack.is_empty() || self.is_settling(id) || self.waits_for_workers(&agent) {
             return false;
         }
-        let verdict = checks(view, wish.quiet_head.as_deref());
+        // Right after a push or another merge, GitHub hasn't worked out yet whether it conflicts.
+        if view["mergeable"] == "UNKNOWN" {
+            return false;
+        }
+        let quiet_head = wish.quiet_head.as_deref().filter(|_| self.has_no_checks(&agent));
+        let verdict = checks(view, quiet_head);
         if wish.blocked.is_some() && !matches!(verdict, Checks::Blocked(_)) {
             let _ = self.change(id, true, |saved| saved.agent.merge_when_ready.blocked = None);
         }
@@ -468,8 +474,8 @@ impl AgentManager {
                 }
                 true
             }
-            // Pushed to since it was looked at: the next look sees what changed.
-            Err(error) if error.to_lowercase().contains("head branch was modified") => false,
+            // It or its base was pushed to since it was looked at: the next look sees what changed.
+            Err(error) if ["head branch was modified", "base branch was modified"].iter().any(|moved| error.to_lowercase().contains(moved)) => false,
             Err(error) => {
                 self.give_up(id, &format!("Vixen couldn't merge the pull request: {}", method.explain(&error, &place, "turn on Merge When Ready again")));
                 false

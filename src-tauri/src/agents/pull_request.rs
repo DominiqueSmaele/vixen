@@ -15,7 +15,7 @@ use serde_json::Value;
 use super::pull_request_status::{self, Answer, CheckOutcome, PullRequestStatus, check_key, check_name, conclusion};
 use super::{AgentManager, AgentStatus, Entry, Launch, new_token, shell_env};
 
-/// How often open pull requests are looked at.
+/// How often open pull requests are looked at. One that just changed is looked at sooner (`pull_request_follow.rs`).
 pub const INTERVAL: Duration = Duration::from_mins(2);
 /// How long `gh` gets to answer a question, so one that hangs doesn't keep a pull request from being read again.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -384,38 +384,51 @@ impl AgentManager {
             .filter_map(|saved| saved.agent.pull_request.clone().map(|url| (saved.agent.id.clone(), url)))
             .collect();
         for (id, url) in watched {
-            // A look that failed shows on the status, and the next round tries again.
-            let Ok(Some(Answer { view, inline, state })) = self.look_at_pull_request(&id, &url, true, None).await else { continue };
-            let news = read(&view, &inline);
-            let Ok((message, told)) = self.note_quietly(&id, |saved| {
-                let watch = &mut saved.agent.pull_request_watch;
-                let before = watch.seen.len();
-                let message = tell(&url, news, watch);
-                (message, watch.seen[before..].to_vec())
-            }) else {
-                continue;
-            };
-            // Closed, it's only watched for being reopened: the agent can't push to it meanwhile.
-            if state != "OPEN" {
-                continue;
-            }
-            if self.merge_if_green(&id, &url, &view).await {
-                continue;
-            }
-            let Some(message) = message else { continue };
-            if let Err(error) = self.send_or_hold_back(&id, &message) {
-                // It can't take a message now (a spending limit, say): the user hears instead.
-                let notice = format!("GitHub has news on the pull request, but Vixen couldn't pass it on: {error}");
-                if let Ok(index) = self.update(&id, |saved| {
-                    saved.agent.pull_request_watch.missed(told);
-                    saved.transcript.push(Entry::Notice { text: notice, is_error: true })
-                }) {
-                    self.emit_entry(&id, index);
-                }
-                self.needs_a_look(&id);
-            }
+            self.check_pull_request(&id, &url).await;
         }
         self.archive_merged_on_github().await;
+    }
+
+    /// Look at the pull request of task `id` at `url`, tell its agent what's new, and merge it when
+    /// it merges on its own and is ready.
+    pub(super) async fn check_pull_request(self: &std::sync::Arc<Self>, id: &str, url: &str) {
+        let _checking = self.pull_request_check.lock().await;
+        // Merged, archived or given another pull request while this waited its turn.
+        if self.open_pull_request_of(id).as_deref() != Some(url) {
+            return;
+        }
+        // A look that failed shows on the status, and the next one tries again.
+        let Ok(Some(Answer { view, inline, state })) = self.look_at_pull_request(id, url, true, None).await else { return };
+        let news = read(&view, &inline);
+        let Ok((message, told)) = self.note_quietly(id, |saved| {
+            let watch = &mut saved.agent.pull_request_watch;
+            let before = watch.seen.len();
+            let message = tell(url, news, watch);
+            (message, watch.seen[before..].to_vec())
+        }) else {
+            return;
+        };
+        // Closed, it's only watched for being reopened: the agent can't push to it meanwhile.
+        if state != "OPEN" || self.merge_if_green(id, url, &view).await {
+            return;
+        }
+        let Some(message) = message else { return };
+        if let Err(error) = self.send_or_hold_back(id, &message) {
+            // It can't take a message now (a spending limit, say): the user hears instead.
+            let notice = format!("GitHub has news on the pull request, but Vixen couldn't pass it on: {error}");
+            if let Ok(index) = self.update(id, |saved| {
+                saved.agent.pull_request_watch.missed(told);
+                saved.transcript.push(Entry::Notice { text: notice, is_error: true })
+            }) {
+                self.emit_entry(id, index);
+            }
+            self.needs_a_look(id);
+        }
+    }
+
+    /// The pull request of task `id`, unless it was merged or the task is archived. A closed one counts: it may be reopened.
+    pub(super) fn open_pull_request_of(&self, id: &str) -> Option<String> {
+        self.with_agent(id, |saved| saved.agent.pull_request.clone().filter(|_| saved.agent.archived.is_none() && saved.agent.pull_request_watch.state != "MERGED")).ok().flatten()
     }
 
     /// Note that GitHub says task `id`'s pull request is in `state` now, as look number
@@ -443,6 +456,7 @@ impl AgentManager {
                     saved.agent.merged = true;
                     saved.agent.merge_when_ready.on = false;
                 });
+                self.base_moved(&agent);
                 self.landed(&agent);
                 match squashed {
                     Some(onto) => self.ended_as(&agent, &super::stack::Left::Squashed { onto }),

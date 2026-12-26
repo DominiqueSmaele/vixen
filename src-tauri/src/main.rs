@@ -930,7 +930,7 @@ async fn refresh_pull_request(manager: State<'_, Arc<AgentManager>>, id: String)
 /// Have the agent resolve its pull request's conflicts, or fix its failed checks, and push that.
 #[tauri::command]
 async fn fix_pull_request(manager: State<'_, Arc<AgentManager>>, id: String, problem: agents::pull_request_status::Problem) -> Result<(), String> {
-    manager.inner().fix_pull_request(&id, problem)
+    manager.inner().fix_prepared(&id, problem).await
 }
 
 #[tauri::command]

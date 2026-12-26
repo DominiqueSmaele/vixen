@@ -2,7 +2,10 @@
 //! the screen can warn when two touch the same ones, and how far the base branch moved on,
 //! with a way to bring an agent's work up to date with it.
 
-use super::{AgentManager, AgentStatus, Entry, Role, git};
+use super::{Agent, AgentManager, AgentStatus, Entry, Role, git};
+
+/// The commit a branch was brought up to, and its commit on the remote that this replaced, if it did.
+type Updated = (String, Option<String>);
 
 impl AgentManager {
     /// Look again at what the agent changed and how far its base branch moved, in the background.
@@ -15,11 +18,54 @@ impl AgentManager {
     }
 
     /// The base branch moved (something was merged into it): look at every agent of the project again.
+    /// Not at one whose pull request was merged: its commits are the base's now, so its changes would show as none.
     pub(super) fn refresh_project(&self, project_id: &str) {
-        let ids: Vec<String> = self.agents.lock().unwrap().values().filter(|saved| saved.agent.project_id == project_id).map(|saved| saved.agent.id.clone()).collect();
+        let ids: Vec<String> =
+            self.agents.lock().unwrap().values().filter(|saved| saved.agent.project_id == project_id && !saved.agent.merged).map(|saved| saved.agent.id.clone()).collect();
         for id in ids {
             self.refresh_standing(&id);
         }
+    }
+
+    /// `merged`'s pull request was merged on GitHub, so its base branch moved there: fetch that, look
+    /// at every agent of the project again, and at the pull requests into the same branch, which may
+    /// conflict now. One fetch of a base branch at a time; one asked for meanwhile comes after it, as
+    /// the one under way may have missed that merge. Not for a branch of another task: see `follows_remote`.
+    pub(super) fn base_moved(&self, merged: &Agent) {
+        if !follows_remote(merged) {
+            return;
+        }
+        let (Some(this), Ok(project)) = (self.this.upgrade(), self.project(&merged.project_id)) else { return };
+        let (id, base) = (merged.id.clone(), merged.base_branch.clone());
+        let key = (project.path.clone(), base.clone());
+        {
+            let mut moving = self.moving_bases.lock().unwrap();
+            if let Some(again) = moving.get_mut(&key) {
+                *again = true;
+                return;
+            }
+            moving.insert(key.clone(), false);
+        }
+        tauri::async_runtime::spawn(async move {
+            loop {
+                let (repo, branch) = key.clone();
+                // Offline, what was fetched before still counts, and GitHub is asked again below.
+                let _ = tokio::task::spawn_blocking(move || git::remote_of(&repo, &branch).is_some_and(|remote| git::fetch_branch(&repo, &remote))).await;
+                this.refresh_project(&project.id);
+                let mut moving = this.moving_bases.lock().unwrap();
+                if moving.get(&key) == Some(&true) {
+                    moving.insert(key.clone(), false);
+                } else {
+                    moving.remove(&key);
+                    break;
+                }
+            }
+            for other in this.open_pull_requests_into(&project.id, &base) {
+                if other != id {
+                    this.follow_pull_request(&other);
+                }
+            }
+        });
     }
 
     /// Look at every agent, as Vixen starts: branches may have moved while it was closed.
@@ -42,8 +88,9 @@ impl AgentManager {
         if agent.base_commit.is_empty() || agent.role == Role::Reviewer || agent.archived.is_some() {
             return Ok(());
         }
+        let with_remote = follows_remote(&agent);
         let (worktree, base_commit, base_branch) = (agent.worktree, agent.base_commit, agent.base_branch);
-        let standing = git::standing(&worktree, &base_commit, &base_branch)?;
+        let standing = git::standing(&worktree, &base_commit, &base_branch, with_remote)?;
         let files = git::changed_files(&worktree, &standing.merge_base)?;
         let snapshot = git::snapshot(&worktree).unwrap_or_default();
         // Only files both changed can conflict; git can't tell without a snapshot.
@@ -52,8 +99,9 @@ impl AgentManager {
         } else if snapshot.is_empty() {
             None
         } else {
-            git::conflicts(&worktree, &snapshot, &base_branch).ok()
+            git::conflicts(&worktree, &snapshot, &standing.base).ok()
         };
+        let newest_base = if standing.base == base_branch { String::new() } else { standing.base };
 
         // Not a change the user made: saved without counting as activity.
         let changed = self.change(id, false, |saved| {
@@ -64,7 +112,8 @@ impl AgentManager {
                 return false;
             }
             let state = |agent: &super::Agent| {
-                (agent.base_commit.clone(), agent.changed_files.clone(), agent.behind, agent.base_files.clone(), agent.snapshot.clone(), agent.base_conflicts.clone())
+                let base = (agent.base_commit.clone(), agent.newest_base.clone(), agent.behind, agent.base_files.clone(), agent.base_conflicts.clone());
+                (base, agent.changed_files.clone(), agent.snapshot.clone())
             };
             let before = state(agent);
             // It took in its base branch itself (a rebase or merge): its changes count from there.
@@ -74,6 +123,7 @@ impl AgentManager {
             agent.base_files = standing.base_files;
             agent.snapshot = snapshot;
             agent.base_conflicts = base_conflicts;
+            agent.newest_base = newest_base;
             let changed = before != state(agent);
             if changed {
                 self.persist(saved);
@@ -143,7 +193,8 @@ impl AgentManager {
         Ok(())
     }
 
-    /// Put the agent's work on top of its base branch's latest commit. Refuses, changing
+    /// Put the agent's work on top of its base branch's latest commit: the remote's, when the local
+    /// base branch is only behind that. Refuses, changing
     /// nothing, when they conflict: then the agent can be asked to do it and resolve them.
     pub async fn update_from_base(&self, id: &str) -> Result<String, String> {
         let _updating = self.start_git_work(id, super::UPDATING).await?;
@@ -157,8 +208,10 @@ impl AgentManager {
             }
             _ => {}
         }
-        let (worktree, branch, base, existing) = (agent.worktree.clone(), agent.branch.clone(), agent.base_branch.clone(), agent.existing_branch);
-        let outcome = tokio::task::spawn_blocking(move || -> Result<Result<(String, Option<String>), String>, String> {
+        let (worktree, branch, local, existing, with_remote) =
+            (agent.worktree.clone(), agent.branch.clone(), agent.base_branch.clone(), agent.existing_branch, follows_remote(&agent));
+        let (base, outcome) = tokio::task::spawn_blocking(move || -> Result<(String, Result<Updated, String>), String> {
+            let base = if with_remote { git::freshest_known(&worktree, &local) } else { local };
             // A worktree off its branch isn't a conflict to resolve: that's said as it is.
             git::check_worktree(&worktree, &branch)?;
             if !existing {
@@ -166,13 +219,15 @@ impl AgentManager {
                 // someone else pushed aren't on it, and are never replaced.
                 let on_branch = |tip: &String| git::run(&worktree, &["merge-base", "--is-ancestor", tip, "HEAD"]).is_ok();
                 let pushed = git::remote_tip(&worktree, &branch).filter(on_branch);
-                return Ok(git::rebase_onto(&worktree, &branch, &base).map(|commit| (commit, pushed.filter(|tip| !on_branch(tip)))));
+                let rebased = git::rebase_onto(&worktree, &branch, &base).map(|commit| (commit, pushed.filter(|tip| !on_branch(tip))));
+                return Ok((base, rebased));
             }
             // Others may have its commits, so it isn't rebased; a merge could mix with work that isn't committed.
             if git::has_uncommitted_changes(&worktree)? {
                 return Err(format!("This branch was there before the task, so {base} is merged into it. Commit its changes first, then update."));
             }
-            Ok(git::merge_base_in(&worktree, &base).map(|commit| (commit, None)))
+            let merged = git::merge_base_in(&worktree, &base).map(|commit| (commit, None));
+            Ok((base, merged))
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -180,11 +235,7 @@ impl AgentManager {
             Ok(updated) => updated,
             Err(error) => return Err(format!("{error} Nothing was changed. Ask the agent to update and resolve the conflicts.")),
         };
-        let text = if existing {
-            format!("Merged the latest {} into this branch.", agent.base_branch)
-        } else {
-            format!("Updated from {}: this work now sits on top of its latest commit.", agent.base_branch)
-        };
+        let text = if existing { format!("Merged the latest {base} into this branch.") } else { format!("Updated from {base}: this work now sits on top of its latest commit.") };
         let index = self.update(id, |saved| {
             saved.agent.base_commit = new_base;
             // The oldest is what origin still has, if it was rewritten twice before a push.
@@ -200,4 +251,10 @@ impl AgentManager {
         self.measure(id).await?;
         Ok(text)
     }
+}
+
+/// Whether what's pushed to the task's base branch counts as its base. Not for one that builds on
+/// another task's branch: Vixen takes in itself what's merged into that on GitHub (`stack.rs`).
+fn follows_remote(agent: &Agent) -> bool {
+    agent.stacked_on.is_none() && agent.role != Role::Worker
 }

@@ -81,7 +81,7 @@ impl AgentManager {
         let mut state = tokio::task::spawn_blocking(move || -> Result<BranchState, String> {
             let worktree = &agent.worktree;
             let standing = git::unfinished(worktree, &agent.branch, &agent.base_commit)?;
-            let pull_requests = git::may_be_on_github(worktree, &agent.branch) && pull_request::gh(launch.wait()).is_ok();
+            let pull_requests = standing.remote.as_ref().is_some_and(|remote| git::may_be_on_github(worktree, remote)) && pull_request::gh(launch.wait()).is_ok();
             Ok(BranchState { head: standing.head, to_commit: standing.to_commit, to_push: standing.to_push, ahead: standing.ahead, pull_requests, busy: false, merge_method })
         })
         .await
@@ -151,6 +151,7 @@ impl AgentManager {
             Ok(_) => {
                 self.note_quietly(id, |saved| saved.agent.pull_request_watch.merge_sent = true)?;
                 self.emit_agent(id);
+                self.follow_pull_request(id);
                 Ok("GitHub took the merge, and does it once it's the pull request's turn.".into())
             }
             Err(error) => {
@@ -207,6 +208,7 @@ impl AgentManager {
         if !first {
             return;
         }
+        self.base_moved(agent);
         self.landed(agent);
         if kept {
             self.ended(agent, true);
