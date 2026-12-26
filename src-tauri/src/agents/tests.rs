@@ -24,6 +24,7 @@ mod limits;
 mod on_existing_branch;
 mod outside_agents;
 mod project_defaults;
+mod pull_request_follow;
 mod pull_request_status;
 mod races;
 mod redo;
@@ -3791,6 +3792,19 @@ fn with_remote(fixture: &Fixture) -> PathBuf {
     remote
 }
 
+/// Commit `text` as `file` to `main` on the remote of `with_remote`, as a pull request merged on GitHub does. Returns the commit.
+fn push_to_main(fixture: &Fixture, file: &str, text: &str) -> String {
+    let elsewhere = fixture.test.root.join("elsewhere");
+    if !elsewhere.exists() {
+        git::run(&fixture.test.root, &["clone", "--quiet", "--branch", "main", "remote.git", "elsewhere"]).unwrap();
+    }
+    std::fs::write(elsewhere.join(file), text).unwrap();
+    git::run(&elsewhere, &["add", file]).unwrap();
+    git::run(&elsewhere, &["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "commit", "--quiet", "-m", file]).unwrap();
+    git::run(&elsewhere, &["push", "--quiet", "origin", "main"]).unwrap();
+    git::run(&elsewhere, &["rev-parse", "HEAD"]).unwrap().trim().to_string()
+}
+
 /// A lead with one worker, both idle, the lead having heard of the worker's turn.
 async fn lead_with_worker(fixture: &Fixture) -> (String, String) {
     let lead = fixture.manager.create_picked(&fixture.project.id, "Lead the work", Picks { lead: true, ..Picks::default() }).unwrap().agent.id;
@@ -5816,6 +5830,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 base_files: Vec::new(),
                 snapshot: String::new(),
                 base_conflicts: None,
+                newest_base: String::new(),
                 conflicts: std::collections::BTreeMap::new(),
                 told_conflicts: std::collections::BTreeMap::new(),
                 checkpoints: Vec::new(),

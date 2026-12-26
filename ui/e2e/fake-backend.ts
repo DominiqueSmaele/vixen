@@ -761,6 +761,8 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
             return null;
         case 'start_dictation':
             return true;
+        case 'code_fonts':
+            return ['Courier New', 'Menlo'];
         case 'dictation_languages':
             return [
                 { id: 'nl-BE', name: 'Dutch (Belgium)' },

@@ -73,8 +73,6 @@ type SettingsState = {
     section: string;
     openMenu: string | null;
     instructionsTimer: number | undefined;
-    /** Saves the code font once the typing pauses. */
-    fontTimer: number | undefined;
     openProvider: string | null;
     modelQuery: Record<string, string>;
     modelFilter: Record<string, string>;
@@ -92,19 +90,20 @@ type SettingsState = {
     cleanUpPreview: CleanUpPreview | null;
     /** What macOS can dictate in; empty until it has said. */
     dictationLanguages: DictationLanguage[];
+    /** The fonts on this Mac that suit code; empty until they are known. */
+    codeFonts: string[];
     /** The spending limit the user types an amount of their own for. */
     customLimit: Limits.LimitKey | null;
 };
 
-/** A choice in a dropdown or segmented control. */
-type Option = { value: string; label: string };
+/** A choice in a dropdown or segmented control. One the user once typed, `own`, is left out of the search. */
+type Option = { value: string; label: string; own?: boolean };
 
 const settingsState: SettingsState = {
     view: null,
     section: Settings.sectionOrDefault(localStorage.getItem('vixen.settings.section')),
     openMenu: null,
     instructionsTimer: undefined,
-    fontTimer: undefined,
     /** The provider card that is open. */
     openProvider: null,
     /** Per provider: the model search text and the All/On filter. */
@@ -130,6 +129,7 @@ const settingsState: SettingsState = {
     /** What Vixen deletes by itself, and which old tasks it keeps; null while it never does. */
     cleanUpPreview: null,
     dictationLanguages: [],
+    codeFonts: [],
     customLimit: null,
 };
 
@@ -243,7 +243,7 @@ function dropdownHtml(key: string, value: string, options: Option[]): string {
                                .map(
                                    (option) => `
                                     <button role="option" aria-selected="${option.value === value}" class="dropdown-option ${option.value === value ? 'selected' : ''}" data-pref="${key}" data-value="${escapeHtml(option.value)}">
-                                        <span>${escapeHtml(option.label)}</span>${option.value === value ? settingsIcons.check : ''}
+                                        <span ${option.own ? 'data-unsearched' : ''}>${escapeHtml(option.label)}</span>${option.value === value ? settingsIcons.check : ''}
                                     </button>`,
                                )
                                .join('')}
@@ -350,8 +350,8 @@ function lookRowsHtml(preferences: Preferences): string {
         rowHtml('Terminal text', '', sizeHtml('terminal_size', preferences.terminal_size, 'terminal text'), { words: 'font size zoom bigger smaller' }) +
         rowHtml(
             'Code font',
-            'For code and the terminal, such as <code>Fira Code</code>.',
-            `<input class="input input-key" id="code-font" type="text" maxlength="${Look.MAX_FONT_NAME}" placeholder="SF Mono" value="${escapeHtml(preferences.code_font ?? '')}" aria-label="Code font" autocomplete="off" spellcheck="false">`,
+            'For code and the terminal.',
+            dropdownHtml('code_font', preferences.code_font ?? '', Look.codeFonts(settingsState.codeFonts, preferences.code_font ?? '')),
             { words: 'monospace typeface family' },
         ) +
         rowHtml('Changes', 'Side by side needs a wide window.', segmentedHtml('diff_layout', preferences.diff_layout ?? 'stacked', Look.diffLayouts), {
@@ -1732,13 +1732,11 @@ function renderSettings() {
     const { size, step, events, event } = focused?.dataset ?? {};
     const focusKey = search
         ? `[data-model-search="${CSS.escape(search)}"]`
-        : focused?.id === 'code-font'
-          ? '#code-font'
-          : size && step
-            ? `[data-size="${CSS.escape(size)}"][data-step="${CSS.escape(step)}"]`
-            : events && event
-              ? `[data-events="${CSS.escape(events)}"][data-event="${CSS.escape(event)}"]`
-              : null;
+        : size && step
+          ? `[data-size="${CSS.escape(size)}"][data-step="${CSS.escape(step)}"]`
+          : events && event
+            ? `[data-events="${CSS.escape(events)}"][data-event="${CSS.escape(event)}"]`
+            : null;
     const caret = focused instanceof HTMLInputElement ? focused.selectionStart : null;
 
     // The search field stays as it is, with its caret; only what's around it is drawn again.
@@ -1852,16 +1850,6 @@ async function savePreferences(preferences: Preferences): Promise<void> {
 /** Save the shortcuts that differ from the defaults. */
 async function saveShortcuts(shortcuts: SavedShortcuts): Promise<void> {
     await savePreferences(Settings.withPreference(loaded().preferences, 'shortcuts', shortcuts));
-}
-
-/** Show code in `font` as it's typed, and save it once the typing pauses. */
-function saveCodeFontSoon(font: string): void {
-    loaded().preferences = Settings.withPreference(loaded().preferences, 'code_font', font);
-    applyLook(loaded().preferences);
-    clearTimeout(settingsState.fontTimer);
-    settingsState.fontTimer = window.setTimeout(() => {
-        call('save_preferences', { preferences: loaded().preferences }).catch(() => {});
-    }, 400);
 }
 
 async function setOpenAtLogin(enabled: boolean): Promise<void> {
@@ -2368,7 +2356,6 @@ function bindSettingsEvents() {
         if (target.form) sentForms.delete(target.form);
         if (target.id === 'settings-instructions') saveTextSoon('instructions', target.value, '#instructions-saved');
         if (target.id === 'settings-writing-instructions') saveTextSoon('writing_instructions', target.value, '#writing-instructions-saved');
-        if (target.id === 'code-font') saveCodeFontSoon(target.value);
         if (target.dataset.modelSearch) {
             settingsState.modelQuery[target.dataset.modelSearch] = target.value;
             renderModelList(target.dataset.modelSearch);
@@ -2425,6 +2412,7 @@ function bindSettingsEvents() {
             settingsState.view = await invoke<SettingsView>('get_settings');
             redrawSettings();
             if (settingsState.section === 'storage') refreshStorage();
+            void refreshCodeFonts();
         }),
     );
 }
@@ -2483,6 +2471,14 @@ async function updateCodingTool(program: string): Promise<void> {
     }
 }
 
+/** List the fonts for code again, as one may have been installed since. */
+async function refreshCodeFonts(): Promise<void> {
+    const fonts = await invoke<string[]>('code_fonts').catch(() => settingsState.codeFonts);
+    if (fonts.join('\n') === settingsState.codeFonts.join('\n')) return;
+    settingsState.codeFonts = fonts;
+    if (settingsState.section === 'general') redrawSettings();
+}
+
 async function initSettings(): Promise<void> {
     bindSettingsEvents();
     window.addEventListener('vixen:update-changed', () => {
@@ -2511,6 +2507,7 @@ async function initSettings(): Promise<void> {
     redrawSettings();
     announceProviders();
     void waitForClaudePath();
+    void refreshCodeFonts();
     settingsState.dictationLanguages = await invoke<DictationLanguage[]>('dictation_languages').catch(() => []);
     if (settingsState.section === 'general') redrawSettings();
 }

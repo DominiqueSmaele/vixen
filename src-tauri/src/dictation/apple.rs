@@ -75,12 +75,23 @@ fn supported_languages() -> Vec<DictationLanguage> {
         .iter()
         .map(|locale| {
             let id = locale.localeIdentifier();
-            let name = english.localizedStringForLocaleIdentifier(&id).to_string();
-            DictationLanguage { id: id.to_string().replace('_', "-"), name }
+            let name_of = |id: &str| english.localizedStringForLocaleIdentifier(&NSString::from_str(id)).to_string();
+            let id = id.to_string().replace('_', "-");
+            DictationLanguage { name: language_name(&id, name_of), id }
         })
         .collect();
     languages.sort_by(|one, other| one.name.cmp(&other.name));
     languages
+}
+
+/// What to call the language `id`. `name_of` is macOS's name for one, which is empty for Hindi in
+/// Latin letters (`hi-IN-translit`).
+fn language_name(id: &str, name_of: impl Fn(&str) -> String) -> String {
+    let name = match id.strip_suffix("-translit") {
+        Some(spoken) => format!("{}, in Latin letters", name_of(spoken)),
+        None => name_of(id),
+    };
+    if name.is_empty() { id.to_string() } else { name }
 }
 
 /// The recogniser for one language, and only that one: macOS may offer the keyboard's instead.
@@ -323,5 +334,14 @@ mod tests {
         let dutch = languages.iter().find(|language| language.id == "nl-NL").expect("macOS recognises Dutch");
         assert_eq!(dutch.name, "Dutch (Netherlands)");
         assert!(languages.iter().all(|language| super::super::is_language(&language.id)), "Settings can save each of them");
+        assert!(languages.iter().all(|language| !language.name.is_empty()), "none is an empty row in Settings");
+    }
+
+    #[test]
+    fn a_language_macos_has_no_name_for_still_gets_one() {
+        let name_of = |id: &str| if id == "hi-IN" { "Hindi (India)".to_string() } else { String::new() };
+        assert_eq!(language_name("hi-IN", name_of), "Hindi (India)");
+        assert_eq!(language_name("hi-IN-translit", name_of), "Hindi (India), in Latin letters");
+        assert_eq!(language_name("xx-YY", name_of), "xx-YY");
     }
 }

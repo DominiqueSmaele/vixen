@@ -54,6 +54,12 @@ test('a font’s name can’t end the CSS string it’s written in', () => {
     expect(logic.cssString('a\n</style>')).not.toMatch(/[\n<>/]/);
 });
 
+test('Settings offers Vixen’s own font first and keeps a saved one this Mac doesn’t have', () => {
+    expect(logic.codeFonts(['Menlo', 'Monaco'], 'Menlo').map(({ value }) => value)).toEqual(['', 'Menlo', 'Monaco']);
+    expect(logic.codeFonts(['Menlo'], 'Fira Code').map(({ label }) => label)).toEqual(['SF Mono (default)', 'Fira Code', 'Menlo']);
+    expect(logic.codeFonts([], '').map(({ value }) => value)).toEqual(['']);
+});
+
 test('every font size follows the sizes in Settings', () => {
     const css = readFileSync(join(import.meta.dirname, '../styles.css'), 'utf8');
     const fixed = [...css.matchAll(/^\s*font(?:-size)?:[^;]*\d(?:px|pt|rem)\b[^;]*;/gm)]

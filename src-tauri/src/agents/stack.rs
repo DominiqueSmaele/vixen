@@ -188,6 +188,7 @@ impl AgentManager {
                         // Whether it conflicted was with its old base.
                         let _ = this.note_quietly(&id, |saved| saved.agent.pull_request_watch.moved());
                         this.emit_agent(&id);
+                        this.follow_pull_request(&id);
                     }
                     if let Err(error) = aimed {
                         let _ = this.note(&id, format!("Vixen couldn't aim its pull request at {base}, so it still shows the old base. Change its base on GitHub. {error}"), true);
@@ -447,6 +448,7 @@ impl AgentManager {
             saved.agent.restack.replaces = None;
             saved.agent.pull_request_watch.moved();
         });
+        self.follow_pull_request(id);
     }
 }
 

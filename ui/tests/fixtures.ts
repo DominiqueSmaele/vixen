@@ -61,6 +61,7 @@ export function agent(fields: Partial<AgentView> = {}): AgentView {
         behind: 0,
         base_files: [],
         base_conflicts: null,
+        newest_base: '',
         conflicts: {},
         checkpoints: [],
         ratings: [],

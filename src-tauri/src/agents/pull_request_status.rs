@@ -1,5 +1,5 @@
 //! What the screen shows of a task's pull request, and the buttons that have the agent fix it.
-//! The watcher (`pull_request.rs`) reads it as it looks for news; the user opening the task or
+//! The watcher (`pull_request.rs`, and `pull_request_follow.rs` soon after a change) reads it as it looks for news; the user opening the task or
 //! asking for it reads it too, also when the watcher is off. Reading tells the agent nothing.
 //!
 //! What always holds:
@@ -26,7 +26,7 @@ use serde_json::Value;
 
 use super::attachments::Along;
 use super::pull_request::{self, PREFIX, Watch};
-use super::{AgentManager, AgentStatus, Saved, Sender, git, new_token};
+use super::{Agent, AgentManager, AgentStatus, Saved, Sender, git, new_token};
 use crate::clock::Stamp;
 
 /// Opening a task looks at its pull request at most this often.
@@ -48,6 +48,10 @@ const ASKED: &str = "The agent was asked already. Refresh the pull request befor
 const NOT_READ: &str = "Vixen hasn't checked this pull request yet. Refresh it, then try again.";
 /// What was to be sent isn't what GitHub said last.
 const MOVED_ON: &str = "The pull request changed just now. Look at it again, then try again.";
+/// What starts the part of a fix's message that Vixen found out itself, after what GitHub said.
+const FOUND: &str = "\n\nVixen fetched";
+/// The most conflicting files, and conflicts in each, that a fix's message lists.
+const MAX_CONFLICTS: usize = 30;
 
 /// How a check on the pull request stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
@@ -197,6 +201,12 @@ impl PullRequestStatus {
         }
     }
 
+    /// How long it was seen without any checks at this head; None when it has some.
+    pub(super) fn quiet_for(&self) -> Option<Duration> {
+        let since = self.quiet_since.filter(|_| self.checks.is_empty())?;
+        Some(Duration::from_millis(u64::try_from(self.read_at.millis() - since.millis()).unwrap_or(0)))
+    }
+
     /// Note whether its checks are known, going by what was known `before`.
     fn settle(&mut self, before: Option<&Self>) {
         if !self.checks.is_empty() {
@@ -339,6 +349,7 @@ impl Watch {
 
 /// Note that agent `saved` is asked to fix `problem` with `message`, as it takes that message.
 /// Refused, noting nothing, when it's busy, was asked already, or GitHub says otherwise by now.
+/// After what follows from GitHub's answer, `message` may tell what Vixen found out itself.
 /// `ask` tells this time it's asked from every other.
 pub(super) fn take_fix(saved: &mut Saved, problem: Problem, ask: u64, message: &str) -> Result<(), &'static str> {
     if !matches!(saved.agent.status, AgentStatus::Idle | AgentStatus::Failed) {
@@ -346,7 +357,7 @@ pub(super) fn take_fix(saved: &mut Saved, problem: Problem, ask: u64, message: &
     }
     let watch = &mut saved.agent.pull_request_watch;
     let (now, keys) = watch.fix(saved.agent.pull_request.as_deref(), problem)?;
-    if now != message {
+    if message != now && !message.strip_prefix(&now).is_some_and(|found| found.starts_with(FOUND)) {
         return Err(MOVED_ON);
     }
     watch.missed.retain(|key| !keys.contains(key));
@@ -552,11 +563,31 @@ impl AgentManager {
             self.save_quietly(id);
             self.emit_agent(id);
             self.look_again_soon(id, Why::Changed);
+            self.follow_pull_request(id);
         }
     }
 
-    /// Have the agent fix what's wrong with its pull request, and push it.
+    /// `fix_prepared`, without looking for the conflicts first.
+    #[cfg(test)]
     pub fn fix_pull_request(self: &Arc<Self>, id: &str, problem: Problem) -> Result<(), String> {
+        self.fix_with(id, problem, None)
+    }
+
+    /// Have the agent fix what's wrong with its pull request, and push it. For conflicts, Vixen
+    /// first fetches the base branch and finds where the two conflict, so the agent starts on those
+    /// lines. Without a connection, say, the agent finds that out itself.
+    pub async fn fix_prepared(self: &Arc<Self>, id: &str, problem: Problem) -> Result<(), String> {
+        let (agent, asked) = self.with_agent(id, |saved| {
+            let asked = saved.agent.pull_request_watch.fix(saved.agent.pull_request.as_deref(), problem);
+            (saved.agent.clone(), asked)
+        })?;
+        // Refused below anyway, without a wait for GitHub first.
+        let refused = asked.is_err() || !matches!(agent.status, AgentStatus::Idle | AgentStatus::Failed) || self.finishing.lock().unwrap().contains_key(id);
+        let found = if refused || problem != Problem::Conflicts { None } else { tokio::task::spawn_blocking(move || find_conflicts(&agent)).await.ok().flatten() };
+        self.fix_with(id, problem, found)
+    }
+
+    fn fix_with(self: &Arc<Self>, id: &str, problem: Problem, found: Option<String>) -> Result<(), String> {
         let (idle, message) = self.with_agent(id, |saved| {
             let message = saved.agent.pull_request_watch.fix(saved.agent.pull_request.as_deref(), problem);
             (matches!(saved.agent.status, AgentStatus::Idle | AgentStatus::Failed), message)
@@ -566,6 +597,7 @@ impl AgentManager {
             return Err(BUSY.into());
         }
         let (message, _) = message?;
+        let message = message + found.as_deref().unwrap_or_default();
         let ask = new_token();
         self.send_message(id, &message, Along::default(), Sender::Fix { problem, ask }).inspect_err(|_| {
             // It took the message, but its agent didn't start: it never heard, so it can be asked again.
@@ -584,6 +616,38 @@ impl AgentManager {
                 self.emit_agent(id);
             }
         })
+    }
+}
+
+/// Fetch the base branch of `agent`'s pull request and tell where the work conflicts with it, to go
+/// after the message that asks to resolve that. None when it can't be fetched or git finds nothing.
+fn find_conflicts(agent: &Agent) -> Option<String> {
+    let base = agent.pull_request_watch.status.as_ref().map(|status| status.base.as_str()).filter(|base| !base.is_empty())?;
+    let base = format!("{}/{base}", git::push_remote(&agent.worktree, &agent.branch)?);
+    if !git::fetch_branch(&agent.worktree, &base) {
+        return None;
+    }
+    let commit = git::run(&agent.worktree, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{base}^{{commit}}")]).ok()?.trim().to_string();
+    let conflicts = git::conflicting_lines(&agent.worktree, &git::snapshot(&agent.worktree).ok()?, &commit).ok()?;
+    if conflicts.is_empty() {
+        return None;
+    }
+    let listed: Vec<String> = conflicts.iter().take(MAX_CONFLICTS).map(conflict_line).collect();
+    let more = conflicts.len().saturating_sub(MAX_CONFLICTS);
+    let more = if more == 0 { String::new() } else { format!("\n- And {more} more, which `git status` lists after the merge.") };
+    Some(format!(
+        "{FOUND} {base} already, at {commit}, so once your work is committed run `git merge {commit}`. These conflict, with the lines each conflict is on after that merge:\n{}{more}",
+        listed.join("\n")
+    ))
+}
+
+/// One file that conflicts, as the agent reads it.
+fn conflict_line(conflict: &git::Conflict) -> String {
+    let lines: Vec<String> = conflict.lines.iter().take(MAX_CONFLICTS).map(|(first, last)| format!("{first}–{last}")).collect();
+    match conflict.lines.len() {
+        0 => format!("- `{}`: git marks no lines, as when one side deleted it", conflict.file),
+        all if all > lines.len() => format!("- `{}`: {}, and {} more", conflict.file, lines.join(", "), all - lines.len()),
+        _ => format!("- `{}`: {}", conflict.file, lines.join(", ")),
     }
 }
 

@@ -39,9 +39,6 @@ const SIZES: Record<SizeKey, { min: number; max: number; standard: number }> = {
 /** How much one press on + or − changes a size, in pixels. */
 const SIZE_STEP = 0.5;
 
-/** The longest font name Settings takes. `MAX_FONT_NAME` in config.rs is the same. */
-const MAX_FONT_NAME = 100;
-
 /** How Settings offers to lay out changes. */
 const diffLayouts = [
     { value: 'stacked', label: 'Stacked' },
@@ -90,6 +87,12 @@ function monoFonts(font: string): string {
     return name ? `${cssString(name)}, var(--mono-default)` : 'var(--mono-default)';
 }
 
+/** The fonts to show code in: Vixen's own first, and the saved one even when this Mac doesn't have it. */
+function codeFonts(installed: string[], saved: string): { value: string; label: string; own?: boolean }[] {
+    const missing = saved && !installed.includes(saved) ? [{ value: saved, label: saved, own: true }] : [];
+    return [{ value: '', label: 'SF Mono (default)' }, ...missing, ...installed.map((font) => ({ value: font, label: font }))];
+}
+
 function lookOf(preferences: LookPreferences): Look {
     const scale = (key: SizeKey) => clampSize(key, preferences[key]) / SIZES[key].standard;
     return {
@@ -105,5 +108,5 @@ function lookOf(preferences: LookPreferences): Look {
     };
 }
 
-export { MAX_FONT_NAME, SIZES, clampSize, cssString, diffColors, diffLayouts, isSizeKey, lookOf, monoFonts, stepSize, toolCalls };
+export { SIZES, clampSize, codeFonts, cssString, diffColors, diffLayouts, isSizeKey, lookOf, monoFonts, stepSize, toolCalls };
 export type { Look, SizeKey };

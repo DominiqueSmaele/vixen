@@ -394,3 +394,53 @@ async fn unknown_and_no_conflicts_offer_no_fix() {
     }
     assert!(from_github(&fixture, &id).is_empty());
 }
+
+#[tokio::test]
+async fn a_conflict_fix_starts_from_the_fetched_base_and_the_lines_that_conflict() {
+    let fixture = Fixture::new("pr-fix-prepared");
+    with_remote(&fixture);
+    let (_root, id) = task(&fixture, &pr("abc", "CONFLICTING", json!([]))).await;
+    look(&fixture, &id).await.unwrap();
+    let worktree = fixture.manager.agent(&id).unwrap().worktree;
+    std::fs::write(worktree.join("readme.md"), "mine\n").unwrap();
+    let merged = push_to_main(&fixture, "readme.md", "theirs\n");
+
+    fixture.manager.fix_prepared(&id, Problem::Conflicts).await.unwrap();
+    let told = from_github(&fixture, &id);
+    assert_eq!(told.len(), 1);
+    for said in ["don't rebase", &format!("run `git merge {merged}`"), "- `readme.md`: 1–5"] {
+        assert!(told[0].contains(said), "{said}: {}", told[0]);
+    }
+    assert!(git::run(&worktree, &["status", "--porcelain"]).unwrap().contains("readme.md"), "the work is left as it was");
+}
+
+#[tokio::test]
+async fn a_conflict_fix_is_asked_without_the_lines_when_the_base_cant_be_fetched() {
+    let fixture = Fixture::new("pr-fix-unfetched");
+    let remote = with_remote(&fixture);
+    let (_root, id) = task(&fixture, &pr("abc", "CONFLICTING", json!([]))).await;
+    look(&fixture, &id).await.unwrap();
+    std::fs::rename(&remote, remote.with_extension("away")).unwrap();
+    fixture.manager.fix_prepared(&id, Problem::Conflicts).await.unwrap();
+    let told = from_github(&fixture, &id);
+    assert!(told.len() == 1 && told[0].contains("fetch that branch") && !told[0].contains("Vixen fetched"), "{told:?}");
+}
+
+#[tokio::test]
+async fn two_prepared_fixes_at_once_are_sent_once_and_not_after_github_changed_its_answer() {
+    let fixture = Fixture::new("pr-fix-prepared-twice");
+    with_remote(&fixture);
+    let (root, id) = task(&fixture, &pr("abc", "CONFLICTING", json!([]))).await;
+    look(&fixture, &id).await.unwrap();
+    std::fs::write(root.join("hold-view"), "").unwrap();
+    let (one, two) = tokio::join!(fixture.manager.fix_prepared(&id, Problem::Conflicts), fixture.manager.fix_prepared(&id, Problem::Conflicts));
+    assert_eq!(usize::from(one.is_ok()) + usize::from(two.is_ok()), 1);
+    assert_eq!(from_github(&fixture, &id).len(), 1);
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    std::fs::remove_file(root.join("hold-view")).unwrap();
+    fixture.wait_until(|| !watch(&fixture, &id).fix_sent).await;
+
+    // Worked out for one commit, never sent about another.
+    let sent = fixture.manager.change(&id, false, |saved| super::super::pull_request_status::take_fix(saved, Problem::Conflicts, 1, "[GitHub] Something else")).unwrap();
+    assert!(sent.unwrap_err().contains("changed just now"));
+}
