@@ -483,6 +483,23 @@ fn a_task_saved_before_there_was_a_hold_loads_without_one_and_a_hold_reads_back(
     assert_eq!((bare.until, bare.owes_step), (None, false));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_is_reported_once_however_many_look_at_the_same_moment() {
+    let fixture = Fixture::new("report-once");
+    let (lead, worker) = lead_with_worker(&fixture).await;
+    for _ in 0..10 {
+        fixture.wait_for(&lead, AgentStatus::Idle).await;
+        let heard = told(&fixture, &lead).len();
+        fixture.manager.update(&worker, |saved| saved.agent.unreported = true).unwrap();
+        for _ in 0..8 {
+            fixture.manager.report_soon(&lead);
+        }
+        fixture.wait_until(|| told(&fixture, &lead).len() > heard).await;
+        fixture.wait_for(&lead, AgentStatus::Idle).await;
+        assert_eq!(told(&fixture, &lead).len(), heard + 1);
+    }
+}
+
 #[tokio::test]
 async fn a_workers_report_waits_until_the_git_step_on_its_lead_is_done() {
     let fixture = Fixture::new("report-git-work");

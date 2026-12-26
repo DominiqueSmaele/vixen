@@ -499,15 +499,16 @@ impl AgentManager {
     fn report_to(&self, parent: &str) {
         let Ok(lead) = self.agent(parent) else { return };
         if lead.status != AgentStatus::Idle || lead.limit_wait.is_some() || self.is_on_hold(parent) || self.is_settling(parent) || self.git_work_on(parent).is_some() {
-            // Busy, on hold, changed with git, or stopped at the Claude limit: it hears of them when that's over, unless it looks itself first.
+            // Busy, on hold, changed with git, or stopped at a limit: it hears of them when that's over, unless it looks itself first.
             return;
         }
-        let finished: Vec<Agent> = self.children(parent).into_iter().filter(|child| child.unreported).collect();
+        // Each is claimed as it's looked at: of two that look at once, one tells the lead.
+        let claim = |child: &Agent| self.change(&child.id, true, |saved| std::mem::take(&mut saved.agent.unreported)).unwrap_or(false);
+        let finished: Vec<Agent> = self.children(parent).into_iter().filter(|child| child.unreported && claim(child)).collect();
         if finished.is_empty() {
             return;
         }
         let reports: Vec<String> = finished.iter().map(|child| self.report(child)).collect();
-        self.mark_reported(&finished.iter().map(|child| child.id.clone()).collect::<Vec<_>>());
         let Some(this) = self.this.upgrade() else { return };
         // Put on hold just now, or a git step began: it hears of them once that's over.
         if this.send_message(parent, &reports.join("\n\n---\n\n"), super::attachments::Along::default(), Sender::ByItself).is_err_and(|error| super::waits_for_vixen(&error)) {
