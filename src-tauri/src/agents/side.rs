@@ -19,6 +19,7 @@
 //! as an agent that is only looking does. Codex and Gemini tasks don't start by looking, so one
 //! of theirs that is kept gets its worktree with its next message.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -37,6 +38,14 @@ const OPEN_TAG: &str = "<background>";
 const CLOSE_TAG: &str = "</background>";
 /// How many tasks up a base branch is looked for; only guards against a loop in saved data.
 const MOST_LEVELS: usize = 16;
+
+/// `AgentManager::allowance`, for a caller that holds `agents`.
+pub(super) fn allowance_in(agents: &HashMap<String, Saved>, id: &str) -> Option<(f64, f64)> {
+    let own = &agents.get(id)?.agent;
+    let task = own.side_of.as_deref().and_then(|source| agents.get(source)).map_or(own, |source| &source.agent);
+    let beside: f64 = agents.values().filter(|saved| saved.agent.side_of.as_deref() == Some(task.id.as_str())).map(|saved| saved.agent.cost_usd).sum();
+    Some((task.budget_usd?, task.cost_usd + beside))
+}
 
 impl AgentManager {
     /// Ask a question beside task `id`: in the side conversation it has, or a new one. The task
@@ -187,6 +196,7 @@ impl AgentManager {
             merged: false,
             closes: None,
             reads_issue: super::tickets::Reading::default(),
+            issue: None,
             check: super::check::CheckState::default(),
             merge_when_ready: super::auto_merge::MergeWhenReady::default(),
             stacked_on: None,
@@ -293,11 +303,15 @@ impl AgentManager {
     /// What agent `id` may spend in all and what was spent of it, when there's a limit. A side
     /// conversation shares its task's: what either spends counts for both.
     pub(super) fn allowance(&self, id: &str) -> Option<(f64, f64)> {
-        let agents = self.agents.lock().unwrap();
-        let own = &agents.get(id)?.agent;
-        let task = own.side_of.as_deref().and_then(|source| agents.get(source)).map_or(own, |source| &source.agent);
-        let beside: f64 = agents.values().filter(|saved| saved.agent.side_of.as_deref() == Some(task.id.as_str())).map(|saved| saved.agent.cost_usd).sum();
-        Some((task.budget_usd?, task.cost_usd + beside))
+        allowance_in(&self.agents.lock().unwrap(), id)
+    }
+
+    /// Task `id` may spend more: a side conversation beside it was told what was left when its
+    /// process started, so it starts again.
+    pub(super) fn tell_side_of_allowance(&self, id: &str) {
+        if let Some(side) = self.side_beside(id) {
+            let _ = self.reconfigure(&side, |_| {});
+        }
     }
 
     /// Answer what a side conversation's CLI asks: what doesn't only look is refused, and what

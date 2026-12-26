@@ -456,18 +456,43 @@ impl AgentManager {
 /// keeping what came after on top of its base. The commit it then starts from.
 fn drop_discarded(worktree: &Path, branch: &str, base: &str, dropped: &Dropped) -> Result<String, String> {
     let onto = dropped.onto.as_deref().unwrap_or(base);
-    if git::run(worktree, &["merge-base", "--is-ancestor", &dropped.upto, "HEAD"]).is_err() {
+    let upto = if git::run(worktree, &["merge-base", "--is-ancestor", &dropped.upto, "HEAD"]).is_ok() {
+        dropped.upto.clone()
+    } else if let Some(copy) = rebased_copies(worktree, onto, dropped)? {
+        copy
+    } else {
         // Gone already, such as by the agent's own rebase: its changes count from where it
         // meets its base now.
         return git::run(worktree, &["merge-base", "HEAD", onto]).map(|commit| commit.trim().to_string());
-    }
-    git::rebase_without(worktree, branch, onto, &dropped.upto).map_err(|error| {
-        let short: String = dropped.upto.chars().take(10).collect();
+    };
+    git::rebase_without(worktree, branch, onto, &upto).map_err(|error| {
+        let short: String = upto.chars().take(10).collect();
         format!(
             "Vixen couldn't take the commits of “{}” off this branch. {error} Ask the agent to run `git rebase --onto {onto} {short}` and resolve the conflicts.",
             dropped.title
         )
     })
+}
+
+/// The last of the dropped task's commits on the worktree's branch when a plain rebase, such as the
+/// agent's, made them again as new ones; None when the branch has none. A rebase keeps who wrote a
+/// commit, when, and its subject, also when it changes what's in it.
+fn rebased_copies(worktree: &Path, onto: &str, dropped: &Dropped) -> Result<Option<String>, String> {
+    let listed = |range: &str| git::run(worktree, &["log", "--no-merges", "--topo-order", "--format=%H %at %ae %s", range]);
+    // Commits that git cleaned up since can't be told apart from none.
+    let Ok(old) = listed(&format!("{onto}..{}", dropped.upto)) else { return Ok(None) };
+    let old: std::collections::HashSet<&str> = old.lines().filter_map(|line| line.split_once(' ')).map(|(_, same)| same).collect();
+    let now = listed(&format!("{onto}..HEAD"))?;
+    // The newest first: from the last copy on, only copies may follow, or what's between is the task's own.
+    let mut left = now.lines().filter_map(|line| line.split_once(' ')).skip_while(|(_, same)| !old.contains(same));
+    let Some((last, _)) = left.next() else { return Ok(None) };
+    if left.any(|(_, same)| !old.contains(same)) {
+        return Err(format!(
+            "The commits of “{}” are still on this branch, between its own. Ask the agent to take them off with `git rebase --interactive {onto}`.",
+            dropped.title
+        ));
+    }
+    Ok(Some(last.to_string()))
 }
 
 /// Merge what's on origin's copy of `branch`, fetched already, into the worktree: a task built

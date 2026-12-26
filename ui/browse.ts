@@ -13,6 +13,9 @@ import type { RedisValue } from './rust/RedisValue.ts';
 /** A page of documents, as many as Rust's `browse::PAGE`. */
 const PAGE = 50;
 
+/** Shown in place of what couldn't be read; a toast says why. */
+const UNREAD = 'Vixen couldn’t read this. Refresh to see what’s there now.';
+
 interface Item {
     /** What opens it: a Redis key's bytes in base64, or a collection's name. */
     id: string;
@@ -148,14 +151,20 @@ function emptyText(): string {
 async function chooseItem(item: string, skip = 0): Promise<void> {
     const place = drawer.place;
     if (place === null) return;
+    // What's open stays while it's read again, but never shows under another item's name.
+    if (drawer.item !== item) drawer.view = { kind: 'message', text: 'Loading…' };
     drawer.item = item;
     render();
+    const request = drawer.request + 1;
     if (drawer.kind === 'redis') {
         const value = await latest((id) => call<RedisValue>('redis_value', { id, db: Number(place), key: item }));
         if (value) drawer.view = { kind: 'value', value };
+        else if (drawer.request === request) drawer.view = { kind: 'message', text: UNREAD };
     } else {
         const page = await latest((id) => call<MongoDocuments>('mongo_documents', { id, db: place, collection: item, skip }));
         if (page) drawer.view = { kind: 'documents', page };
+        else if (drawer.request === request && drawer.view.kind === 'documents') return;
+        else if (drawer.request === request) drawer.view = { kind: 'message', text: UNREAD };
     }
     render();
 }

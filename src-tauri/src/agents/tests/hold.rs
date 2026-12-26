@@ -515,3 +515,24 @@ async fn a_workers_report_waits_until_the_git_step_on_its_lead_is_done() {
     fixture.wait_until(|| told(&fixture, &lead).len() == heard + 1).await;
     assert!(!fixture.manager.agent(&worker).unwrap().unreported);
 }
+
+#[tokio::test]
+async fn a_lead_that_spent_its_limit_hears_of_its_workers_once_its_allowed_more() {
+    let fixture = Fixture::new("report-over-limit");
+    let (lead, worker) = lead_with_worker(&fixture).await;
+    let before = told(&fixture, &lead).len();
+    fixture
+        .manager
+        .update(&lead, |saved| {
+            saved.agent.budget_usd = Some(0.01);
+            saved.agent.cost_usd = 0.02;
+        })
+        .unwrap();
+    fixture.manager.update(&worker, |saved| saved.agent.unreported = true).unwrap();
+    fixture.manager.report_after_turn(&worker);
+    assert!(fixture.manager.agent(&worker).unwrap().unreported, "it isn't lost");
+
+    fixture.manager.raise_budget(&lead, 5.0).unwrap();
+    fixture.wait_until(|| told(&fixture, &lead).len() == before + 1).await;
+    assert!(!fixture.manager.agent(&worker).unwrap().unreported);
+}

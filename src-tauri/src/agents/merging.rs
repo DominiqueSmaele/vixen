@@ -15,8 +15,14 @@ impl AgentManager {
     /// can keep working on review comments. Returns the pull request's address. Without a
     /// `message`, a model writes the pull request's title and description.
     pub async fn open_pull_request(&self, id: &str, message: &str) -> Result<String, String> {
-        let _pushing = self.start_git_work(id, PUSHING).await?;
-        self.open_pull_request_held(id, message).await
+        let pushing = self.start_git_work(id, PUSHING).await?;
+        let opened = self.open_pull_request_held(id, message).await;
+        drop(pushing);
+        // Merging when ready takes in what was pushed by hand.
+        if opened.is_ok() {
+            self.advance_soon(id);
+        }
+        opened
     }
 
     /// `open_pull_request`, for a caller that marked the task as having its worktree changed already.

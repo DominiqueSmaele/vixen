@@ -175,6 +175,7 @@ impl AgentManager {
             .current_dir(&launching.cwd)
             .env_clear()
             .envs(super::side::environment(&launch.env, launching.side.is_some()))
+            .envs(self.env_beside_git(id))
             .envs(launching.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -30,3 +30,9 @@ test('a task says the limit holds it, unless it works or waits for something els
     expect(limitLine(held, null)).toStrictEqual({ text: 'Held by the spending limit. Goes on in a moment.', offer: false });
     expect(limitLine(agent({ status: 'idle', limit_wait: { until: 1, whole_plan: true } }), daily), 'the Claude limit is another one').toBeNull();
 });
+
+test('a held task that spent its own limit doesn’t say it goes on in a moment', () => {
+    const held = agent({ status: 'idle', limit_wait: { until: 1, whole_plan: false, spending: true } });
+    expect(limitLine(held, null, true)).toBeNull();
+    expect(limitLine(held, daily, true)?.offer, 'the limit for all agents stops it first').toBe(true);
+});

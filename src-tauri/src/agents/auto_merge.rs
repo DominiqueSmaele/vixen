@@ -7,7 +7,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Agent, AgentManager, AgentStatus, Alert, Entry, Role, Sender, git, hold, pull_request};
+use super::pull_request::Merging;
+use super::{Agent, AgentManager, AgentStatus, Alert, Entry, Role, Sender, git, hold, pull_request, pull_request_status};
 
 /// How many reviews may ask for changes before Vixen leaves the merge to the user, unless
 /// Settings says otherwise.
@@ -70,7 +71,7 @@ pub enum Checks {
 
 pub fn checks(view: &Value, quiet_head: Option<&str>) -> Checks {
     let outcome = |check: &Value| check["conclusion"].as_str().filter(|value| !value.is_empty()).or_else(|| check["state"].as_str()).unwrap_or_default().to_string();
-    let rollup = view["statusCheckRollup"].as_array().cloned().unwrap_or_default();
+    let rollup = pull_request_status::checks_of(view);
     let name = |check: &Value| check["name"].as_str().or_else(|| check["context"].as_str()).unwrap_or("a check").to_string();
     // Nobody runs a cancelled check again on their own, and the agent can't.
     if let Some(check) = rollup.iter().find(|check| matches!(outcome(check).as_str(), "CANCELLED" | "ACTION_REQUIRED")) {
@@ -411,6 +412,10 @@ impl AgentManager {
         if !agent.restack.is_empty() || self.is_settling(id) || self.waits_for_workers(&agent) {
             return false;
         }
+        // GitHub took the merge already, and does it later: the watcher sees it merged.
+        if agent.pull_request_watch.merge_sent {
+            return false;
+        }
         // Right after a push or another merge, GitHub hasn't worked out yet whether it conflicts.
         if view["mergeable"] == "UNKNOWN" {
             return false;
@@ -461,9 +466,17 @@ impl AgentManager {
         };
         let launch = self.launch.clone();
         let target = url.to_string();
-        let merged = tokio::task::spawn_blocking(move || pull_request::merge(launch.wait(), &target, &head, method)).await.map_err(|e| e.to_string()).and_then(|merged| merged);
+        let merged =
+            tokio::task::spawn_blocking(move || pull_request::merge_and_look(launch.wait(), &target, &head, method)).await.map_err(|e| e.to_string()).and_then(|merged| merged);
         match merged {
-            Ok(kept) => {
+            // Queued, or GitHub can't tell yet: the task stays as it is until it's really merged.
+            Ok(Merging::Sent) => {
+                let _ = self.note_quietly(id, |saved| saved.agent.pull_request_watch.merge_sent = true);
+                self.follow_pull_request(id);
+                self.say(id, "GitHub took the merge, and does it once it's the pull request's turn. If it doesn't, refresh the pull request to have Vixen ask again.", false);
+                false
+            }
+            Ok(Merging::Done { kept }) => {
                 self.merged_here(&agent, kept, format!("Merged the pull request on its own: {url}"));
                 self.host.notify(Alert::Finished, &agent.title, "Its pull request was merged on its own.");
                 // Its work is in: the worktree, app and database go, and the conversation stays
@@ -560,6 +573,19 @@ mod tests {
         assert!(matches!(&cancelled, Checks::Blocked(why) if why.contains("“tests”")), "{cancelled:?}");
         assert_eq!(checks(&view(json!([{"name": "tests", "status": "IN_PROGRESS", "conclusion": ""}]), "APPROVED"), None), Checks::Wait, "still running");
         assert_eq!(checks(&view(json!([{"name": "tests", "conclusion": "FAILURE"}]), ""), None), Checks::Wait);
+
+        // Cancelled for a newer run of the same check: only that one counts. A failed one always does.
+        let twice = |old: &str, new: &str, workflow: &str| {
+            json!([
+                {"name": "tests", "workflowName": "CI", "conclusion": old, "startedAt": "2026-12-26T10:00:00Z"},
+                {"name": "tests", "workflowName": workflow, "conclusion": new, "startedAt": "2026-12-26T10:01:00Z"},
+            ])
+        };
+        assert_eq!(checks(&view(twice("CANCELLED", "SUCCESS", "CI"), ""), None), Checks::Green);
+        assert_eq!(checks(&view(twice("CANCELLED", "", "CI"), ""), None), Checks::Wait);
+        assert_eq!(checks(&view(twice("FAILURE", "SUCCESS", "CI"), ""), None), Checks::Wait);
+        assert!(matches!(checks(&view(twice("SUCCESS", "CANCELLED", "CI"), ""), None), Checks::Blocked(_)));
+        assert!(matches!(checks(&view(twice("CANCELLED", "SUCCESS", "Nightly"), ""), None), Checks::Blocked(_)), "another workflow's");
 
         // No checks: maybe none start, maybe they haven't yet. Seen twice on one commit, there are none.
         assert_eq!(checks(&view(json!([]), ""), None), Checks::NoneYet("abc".into()));

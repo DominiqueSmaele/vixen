@@ -1996,6 +1996,7 @@ async fn an_agent_can_change_its_model_and_permission_mode_between_messages() {
     let fixture = Fixture::new("switch");
     let picks = Picks {
         reads_issue: tickets::Reading::default(),
+        issue: None,
         choice: Some(claude_code("sonnet")),
         effort: None,
         permission_mode: Some("default".into()),
@@ -5823,6 +5824,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
         let saved = Saved {
             agent: Agent {
                 reads_issue: tickets::Reading::default(),
+                issue: None,
                 changed_files: Vec::new(),
                 behind: 0,
                 base_files: Vec::new(),
@@ -8888,7 +8890,7 @@ fn merging_gh(fixture: &Fixture) -> PathBuf {
     let (bin, root) = (fixture.test.root.join("bin"), fixture.test.root.clone());
     std::fs::create_dir_all(&bin).unwrap();
     let script = format!(
-        "#!/bin/sh\necho \"$*\" >> '{root}/gh.log'\ncase \"$1 $2\" in\n  'pr create') echo 'https://github.com/acme/app/pull/7' ;;\n  'pr view') cat '{root}/pr.json' ;;\n  'pr merge') if [ \"$5 $6\" != \"--match-head-commit $(sed -n 's/.*\"headRefOid\": *\"\\([^\"]*\\)\".*/\\1/p' '{root}/pr.json')\" ] || [ -f '{root}/pushed-since' ]; then echo 'GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)' >&2; exit 1; fi; if [ -f '{root}/squash-only' ] && [ \"$4\" = --merge ]; then echo 'Merge commits are not allowed on this repository' >&2; exit 1; fi ;;\n  api*) cat '{root}/inline.json' ;;\nesac\n",
+        "#!/bin/sh\necho \"$*\" >> '{root}/gh.log'\ncase \"$1 $2\" in\n  'pr create') echo 'https://github.com/acme/app/pull/7' ;;\n  'pr view') cat '{root}/pr.json' ;;\n  'pr merge') if [ \"$5 $6\" != \"--match-head-commit $(sed -n 's/.*\"headRefOid\": *\"\\([^\"]*\\)\".*/\\1/p' '{root}/pr.json')\" ] || [ -f '{root}/pushed-since' ]; then echo 'GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)' >&2; exit 1; fi; if [ -f '{root}/squash-only' ] && [ \"$4\" = --merge ]; then echo 'Merge commits are not allowed on this repository' >&2; exit 1; fi; if [ ! -f '{root}/queue' ]; then sed 's/\"OPEN\"/\"MERGED\"/' '{root}/pr.json' > '{root}/pr.new' && mv '{root}/pr.new' '{root}/pr.json'; fi ;;\n  api*) cat '{root}/inline.json' ;;\nesac\n",
         root = root.display()
     );
     std::fs::write(bin.join("gh"), script).unwrap();
@@ -9010,7 +9012,7 @@ fn api_gh(fixture: &Fixture) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let root = issue_gh(fixture);
     let script = format!(
-        "#!/bin/sh\nprintf '%s|' \"$@\" >> '{root}/gh.log'\npwd >> '{root}/gh.log'\ncase \"$*\" in\n  api*/issues*) cat '{root}/issues.json' ;;\n  api*/pulls*) cat '{root}/pulls.json' ;;\n  api*user) echo '{{\"login\": \"me\"}}' ;;\n  issue*) cat '{root}/issue.json' ;;\nesac\n",
+        "#!/bin/sh\nprintf '%s|' \"$@\" >> '{root}/gh.log'\npwd >> '{root}/gh.log'\ncase \"$*\" in\n  api*/events*) cat '{root}/events.json' ;;\n  api*/issues*) cat '{root}/issues.json' ;;\n  api*/pulls*) cat '{root}/pulls.json' ;;\n  api*user) echo '{{\"login\": \"me\"}}' ;;\n  issue*) cat '{root}/issue.json' ;;\nesac\n",
         root = root.display()
     );
     std::fs::write(root.join("bin/gh"), script).unwrap();
@@ -9055,8 +9057,11 @@ async fn a_review_trigger_finds_the_pull_requests_that_wait_for_the_user() {
     let pull = |number: u64, reviewer: &str| json!({"number": number, "html_url": format!("https://github.com/acme/app/pull/{number}"), "author_association": "MEMBER", "requested_reviewers": [{"login": reviewer}]});
     std::fs::write(root.join("pulls.json"), json!([pull(7, "me"), pull(8, "ann")]).to_string()).unwrap();
     let (events, trigger) = (events::Events(fixture.manager.clone()), trigger(&fixture, "github_review"));
+    let asked = |id: u64, event: &str, who: &str| json!({"id": id, "event": event, "requested_reviewer": {"login": who}});
+    std::fs::write(root.join("events.json"), json!([asked(100, "review_requested", "me"), asked(101, "review_requested", "ann"), asked(102, "labeled", "me")]).to_string())
+        .unwrap();
     let found = events.look(&trigger).await.unwrap();
-    assert_eq!(found.items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["7"]);
+    assert_eq!(found.items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["7:100"], "told apart by when the user was asked");
     assert!(events.describe(&trigger, &found.items[0]).await.contains("https://github.com/acme/app/pull/7"));
 
     std::fs::write(root.join("bin/gh"), "#!/bin/sh\necho 'not signed in' >&2\nexit 1\n").unwrap();
@@ -10014,4 +10019,257 @@ async fn an_engine_turn_that_a_waiting_message_follows_isnt_called_finished() {
     let told = fixture.host.notifications.lock().unwrap().clone();
     assert!(!told.iter().any(|(_, body)| body.starts_with("Finished")), "{told:?}");
     fixture.manager.stop_all();
+}
+
+#[tokio::test]
+async fn a_trigger_reads_and_closes_its_own_issue_whatever_its_prompt_links_to() {
+    use crate::triggers::Watcher;
+    let fixture = Fixture::new("trigger-own-issue");
+    let root = api_gh(&fixture);
+    std::fs::write(root.join("issue.json"), json!({"title": "Login fails", "body": "Steps.", "comments": []}).to_string()).unwrap();
+    let mut trigger = trigger(&fixture, "github_issue");
+    trigger.picked.prompt = "Work as https://github.com/acme/app/issues/1 says.".into();
+    let events = events::Events(fixture.manager.clone());
+    let item = crate::triggers::Item { id: "57".into(), url: "https://github.com/acme/app/issues/57".into() };
+    let about = events.describe(&trigger, &item).await;
+    events.start(&trigger, &about).await.unwrap();
+    let id = fixture.manager.views()[0].agent.id.clone();
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(view.agent.closes.as_deref(), Some("Closes https://github.com/acme/app/issues/57"));
+    let asked = std::fs::read_to_string(root.join("gh.log")).unwrap();
+    assert!(!asked.contains("issues/1|"), "{asked}");
+}
+
+#[tokio::test]
+async fn a_sentry_trigger_reads_on_until_the_errors_from_before_it() {
+    use crate::triggers::Watcher;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let fixture = Fixture::new("trigger-sentry-pages");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buffer = [0u8; 4096];
+            let read = socket.read(&mut buffer).await.unwrap_or(0);
+            let line = String::from_utf8_lossy(&buffer[..read]).lines().next().unwrap_or_default().to_string();
+            let error = |id: u64, first_seen: &str| json!({"id": id.to_string(), "firstSeen": first_seen, "permalink": format!("u/{id}")});
+            // The second page starts with one the first had, moved on by an error that came meanwhile.
+            let page = if line.contains("cursor=0:100:0") {
+                json!([error(2, "2026-12-25T10:00:02Z"), error(1, "2026-12-25T10:00:01Z"), error(0, "2026-12-25T09:00:00Z")])
+            } else {
+                json!([error(3, "2026-12-25T10:00:03Z"), error(2, "2026-12-25T10:00:02Z")])
+            }
+            .to_string();
+            log.lock().unwrap().push(line);
+            let link = "<https://sentry.io/x>; rel=\"previous\"; results=\"false\"; cursor=\"0:0:1\", <https://sentry.io/x>; rel=\"next\"; results=\"true\"; cursor=\"0:100:0\"";
+            let answer = format!("HTTP/1.1 200 OK\r\nlink: {link}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}", page.len());
+            let _ = socket.write_all(answer.as_bytes()).await;
+        }
+    });
+    fixture.manager.set_options(AgentOptions { sentry: Some(events::Sentry { token: "sntrys_test".into(), url }), ..AgentOptions::default() });
+    let found = events::Events(fixture.manager.clone()).look(&trigger(&fixture, "sentry_error")).await.unwrap();
+    assert_eq!(found.items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["1", "2", "3"], "oldest first, each once");
+    assert_eq!(asked.lock().unwrap().len(), 2, "no page past the trigger's start");
+}
+
+#[tokio::test]
+async fn a_pull_request_that_only_joined_a_merge_queue_isnt_merged_until_github_says_so() {
+    let fixture = Fixture::new("merge-queue");
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, archive_merged: true, merge_method: "merge".into(), ..AgentOptions::default() });
+    let (root, id, _) = green_pull_request(&fixture).await;
+    std::fs::write(root.join("queue"), "").unwrap();
+    fixture.manager.check_pull_requests().await;
+    fixture.manager.check_pull_requests().await;
+    let agent = fixture.manager.agent(&id).unwrap();
+    assert!(!agent.merged && agent.archived.is_none() && agent.worktree.exists() && agent.merge_when_ready.on, "it may still leave the queue");
+    assert!(agent.pull_request_watch.merge_sent && agent.pull_request_watch.state == "OPEN");
+    assert_eq!(merges_asked(&root).len(), 1, "asked once");
+
+    let queued = std::fs::read_to_string(root.join("pr.json")).unwrap();
+    std::fs::write(root.join("pr.json"), queued.replace("\"OPEN\"", "\"MERGED\"")).unwrap();
+    fixture.manager.check_pull_requests().await;
+    let agent = fixture.manager.agent(&id).unwrap();
+    assert!(agent.merged && !agent.merge_when_ready.on);
+}
+
+#[tokio::test]
+async fn updating_a_task_never_brings_a_discarded_tasks_commits_along() {
+    let fixture = Fixture::new("update-discarded");
+    let below = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&below, AgentStatus::Idle).await;
+    let above = fixture.manager.create_picked(&fixture.project.id, "Look around", stacked_on(&below)).unwrap().agent.id;
+    let worktree = fixture.wait_for(&above, AgentStatus::Idle).await.agent.worktree;
+    // Its own work changes the file the task below made: taking that task's commits off conflicts.
+    std::fs::write(worktree.join("made.txt"), "changed\n").unwrap();
+    fixture.manager.discard(&below).await.unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&above).is_ok_and(|agent| agent.restack.told) && !fixture.manager.is_settling(&above)).await;
+    git::run(&fixture.test.repo, &["commit", "--quiet", "--allow-empty", "-m", "Main moves"]).unwrap();
+
+    let refused = fixture.manager.update_from_base(&above).await.unwrap_err();
+    assert!(refused.contains("couldn't take the commits of “please-write” off"), "{refused}");
+    // The agent does a plain rebase itself: the commits are there as new ones.
+    git::run(&worktree, &["add", "--all"]).unwrap();
+    git::run(&worktree, &["commit", "--quiet", "-m", "Its own"]).unwrap();
+    git::run(&worktree, &["rebase", "--quiet", "main"]).unwrap();
+    assert!(fixture.manager.update_from_base(&above).await.is_err());
+    assert!(fixture.manager.agent(&above).unwrap().restack.drop.is_some(), "still on its branch");
+
+    // Without the conflict they come off, also as new ones.
+    std::fs::write(worktree.join("made.txt"), "made by the agent\n").unwrap();
+    git::run(&worktree, &["reset", "--quiet", "--hard", "HEAD~1"]).unwrap();
+    std::fs::write(worktree.join("mine.txt"), "mine\n").unwrap();
+    fixture.manager.update_from_base(&above).await.unwrap();
+    assert!(fixture.manager.agent(&above).unwrap().restack.is_empty());
+    assert_eq!(git::run(&worktree, &["log", "--format=%s", "main..HEAD"]).unwrap(), "", "only its uncommitted work is left");
+    assert!(worktree.join("mine.txt").exists() && !worktree.join("made.txt").exists());
+}
+
+#[tokio::test]
+async fn updating_or_pushing_a_task_that_merges_when_ready_has_vixen_go_on_with_what_it_is_now() {
+    let fixture = Fixture::new("update-merge-ready");
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, merge_method: "merge".into(), ..AgentOptions::default() });
+    let (_, id, _) = green_pull_request(&fixture).await;
+    let pushed = || fixture.manager.agent(&id).unwrap().merge_when_ready.pushed;
+    let before = pushed();
+    std::fs::write(fixture.test.repo.join("other.txt"), "x\n").unwrap();
+    git::run(&fixture.test.repo, &["add", "other.txt"]).unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-m", "Main moves"]).unwrap();
+    fixture.manager.update_from_base(&id).await.unwrap();
+    fixture.wait_until(|| pushed() != before).await;
+
+    let updated = pushed();
+    std::fs::write(fixture.manager.agent(&id).unwrap().worktree.join("by-hand.txt"), "x\n").unwrap();
+    fixture.wait_until(|| !fixture.manager.finishing.lock().unwrap().contains_key(&id)).await;
+    fixture.manager.push(&id, "By hand").await.unwrap();
+    fixture.wait_until(|| pushed() != updated).await;
+}
+
+#[tokio::test]
+async fn an_env_file_git_tracks_stays_as_it_is_and_its_values_go_into_the_environment() {
+    let fixture = Fixture::new("env-in-git");
+    std::fs::write(fixture.test.repo.join(".gitignore"), "").unwrap();
+    git::run(&fixture.test.repo, &["add", "."]).unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-m", "Track the env"]).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    let agent = fixture.wait_for(&id, AgentStatus::Idle).await.agent;
+    assert_eq!(git::run(&agent.worktree, &["status", "--porcelain"]).unwrap(), "", "nothing to commit");
+    let given = fixture.manager.script_env(&id).unwrap();
+    let url = agent.env.url().unwrap();
+    assert!(agent.env.env_in_git && given.contains(&("APP_URL".to_string(), url.clone())), "{given:?}");
+    let target = fixture.manager.webhook_targets().into_iter().find(|target| target.id == format!("agent:{id}")).unwrap();
+    assert_eq!(target.env_file, None, "nor does the webhook address go into it");
+    assert!(environment_prompt(&agent.env).contains("Git tracks this project's .env"));
+}
+
+#[tokio::test]
+async fn an_agent_that_couldnt_start_gets_what_it_missed_once_it_does() {
+    let fixture = Fixture::new("unheard");
+    let (claude, away) = (fixture.test.root.join("fake-claude"), fixture.test.root.join("away"));
+    std::fs::rename(&claude, &away).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "Fix the login bug").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Failed).await;
+    assert!(fixture.manager.send(&id, "And the logout").is_err());
+    assert!(fixture.manager.continue_agent(&id).is_err());
+    // Also after Vixen closed.
+    let saved = fixture.test.root.join("data/agents").join(format!("{id}.json"));
+    let unheard = || serde_json::from_str::<Value>(&std::fs::read_to_string(&saved).unwrap_or_default()).ok()?["held_back"]["unheard"].as_array().map(Vec::len);
+    fixture.wait_until(|| unheard() == Some(2)).await;
+    fixture.manager.stop_all();
+    std::fs::rename(&away, &claude).unwrap();
+
+    let again = Fixture::manager(&fixture.test, fixture.host.clone());
+    again.continue_agent(&id).unwrap();
+    let deadline = std::time::Instant::now() + WAIT_LIMIT;
+    while again.agent(&id).unwrap().status != AgentStatus::Idle && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let sent = told(&fixture);
+    let (first, second) = (sent.find("Fix the login bug").expect("the task"), sent.find("And the logout").expect("the follow-up"));
+    assert!(first < second && sent.matches("Try again").count() == 1, "{sent}");
+
+    again.send(&id, "Thanks").unwrap();
+    let deadline = std::time::Instant::now() + WAIT_LIMIT;
+    while !told(&fixture).contains("Thanks") && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(told(&fixture).matches("Fix the login bug").count(), 1, "each once");
+    again.stop_all();
+}
+
+#[tokio::test]
+async fn a_conversation_with_calls_written_as_text_goes_on_with_a_model_that_makes_them_itself() {
+    let api = MockApi::start(vec![
+        (400, json!({ "error": { "message": "this model does not support tools" } })),
+        (200, text_reply("<tool name=\"Bash\">\n{\"command\": \"ls\"}\n</tool>")),
+        (200, text_reply("Looked.")),
+        (200, text_reply("Still here.")),
+    ])
+    .await;
+    let fixture = Fixture::new("engine-text-then-native");
+    fixture.manager.set_options(AgentOptions { permission_mode: "allowAll".into(), ..api.options() });
+    let id = fixture.manager.create_with(&fixture.project.id, "Look", Some(on_test("tiny")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.set_model(&id, Some(on_test("big"))).unwrap();
+    fixture.manager.send(&id, "Go on").unwrap();
+    fixture.wait_until(|| api.count() == 4).await;
+    let messages = api.request(3)["messages"].as_array().cloned().unwrap();
+    let answers: Vec<&Value> = messages.iter().filter(|message| message["role"] == "tool").map(|message| &message["tool_call_id"]).collect();
+    let calls: Vec<&Value> = messages.iter().flat_map(|message| message["tool_calls"].as_array().into_iter().flatten()).map(|call| &call["id"]).collect();
+    assert!(!answers.is_empty() && answers == calls, "every result answers a call: {messages:?}");
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+}
+
+#[tokio::test]
+async fn a_subagent_gets_the_picture_it_reads() {
+    let api = MockApi::start(vec![
+        (200, tool_reply("", "Task", json!({ "description": "Look", "prompt": "What does shot.png show?" }))),
+        (200, tool_reply("", "Read", json!({ "file_path": "shot.png" }))),
+        (200, text_reply("A button.")),
+        (200, text_reply("It shows a button.")),
+    ])
+    .await;
+    let fixture = Fixture::new("engine-task-picture");
+    std::fs::write(fixture.test.repo.join("shot.png"), b"\x89PNG\r\n\x1a\nxx").unwrap();
+    git::run(&fixture.test.repo, &["add", "."]).unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-m", "A picture"]).unwrap();
+    fixture.manager.set_options(api.options());
+    let id = fixture.manager.create_with(&fixture.project.id, "Look", Some(on_test("m")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(api.request(2).to_string().contains("data:image/png;base64,"), "{}", api.request(2));
+}
+
+#[tokio::test]
+async fn an_agent_whose_app_has_no_mail_name_leaves_other_agents_mail_to_them() {
+    let fixture = Fixture::new("mail-of-others");
+    let (hub, port) = with_hub(&fixture, true).await;
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.update(&id, |saved| saved.agent.env.mail_user = None).unwrap();
+    let caught = |user: Option<&str>| {
+        let raw = b"From: a@example.com\r\nTo: b@example.com\r\nSubject: Hi\r\n\r\nHello".to_vec();
+        hub.mail_received(&hub.mail.add(raw, vec!["b@example.com".into()], user.map(str::to_string)).unwrap());
+    };
+    caught(Some("agent-other"));
+    let token = hub.token_for(&id);
+    let call = |name: &'static str, input: Value| {
+        let token = token.clone();
+        async move { mcp(port, &token, "tools/call", json!({ "name": name, "arguments": input })).await["result"].to_string() }
+    };
+    let none = call("mail_wait", json!({ "timeout_seconds": 1 })).await;
+    assert!(!none.contains("Hello"), "it's another agent's: {none}");
+    caught(None);
+    let own = call("mail_wait", json!({ "timeout_seconds": 5 })).await;
+    assert!(own.contains("Hello"), "nobody's name is on it: {own}");
+    let kept = call("mail_clear", json!({})).await;
+    assert!(kept.contains("Nothing was deleted") && hub.mail.list().len() == 2, "{kept}");
+}
+
+#[test]
+fn what_the_spending_limit_held_in_an_older_vixen_still_loads() {
+    let held: crate::agents::total_limit::HeldBack = serde_json::from_str(r#"{"first": "Fix the login"}"#).unwrap();
+    assert!(held.unheard.is_empty());
+    let empty: crate::agents::total_limit::HeldBack = serde_json::from_str("{}").unwrap();
+    assert!(empty.unheard.is_empty());
 }

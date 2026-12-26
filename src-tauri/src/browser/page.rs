@@ -3,7 +3,7 @@
 //! messages, uncaught errors, failed requests) until the agent reads it.
 
 use super::cdp::{Connection, Event};
-use super::pane::Pane;
+use super::pane::{Pane, close_opened};
 use super::snapshot;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -60,6 +60,8 @@ struct Activity {
     requests: HashMap<String, Request>,
     /// When the last request finished.
     quiet_since: Instant,
+    /// The address of the window the page opened last, since the last action started.
+    opened: Option<String>,
 }
 
 /// A request the page is waiting on.
@@ -133,6 +135,7 @@ impl Page {
                 loading: false,
                 requests: HashMap::new(),
                 quiet_since: Instant::now(),
+                opened: None,
             })),
             changed: Arc::new(Notify::new()),
             last_used: Mutex::new(Instant::now()),
@@ -222,6 +225,12 @@ impl Page {
         (activity.navigations, activity.loads)
     }
 
+    /// `counts`, as an action starts: a window the page opened before isn't of its making.
+    fn start_action(&self) -> (u64, u64) {
+        self.activity.lock().unwrap().opened = None;
+        self.counts()
+    }
+
     /// Wait until a navigation that started after `before` has loaded and no recent request is
     /// in flight for a moment, or `limit` has passed.
     async fn settle(&self, before: (u64, u64), limit: Duration) {
@@ -285,7 +294,7 @@ impl Page {
             .await
             .map_err(|error| if error.contains("content quads") { hidden() } else { stale_or(reference, error) })?;
         let (x, y) = middle(&quads["quads"]).ok_or_else(hidden)?;
-        let before = self.counts();
+        let before = self.start_action();
         let mouse = |kind: &str| json!({ "type": kind, "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1 });
         self.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y })).await?;
         self.call("Input.dispatchMouseEvent", mouse("mousePressed")).await?;
@@ -302,7 +311,7 @@ impl Page {
         // Select what's there, so typing replaces it.
         let select_all = "function() { if (typeof this.select === 'function' && this.tagName !== 'SELECT') { this.select(); } else if (this.isContentEditable) { const range = document.createRange(); range.selectNodeContents(this); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range); } }";
         self.call("Runtime.callFunctionOn", json!({ "objectId": object, "functionDeclaration": select_all })).await?;
-        let before = self.counts();
+        let before = self.start_action();
         if text.is_empty() {
             self.key("Backspace").await?;
         } else {
@@ -319,7 +328,7 @@ impl Page {
         self.touch();
         let object = self.object(node_id(reference)?).await.map_err(|error| stale_or(reference, error))?;
         let pick = "function(wanted) { if (this.tagName !== 'SELECT') return 'not a select'; const options = [...this.options]; const option = options.find((o) => o.label === wanted || o.value === wanted || o.text.trim() === wanted); if (!option) return 'no option: ' + options.map((o) => o.label).join(', '); this.value = option.value; this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true })); return ''; }";
-        let before = self.counts();
+        let before = self.start_action();
         let answer =
             self.call("Runtime.callFunctionOn", json!({ "objectId": object, "functionDeclaration": pick, "arguments": [{ "value": option }], "returnByValue": true })).await?;
         match answer["result"]["value"].as_str().unwrap_or_default() {
@@ -332,7 +341,7 @@ impl Page {
     /// Press a key on whatever has focus.
     pub async fn press(&self, key: &str) -> Result<String, String> {
         self.touch();
-        let before = self.counts();
+        let before = self.start_action();
         self.key(key).await?;
         self.after_action(before).await
     }
@@ -356,6 +365,15 @@ impl Page {
     /// Give what the action started a moment to show up, wait for it, then show the page.
     async fn after_action(&self, before: (u64, u64)) -> Result<String, String> {
         tokio::time::sleep(REACTION).await;
+        let opened = self.activity.lock().unwrap().opened.take();
+        if let Some(url) = opened {
+            // The agent has one tab: a new window opens in it, or nothing would seem to happen.
+            close_opened(&self.connection, &self.target).await;
+            if url.starts_with("http://") || url.starts_with("https://") {
+                self.load(&url).await?;
+                return Ok(format!("It opened a new window, which is shown in this tab instead.\n\n{}", self.snapshot().await?));
+            }
+        }
         let navigated = self.counts().0 > before.0;
         self.settle(before, if navigated { LOAD_TIMEOUT } else { ACTION_TIMEOUT }).await;
         self.snapshot().await
@@ -418,6 +436,7 @@ fn record(activity: &mut Activity, main_frame: &str, event: &Event) {
             activity.requests.retain(|_, request| request.loader == loader);
         }
         "Page.loadEventFired" => activity.loads += 1,
+        "Page.windowOpen" => activity.opened = Some(text(&params["url"])),
         "Network.requestWillBeSent" => {
             // These stay open on purpose; waiting for them would never end.
             if !matches!(params["type"].as_str(), Some("EventSource" | "WebSocket" | "Ping")) {
@@ -566,7 +585,17 @@ pub(super) mod tests {
     }
 
     fn activity() -> Activity {
-        Activity { log: VecDeque::new(), dropped: 0, unread_errors: 0, loads: 0, navigations: 0, loading: false, requests: HashMap::new(), quiet_since: Instant::now() }
+        Activity {
+            log: VecDeque::new(),
+            dropped: 0,
+            unread_errors: 0,
+            loads: 0,
+            navigations: 0,
+            loading: false,
+            requests: HashMap::new(),
+            quiet_since: Instant::now(),
+            opened: None,
+        }
     }
 
     fn event(method: &str, params: Value) -> Event {

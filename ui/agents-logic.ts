@@ -622,6 +622,11 @@ function rerunDraft(agent: AgentView, entries: Entry[] | null | undefined) {
     };
 }
 
+/** Whether putting `text` in the composer loses something typed or attached there. */
+function losesDraft(typed: string | undefined, attached: readonly unknown[] | undefined, text: string): boolean {
+    return !!attached?.length || (!!typed?.trim() && typed.trim() !== text.trim());
+}
+
 /** What the Lead button does, said under the new-task composer while it's on. */
 const LEAD_NOTE =
     "This agent leads a team. It splits the task into parts and starts a worker agent for each, in its own worktree, then merges their work into its branch. You review and merge the lead's branch. Best for big tasks whose parts can be done side by side.";
@@ -1224,6 +1229,7 @@ export {
     LEAD_NOTE,
     templateMenu,
     rerunDraft,
+    losesDraft,
     canRestore,
     endsTurn,
     ratingOf,

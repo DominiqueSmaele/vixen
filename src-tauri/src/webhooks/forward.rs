@@ -19,6 +19,11 @@ pub(super) fn client() -> reqwest::Client {
     reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).tls_danger_accept_invalid_certs(true).no_proxy().timeout(APP_TIMEOUT).build().unwrap_or_default()
 }
 
+/// What an app's answer says about its own connection to Vixen, or that Vixen's answer says itself.
+/// Everything else goes back to the provider: some check a header the app answers with.
+const OWN_HEADERS: &[&str] =
+    &["connection", "keep-alive", "proxy-connection", "proxy-authenticate", "transfer-encoding", "te", "trailer", "upgrade", "content-length", "cache-control"];
+
 impl Webhooks {
     /// Answer one request that came to the catcher.
     pub(super) async fn answer(&self, request: Request) -> Response {
@@ -44,7 +49,7 @@ impl Webhooks {
             Ok(answer) => {
                 let mut response = Response { status: answer.status, content_type: "", body: answer.body, headers: Vec::new() };
                 for (name, value) in answer.headers {
-                    if matches!(name.as_str(), "content-type" | "location") {
+                    if !OWN_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
                         response.headers.push((name, value));
                     }
                 }

@@ -17,6 +17,8 @@ use crate::triggers::{Found, Item, Trigger, Watcher, When};
 pub const SENTRY: &str = "https://sentry.io";
 /// The most pages of Linear issues read: with more, a look could miss some.
 const LINEAR_PAGES: usize = 5;
+/// The most pages of Sentry errors read: fewer errors than a trigger remembers having started.
+const SENTRY_PAGES: usize = 5;
 /// The innermost frames of an error's stack an agent reads.
 const MAX_FRAMES: usize = 30;
 /// The most characters of an error's message an agent reads.
@@ -79,7 +81,16 @@ fn github_reviews(launch: &Launch, folder: &std::path::Path, outsiders: bool) ->
     let login = user.first().and_then(|user| user["login"].as_str()).ok_or("gh didn't say who you are on GitHub. Sign in with `gh auth login`.")?;
     let mut pulls = github(launch, folder, "repos/{owner}/{repo}/pulls", &[("state", "open"), ("per_page", "100")])?;
     pulls.retain(|pull| pull["requested_reviewers"].as_array().into_iter().flatten().any(|reviewer| reviewer["login"] == login));
-    Ok(from_github(pulls, outsiders))
+    let mut found = from_github(pulls, outsiders);
+    // Told apart by when it was asked: asked again after a review, it's a new request, also when no
+    // look saw the pull request without one.
+    for item in &mut found.items {
+        let events = github(launch, folder, &format!("repos/{{owner}}/{{repo}}/issues/{}/events", item.id), &[("per_page", "100")])?;
+        let asked =
+            events.iter().filter(|event| event["event"] == "review_requested" && event["requested_reviewer"]["login"] == login).filter_map(|event| event["id"].as_u64()).max();
+        item.id = format!("{}:{}", item.id, asked.unwrap_or_default());
+    }
+    Ok(found)
 }
 
 async fn linear_issues(linear: &tickets::Linear, label: &str) -> Result<Found, String> {
@@ -104,6 +115,11 @@ async fn linear_issues(linear: &tickets::Linear, label: &str) -> Result<Found, S
 }
 
 async fn ask_sentry(sentry: &Sentry, path: &str) -> Result<Value, String> {
+    ask_sentry_page(sentry, path).await.map(|(answer, _)| answer)
+}
+
+/// `ask_sentry`, with where the next page starts, if there's more.
+async fn ask_sentry_page(sentry: &Sentry, path: &str) -> Result<(Value, Option<String>), String> {
     let response = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
@@ -113,28 +129,45 @@ async fn ask_sentry(sentry: &Sentry, path: &str) -> Result<Value, String> {
         .send()
         .await
         .map_err(|e| format!("Vixen couldn't reach Sentry: {}", e.without_url()))?;
+    let next = response.headers().get("link").and_then(|link| link.to_str().ok()).and_then(next_page);
     match response.status().as_u16() {
-        200 => response.json().await.map_err(|_| "Sentry answered in a way Vixen can't read.".to_string()),
+        200 => response.json().await.map(|answer| (answer, next)).map_err(|_| "Sentry answered in a way Vixen can't read.".to_string()),
         401 | 403 => Err("Sentry didn't accept the token. It needs the event:read scope; check it in Settings, under Tools.".into()),
         404 => Err("Sentry doesn't know that project, or the token can't see it.".into()),
         status => Err(format!("Sentry answered with an error ({status}).")),
     }
 }
 
-/// The unresolved errors Sentry first saw after the trigger began, oldest first.
+/// Where the next page starts, in a `Link` header such as
+/// `<https://…>; rel="next"; results="true"; cursor="0:100:0"`; None on the last page.
+fn next_page(link: &str) -> Option<String> {
+    let next = link.split(',').find(|part| part.contains("rel=\"next\"") && part.contains("results=\"true\""))?;
+    next.split("cursor=\"").nth(1)?.split('"').next().filter(|cursor| cursor.chars().all(|c| c.is_ascii_digit() || c == ':')).map(str::to_string)
+}
+
+/// The unresolved errors Sentry first saw after the trigger began, oldest first. With more than
+/// `SENTRY_PAGES` pages of them, the newest: a trigger that's been on for long has started the rest.
 async fn sentry_errors(sentry: &Sentry, trigger: &Trigger) -> Result<Found, String> {
     let (organization, project) = trigger.picked.sentry_project.split_once('/').ok_or("Write the Sentry project as organization/project.")?;
-    let list = ask_sentry(sentry, &format!("organizations/{organization}/issues/?project={project}&query=is%3Aunresolved&sort=new&limit=100")).await?;
-    let mut errors: Vec<(crate::clock::Stamp, Item)> = list
-        .as_array()
-        .ok_or("Sentry answered in a way Vixen can't read.")?
-        .iter()
-        .filter_map(|error| {
+    let mut errors: Vec<(crate::clock::Stamp, Item)> = Vec::new();
+    let mut from = String::new();
+    for _ in 0..SENTRY_PAGES {
+        let (list, next) = ask_sentry_page(sentry, &format!("organizations/{organization}/issues/?project={project}&query=is%3Aunresolved&sort=new&limit=100{from}")).await?;
+        let list = list.as_array().ok_or("Sentry answered in a way Vixen can't read.")?;
+        let page = list.iter().filter_map(|error| {
             let first_seen = serde_json::from_value(error["firstSeen"].clone()).ok()?;
             Some((first_seen, Item { id: error["id"].as_str()?.to_string(), url: error["permalink"].as_str()?.to_string() }))
-        })
-        .filter(|(first_seen, _)| *first_seen >= trigger.since)
-        .collect();
+        });
+        let before = errors.len();
+        errors.extend(page.filter(|(first_seen, _)| *first_seen >= trigger.since));
+        // The newest come first: once one is from before the trigger began, so is the rest.
+        let all_new = errors.len() - before == list.len();
+        let Some(next) = next.filter(|_| all_new) else { break };
+        from = format!("&cursor={next}");
+    }
+    // One that came in while the pages were read moves others to the next page, where they're read again.
+    let mut read = std::collections::HashSet::new();
+    errors.retain(|(_, item)| read.insert(item.id.clone()));
     errors.sort_by_key(|(first_seen, _)| *first_seen);
     Ok(Found { items: errors.into_iter().map(|(_, item)| item).collect(), left_alone: 0 })
 }
@@ -218,7 +251,9 @@ impl Watcher for Events {
             When::GithubIssue | When::LinearIssue => tickets::Reading::Everything,
             When::GithubReview | When::SentryError => tickets::Reading::Nothing,
         };
-        let picks = Picks { permission_mode: picked.plan_first.then(|| crate::engine::plan::PLAN.to_string()), reads_issue, ..Picks::default() };
+        // The issue it starts for comes first in `about`; the prompt may link to others.
+        let issue = about.split_whitespace().next().filter(|_| reads_issue != tickets::Reading::Nothing).map(str::to_string);
+        let picks = Picks { permission_mode: picked.plan_first.then(|| crate::engine::plan::PLAN.to_string()), reads_issue, issue, ..Picks::default() };
         // Making a task runs git and saves files.
         tokio::task::spawn_blocking(move || manager.create_picked(&picked.project_id, &message, picks).map(drop)).await.map_err(|e| e.to_string())?
     }

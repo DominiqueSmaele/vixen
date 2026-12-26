@@ -23,6 +23,15 @@ export function sendWithHelp(sendWith: SendWith): string {
 export type Press = { key: string; shiftKey: boolean; metaKey: boolean; ctrlKey: boolean; altKey: boolean; isComposing: boolean };
 
 /**
+ * Whether a key belongs to an input method, such as for Japanese, that's still making a word.
+ * WebKit ends the word before it reports the Enter that did so: only the key code 229 tells.
+ */
+export function isComposingKey({ isComposing, keyCode, key }: { isComposing: boolean; keyCode: number; key: string }): boolean {
+    // The first half of an accent has that code too, and can be a shortcut's key.
+    return isComposing || (keyCode === 229 && key !== 'Dead');
+}
+
+/**
  * Whether a key pressed in a message box sends what's typed. Any other Enter is a new line, and
  * one that only picks a word in an input method, such as for Japanese, is neither.
  */

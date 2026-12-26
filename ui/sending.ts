@@ -16,6 +16,19 @@ export function sendsMessage(event: KeyboardEvent): boolean {
     return Logic.sends(event, current);
 }
 
+/** Keep the keys that only pick a word in an input method from everything that acts on keys. */
+export function ignoreComposingKeys(): void {
+    window.addEventListener(
+        'keydown',
+        (event) => {
+            // The terminal and the browser beside the chat compose words with these keys themselves.
+            const composesItself = event.target instanceof Element && event.target.closest('.terminal-panel, .browser-keys');
+            if (Logic.isComposingKey(event) && !composesItself) event.stopImmediatePropagation();
+        },
+        true,
+    );
+}
+
 /** Take the key Settings has saved, and show it wherever a hint names it. */
 export function takeSendWith(saved: string | undefined): void {
     current = Logic.sendWithFrom(saved);

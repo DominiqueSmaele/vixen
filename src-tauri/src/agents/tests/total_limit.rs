@@ -369,3 +369,50 @@ async fn without_a_limit_nothing_is_held_however_much_is_spent() {
     fixture.manager.send_from_user(&id, "And again", &[]).unwrap();
     fixture.wait_until(|| turns(&fixture, &id) == 2).await;
 }
+
+#[tokio::test]
+async fn a_held_task_that_spent_its_own_limit_waits_for_the_user_and_takes_nobodys_place() {
+    let fixture = Fixture::new("total-own-limit");
+    fixture.manager.set_options(AgentOptions { max_agents: Some(1), ..daily(1.0) });
+    let first = idle(&fixture, "One").await;
+    spend(&fixture, 2.0);
+    fixture.manager.hold_back(&first, "A report").unwrap();
+    fixture
+        .manager
+        .update(&first, |saved| {
+            saved.agent.budget_usd = Some(1.0);
+            saved.agent.cost_usd = 2.0;
+        })
+        .unwrap();
+    let second = start(&fixture, "Two");
+    a_day_passes(&fixture.manager);
+    assert_eq!(fixture.manager.claim_within_total(), None, "it isn't even tried");
+    fixture.manager.look_at_limits();
+    fixture.wait_until(|| turns(&fixture, &second) == 1).await;
+    assert!(held(&fixture, &first));
+
+    fixture.manager.raise_budget(&first, 5.0).unwrap();
+    fixture.wait_until(|| turns(&fixture, &first) == 2).await;
+    assert!(told(&fixture, &first).iter().any(|text| text.contains("A report")));
+}
+
+#[tokio::test]
+async fn a_subagent_gets_no_more_than_its_task_may_still_spend() {
+    let fixture = Fixture::new("total-research");
+    let id = idle(&fixture, "One").await;
+    let spent = |usd: f64| {
+        fixture
+            .manager
+            .update(&id, |saved| {
+                saved.agent.budget_usd = Some(1.0);
+                saved.agent.cost_usd = usd;
+            })
+            .unwrap();
+    };
+    spent(0.75);
+    let answer = fixture.manager.research(&id, "{}", &[], None, "Look").await;
+    let log = std::fs::read_to_string(fixture.test.root.join("claude.log.research")).unwrap_or_default();
+    assert!(log.contains("--max-budget-usd 0.25"), "{answer:?} {log}");
+    spent(1.0);
+    assert!(fixture.manager.research(&id, "{}", &[], None, "Look").await.unwrap_err().contains("spent its limit"));
+}

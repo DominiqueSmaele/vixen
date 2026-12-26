@@ -269,7 +269,15 @@ fn observe(config: &Mutex<Config>, looked: &Trigger, found: &Found) -> Vec<Item>
     let mut config = config.lock().unwrap();
     let Some(trigger) = current(&mut config, looked) else { return Vec::new() };
     let is_there = |id: &String| found.items.iter().any(|item| item.id == *id);
-    let before = (trigger.armed, trigger.seen.len());
+    let before = (trigger.armed, trigger.seen.clone());
+    if trigger.picked.when == When::GithubReview {
+        // Older versions of Vixen only noted the pull request: that was the request there is now.
+        for seen in trigger.seen.iter_mut().filter(|seen| !seen.contains(':')) {
+            if let Some(item) = found.items.iter().find(|item| item.id.split(':').next() == Some(seen.as_str())) {
+                seen.clone_from(&item.id);
+            }
+        }
+    }
     if !trigger.armed {
         trigger.armed = true;
         trigger.seen = found.items.iter().map(|item| item.id.clone()).collect();
@@ -285,7 +293,7 @@ fn observe(config: &Mutex<Config>, looked: &Trigger, found: &Found) -> Vec<Item>
         });
     }
     let fresh = found.items.iter().filter(|item| !trigger.seen.contains(&item.id)).cloned().collect();
-    if before != (trigger.armed, trigger.seen.len()) {
+    if before != (trigger.armed, trigger.seen.clone()) {
         config.save();
     }
     fresh
@@ -669,6 +677,23 @@ mod tests {
             look_for_all(&config, &fake).await;
         }
         assert_eq!(fake.started().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_review_asked_for_again_between_two_looks_starts_another_task() {
+        let (config, _) = config("review-between", input(When::GithubReview));
+        let fake = Fake::default();
+        look_for_all(&config, &fake).await;
+        for there in [&["7:100"][..], &["7:100"], &["7:200"], &["7:200"]] {
+            fake.has(there);
+            look_for_all(&config, &fake).await;
+        }
+        assert_eq!(fake.started().len(), 2);
+        // Noted by a Vixen that only knew the pull request: that request was started.
+        config.lock().unwrap().triggers[0].seen = vec!["7".into()];
+        look_for_all(&config, &fake).await;
+        assert!(fake.started().is_empty());
+        assert_eq!(config.lock().unwrap().triggers[0].seen, ["7:200"]);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use super::stream::Entry;
-use super::{ARCHIVED, AgentManager, DEV_LOG_LINES, DEV_START_TIMEOUT, DevServer, DevServerLog, DevServerView, branches, environment, new_token};
+use super::{ARCHIVED, AgentManager, DEV_LOG_LINES, DEV_START_TIMEOUT, DevServer, DevServerLog, DevServerView, Role, branches, environment, new_token};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -241,6 +241,21 @@ impl AgentManager {
         add("VIXEN_BASE_BRANCH", agent.base_branch.clone());
         add("VIXEN_PROJECT_PATH", project.path.display().to_string());
         add("VIXEN_WORKTREE", agent.worktree.display().to_string());
+        for (key, value) in self.env_beside_git(id) {
+            add(&key, value);
+        }
         Ok(env)
+    }
+
+    /// What everything that runs in the worktree of agent `id` needs in its environment, as its `.env`
+    /// is git's and can't hold it. Empty for one whose `.env` has it. A reviewer has its author's.
+    pub(super) fn env_beside_git(&self, id: &str) -> Vec<(String, String)> {
+        let Ok(agent) = self.agent(id) else { return Vec::new() };
+        let owner = agent.parent_id.as_deref().filter(|_| agent.role == Role::Reviewer).and_then(|author| self.agent(author).ok()).unwrap_or(agent);
+        if !owner.env.env_in_git {
+            return Vec::new();
+        }
+        let webhooks = owner.env.port.and_then(|_| self.host.webhook_url(&owner.id)).map(|url| (crate::webhooks::ENV_KEY.to_string(), url));
+        owner.env.changed.into_iter().chain(webhooks).collect()
     }
 }

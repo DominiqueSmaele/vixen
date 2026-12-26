@@ -12,6 +12,11 @@ pub const ID_PREFIX: &str = "vixen_text_";
 const OPEN: &str = "<tool";
 const CLOSE: &str = "</tool>";
 
+/// Whether `calls` were written as text blocks rather than made natively.
+pub fn wrote_calls(calls: &[Call]) -> bool {
+    calls.iter().any(|call| call.id.starts_with(ID_PREFIX))
+}
+
 /// The part of the system prompt that teaches the format.
 pub fn instructions(tools: &[Spec]) -> String {
     let mut text = String::from(
@@ -123,7 +128,7 @@ pub fn as_text(history: &[Item]) -> Vec<Item> {
                 for call in calls.iter().filter(|call| !call.id.starts_with(ID_PREFIX)) {
                     text.push_str(&format!("\n\n<tool name=\"{}\">\n{}\n</tool>", call.name, call.input));
                 }
-                Item::Assistant { api: *api, raw: Value::Null, text: text.trim().to_string(), calls: Vec::new() }
+                Item::Assistant { api: *api, from: None, raw: Value::Null, text: text.trim().to_string(), calls: Vec::new() }
             }
             Item::Results { outputs } => Item::User {
                 text: outputs
@@ -186,6 +191,7 @@ mod tests {
         let history = vec![
             Item::User { text: "Fix it".into() },
             Item::Assistant {
+                from: None,
                 api: Api::OpenAi,
                 raw: json!({"role": "assistant"}),
                 text: "Looking.".into(),

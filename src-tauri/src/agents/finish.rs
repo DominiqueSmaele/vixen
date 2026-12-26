@@ -15,7 +15,7 @@
 
 use serde::Serialize;
 
-use super::pull_request::{self, CLOSED_REFUSAL};
+use super::pull_request::{self, CLOSED_REFUSAL, Merging};
 use super::pull_request_status::{CheckOutcome, PullRequestStatus, ReviewDecision, Why};
 use super::stack::Left;
 use super::{Agent, AgentManager, Role, git};
@@ -135,20 +135,14 @@ impl AgentManager {
         self.holds_only(&agent, head).await?;
 
         let (launch, target, at) = (self.launch.clone(), url.clone(), head.to_string());
-        let (merged, state) = tokio::task::spawn_blocking(move || {
-            let launch = launch.wait();
-            let merged = pull_request::merge(launch, &target, &at, method);
-            (merged, pull_request::state_of(launch, &target).map(|(state, _)| state))
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        let merged = tokio::task::spawn_blocking(move || pull_request::merge_and_look(launch.wait(), &target, &at, method)).await.map_err(|e| e.to_string())?;
         match merged {
-            Ok(kept) if state.as_deref() == Ok("MERGED") => {
+            Ok(Merging::Done { kept }) => {
                 self.merged_here(&agent, kept, format!("Merged the pull request: {url}"));
                 Ok(format!("Merged the pull request into {}.", if status.base.is_empty() { &agent.base_branch } else { &status.base }))
             }
             // Queued, or GitHub can't tell yet: the next look sees it merged.
-            Ok(_) => {
+            Ok(Merging::Sent) => {
                 self.note_quietly(id, |saved| saved.agent.pull_request_watch.merge_sent = true)?;
                 self.emit_agent(id);
                 self.follow_pull_request(id);

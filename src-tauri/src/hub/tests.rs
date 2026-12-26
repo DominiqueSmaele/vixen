@@ -136,7 +136,7 @@ async fn the_hub_says_what_this_vixen_loaded_and_whether_its_window_came_up() {
 async fn agents_read_and_wait_for_the_mail_their_app_sends() {
     let (hub, _port, _client) = started("mail").await;
     let raw = |subject: &str| {
-        format!("From: Shop <shop@example.com>\r\nTo: ann@example.com\r\nSubject: {subject}\r\nContent-Type: text/html\r\n\r\n<p>Hi Ann</p><a href=\"http://127.0.0.1:8101/reset?token=abc&amp;email=ann\">Reset</a>").into_bytes()
+        format!("From: Shop <shop@example.com>\r\nTo: ann@example.com\r\nSubject: {subject}\r\nContent-Type: text/html\r\n\r\n<p>Hi Ann</p><a href=\"http://127.0.0.1:8101/reset?token=abc&amp;email&#x3D;ann\">Reset</a>").into_bytes()
     };
     hub.mail.add(raw("Someone else's"), vec!["ann@example.com".into()], Some("agent-other".into())).unwrap();
 
@@ -163,6 +163,8 @@ async fn agents_read_and_wait_for_the_mail_their_app_sends() {
     let timed_out = tools::call(&hub, "agent-1", "mail_wait", &json!({"timeout_seconds": 1})).await;
     assert!(timed_out.is_error, "{}", timed_out.output);
 
+    let refused = tools::call(&hub, "agent-1", "mail_clear", &json!({})).await;
+    assert!(refused.is_error && hub.mail.list().len() == 2, "nothing says which mail is its own: {}", refused.output);
     let cleared = tools::call(&hub, "agent-1", "mail_clear", &json!({"all": true})).await;
     assert_eq!(cleared.output, "Deleted 2 mails.");
 }
@@ -426,8 +428,8 @@ async fn agents_and_test_suites_read_wait_for_and_replay_the_webhooks_their_app_
 fn the_environment_tool_never_shows_a_recorded_webhook_address_as_set_by_vixen() {
     let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
     let saved_earlier = [pair("APP_URL", "http://127.0.0.1:8101"), pair(crate::webhooks::ENV_KEY, "https://old.trycloudflare.com/abc")];
-    assert_eq!(tools::set_by_vixen(&saved_earlier).as_deref(), Some("Set in .env by Vixen: APP_URL=http://127.0.0.1:8101"));
-    assert_eq!(tools::set_by_vixen(&[pair(crate::webhooks::ENV_KEY, "https://old.trycloudflare.com/abc")]), None);
+    assert_eq!(tools::set_by_vixen(&saved_earlier, false).as_deref(), Some("Set in .env by Vixen: APP_URL=http://127.0.0.1:8101"));
+    assert_eq!(tools::set_by_vixen(&[pair(crate::webhooks::ENV_KEY, "https://old.trycloudflare.com/abc")], false), None);
 }
 
 #[tokio::test]
@@ -680,4 +682,20 @@ async fn outside_sessions_cancel_only_their_own_calls_and_switching_off_ends_the
     hub.set_external_token(None);
     let (_, _, ended) = tokio::time::timeout(Duration::from_secs(10), first_wait).await.expect("switching off ended it").unwrap();
     assert_eq!(ended["result"]["content"][0]["text"], "Stopped before it finished.");
+}
+
+#[tokio::test]
+async fn a_wait_whose_client_left_takes_no_mail_from_the_next() {
+    let (hub, port, client) = started("mail-left").await;
+    let url = format!("http://127.0.0.1:{port}/api/mails/wait?to=dan&timeout=20");
+    let gave_up = client.get(&url).timeout(Duration::from_millis(200)).send().await;
+    assert!(gave_up.is_err());
+    // The hub hears of it a moment later: until then the wait still listens.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while hub.mail_events.receiver_count() > 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let summary = hub.mail.add(b"From: a@example.com\r\nTo: dan@example.com\r\nSubject: Hi\r\n\r\nHello".to_vec(), vec!["dan@example.com".into()], None).unwrap();
+    hub.mail_received(&summary);
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 200);
 }

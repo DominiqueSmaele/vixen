@@ -210,7 +210,11 @@ impl AgentManager {
         }
         env.mail_user = plan.mail_user;
         env.redis_db = plan.redis_db;
-        if !plan.changes.is_empty() {
+        let folder = worktree.to_path_buf();
+        env.env_in_git = tokio::task::spawn_blocking(move || git::run(&folder, &["ls-files", "--error-unmatch", "--", ".env"]).is_ok()).await.unwrap_or(false);
+        if env.env_in_git {
+            env.changed = plan.changes.into_iter().filter(|(key, _)| key != crate::webhooks::ENV_KEY).collect();
+        } else if !plan.changes.is_empty() {
             if let Err(error) = std::fs::write(&env_file, environment::apply(&text, &plan.changes)) {
                 problems.push(format!("Couldn't change the worktree's .env: {error}"));
             } else {

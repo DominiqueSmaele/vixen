@@ -119,6 +119,20 @@ pub(super) fn conclusion(check: &Value) -> &str {
     check["conclusion"].as_str().filter(|value| !value.is_empty()).or_else(|| check["state"].as_str()).unwrap_or_default()
 }
 
+/// The checks on the pull request `view` describes, as GitHub gives them. A run that was cancelled
+/// for a newer one of the same check, as a workflow with `cancel-in-progress` does, is left out.
+/// Any other older run stays: the newer one may be for another event.
+pub(super) fn checks_of(view: &Value) -> Vec<Value> {
+    let all = view["statusCheckRollup"].as_array().map_or(&[][..], Vec::as_slice);
+    let started = |check: &Value| check["startedAt"].as_str().unwrap_or_default().to_string();
+    let replaced = |check: &Value| {
+        conclusion(check) == "CANCELLED"
+            && check["name"].is_string()
+            && all.iter().any(|other| other["name"] == check["name"] && other["workflowName"] == check["workflowName"] && started(other) > started(check))
+    };
+    all.iter().filter(|check| !replaced(check)).cloned().collect()
+}
+
 /// A check's name, or None when GitHub gives none.
 pub(super) fn check_name(check: &Value) -> Option<&str> {
     check["name"].as_str().or_else(|| check["context"].as_str())
@@ -144,10 +158,8 @@ impl PullRequestStatus {
     /// What `gh pr view --json …` says of the pull request at `url`.
     fn read(url: &str, view: &Value) -> Self {
         let text = |key: &str| view[key].as_str().unwrap_or_default().to_string();
-        let mut checks: Vec<PullRequestCheck> = view["statusCheckRollup"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let mut checks: Vec<PullRequestCheck> = checks_of(view)
+            .iter()
             .map(|check| PullRequestCheck {
                 name: check_name(check).unwrap_or("A check").to_string(),
                 outcome: outcome(conclusion(check)),

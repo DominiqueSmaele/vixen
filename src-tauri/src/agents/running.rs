@@ -158,7 +158,11 @@ impl AgentManager {
             })?;
         }
         // Only Claude Code agents choose; the engine always runs Vixen's tools itself.
-        let env = side::environment(&launch.env, side.is_some());
+        let mut env = side::environment(&launch.env, side.is_some());
+        for (key, value) in self.env_beside_git(id) {
+            env.retain(|(known, _)| *known != key);
+            env.push((key, value));
+        }
         let vixen = (endpoint.is_none() && options.vixen_tools && tools.is_some()).then(|| {
             Arc::new(VixenTools {
                 toolbox: Toolbox::new(root.clone(), env.clone(), options.search.clone())

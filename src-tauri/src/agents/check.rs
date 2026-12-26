@@ -37,7 +37,8 @@ pub struct CheckState {
     /// The files it last passed on (`git::fingerprint`), so a turn that changed nothing isn't checked again.
     #[ts(skip)]
     pub passed: Option<String>,
-    /// The user edited a file since the check last looked: merging when ready has it look again.
+    /// The user edited a file, or updated the task from its base branch, since the check last looked:
+    /// merging when ready has it look again.
     #[ts(skip)]
     pub edited: bool,
 }

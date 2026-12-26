@@ -719,6 +719,7 @@ const quiet = new Set([
     'continue_agent',
     'redo_reply',
     'cancel_limit_wait',
+    'raise_budget',
     'go_on_over_limit',
     'sign_in_to_claude_account',
     'take_snapshot',
@@ -1168,6 +1169,9 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
             return null;
         case 'get_settings':
             return settingsView();
+        case 'set_provider_key':
+            state.providers = state.providers.map((candidate) => (candidate.id === id ? { ...candidate, key_hint: String(args.key).slice(-4) } : candidate));
+            return { providers: state.providers, preferences: state.preferences };
         case 'save_provider': {
             const saved = args.provider as Provider;
             state.providers = state.providers.map((candidate) => (candidate.id === saved.id ? saved : candidate));
