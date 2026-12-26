@@ -426,7 +426,7 @@ pub fn is_sound(name: &str) -> bool {
 }
 
 /// Whether `name` can be a font's name. The UI writes it as a CSS string, whatever is in it.
-fn is_font_name(name: &str) -> bool {
+pub fn is_font_name(name: &str) -> bool {
     name.chars().count() <= MAX_FONT_NAME && !name.chars().any(char::is_control)
 }
 
