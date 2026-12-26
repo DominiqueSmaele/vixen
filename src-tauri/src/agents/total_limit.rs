@@ -22,18 +22,20 @@
 //!   Vixen itself had to tell one meanwhile, such as a worker's report, waits with it.
 //! - Held work goes on once: it's claimed under the `agents` lock, and the message that has it go
 //!   on ends the wait in the same step (`send_message`). The limit on how many agents work at
-//!   once, and tasks on hold, count here too.
+//!   once, and tasks on hold, count here too. One that spent its own limit isn't claimed: it waits
+//!   for the user to allow it more, and takes no other's place meanwhile.
 //! - Going on anyway is for one day and one amount. Another day, or another limit, holds again.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 
-use super::attachments::Along;
+use super::attachments::{Along, AttachedFile};
 use super::limits::LimitWait;
 use super::spending::Reached;
-use super::{AgentManager, AgentStatus, HashMap, Input, ModelChoice, Role, Saved, Sender, Transcript, hold, json, queue, spending};
+use super::{AgentManager, AgentStatus, HashMap, Input, ModelChoice, Role, Saved, Sender, Transcript, hold, json, queue, side, spending};
 
 /// What an agent the limit stopped part-way is told.
 const GO_ON: &str = "The user's spending limit stopped your last turn part-way. You can go on now: carry on where you left off.";
@@ -59,6 +61,22 @@ pub(super) struct HeldBack {
     pub messages: Vec<String>,
     /// Its turn was stopped part-way.
     pub stopped: bool,
+    /// Messages the conversation shows that no running agent was given yet, oldest first, as when it
+    /// couldn't start: they go along with the next one. Each leaves once a started agent has it.
+    pub unheard: Vec<Unheard>,
+}
+
+/// A message the agent is still to get, as it's given to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Unheard {
+    /// The start it waits for. None survives a restart of Vixen, nor does this.
+    #[serde(skip)]
+    pub start: u64,
+    pub text: String,
+    #[serde(default)]
+    pub images: Vec<PathBuf>,
+    #[serde(default)]
+    pub files: Vec<AttachedFile>,
 }
 
 impl HeldBack {
@@ -74,9 +92,9 @@ impl HeldBack {
         go_on.into_iter().chain(self.messages.iter().map(String::as_str)).collect::<Vec<_>>().join("\n\n---\n\n")
     }
 
-    /// Leave the agent stopped: only a first message it never got still goes with the next one.
+    /// Leave the agent stopped: only what the user wrote that it never got still goes with the next one.
     pub fn let_go(&mut self) {
-        *self = Self { first: self.first.take(), ..Self::default() };
+        *self = Self { first: self.first.take(), unheard: std::mem::take(&mut self.unheard), ..Self::default() };
     }
 }
 
@@ -243,13 +261,14 @@ impl AgentManager {
     }
 
     /// The agent that waited longest and may go on now, with the room it takes.
-    fn claim_within_total(&self) -> Option<String> {
+    pub(super) fn claim_within_total(&self) -> Option<String> {
         if self.total_reached().is_some() {
             return None;
         }
         let max_agents = self.options.lock().unwrap().max_agents;
         let mut agents = self.agents.lock().unwrap();
-        let due = |agents: &HashMap<String, Saved>, saved: &Saved| is_due(saved) && !hold::is_held(agents, &saved.agent.id);
+        let spent = |agents: &HashMap<String, Saved>, id: &str| side::allowance_in(agents, id).is_some_and(|(budget, spent)| spent >= budget);
+        let due = |agents: &HashMap<String, Saved>, saved: &Saved| is_due(saved) && !hold::is_held(agents, &saved.agent.id) && !spent(agents, &saved.agent.id);
         let next = agents.values().filter(|saved| due(&agents, saved)).min_by_key(|saved| saved.agent.created_at)?.agent.id.clone();
         if !queue::room(&agents, max_agents) {
             return None;

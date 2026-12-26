@@ -4,7 +4,8 @@
 //!
 //! - `Bash(npm test:*)`: commands; `*` matches anything, and `:*` at the end too.
 //! - `Edit(src/**)`, `Read(.env)`: paths in the worktree; `*` matches within a folder, `**`
-//!   across folders, and a pattern without a slash matches a file's name in any folder.
+//!   across folders, and a pattern without a slash matches a file's name in any folder. Never
+//!   allowed, `Edit` stands for every tool that changes files and `Read` for Grep of a file too.
 //! - `WebFetch(domain:github.com)`: pages on a site and its subdomains.
 //! - `mail_read`: any tool, on its own.
 
@@ -58,7 +59,11 @@ impl Rules {
         let command = input["command"].as_str().unwrap_or_default();
         let parts: Vec<Value> = if name == "Bash" { command_parts(command).into_iter().map(|part| json!({ "command": part })).collect() } else { file_parts(input) };
         let matching = |rule: &String, part: &Value| parse(rule).is_ok_and(|rule| rule.matches(name, part, root));
-        if let Some(rule) = self.deny.iter().find(|rule| parts.iter().any(|part| matching(rule, part))) {
+        // What's never allowed is refused however it's written: `git -C . push` pushes as well.
+        let plain: Vec<Value> =
+            if name == "Bash" { command_parts(command).into_iter().filter_map(tools::plain_git).map(|part| json!({ "command": part })).collect() } else { Vec::new() };
+        let refuses = |rule: &String, part: &Value| matching(rule, part) || parse(rule).is_ok_and(|rule| rule.denies_too(name, part, root));
+        if let Some(rule) = self.deny.iter().find(|rule| parts.iter().chain(&plain).any(|part| refuses(rule, part))) {
             return Some(Ruling::Deny(rule.clone()));
         }
         // A command inside a command ($(…), `…`, <(…)) could be anything, and one that writes
@@ -112,6 +117,18 @@ fn parse(rule: &str) -> Result<Rule<'_>, String> {
 }
 
 impl Rule<'_> {
+    /// Whether a denied path is refused to another tool as well, as Claude Code does with these rules:
+    /// `Edit(.env)` to every tool that changes files, and `Read(.env)` to a Grep of that file.
+    fn denies_too(&self, name: &str, input: &Value, root: &Path) -> bool {
+        let Some(pattern) = self.pattern else { return false };
+        let key = match (self.tool, name) {
+            ("Edit", "Write" | "MultiEdit" | "NotebookEdit") => "file_path",
+            ("Read", "Grep") if input["path"].as_str().is_some_and(|path| !path.trim().is_empty()) => "path",
+            _ => return false,
+        };
+        Self { tool: self.tool, pattern: Some(pattern) }.matches(self.tool, &json!({ "file_path": input[key] }), root)
+    }
+
     /// Whether the rule is about this call, or this one command of a command line.
     fn matches(&self, name: &str, input: &Value, root: &Path) -> bool {
         if self.tool != name {
@@ -320,5 +337,26 @@ mod tests {
         assert!(Rules { allow: vec!["Bash()".into()], deny: vec![] }.validate().unwrap_err().contains("needs a pattern"));
         assert!(Rules { allow: vec![], deny: vec!["rm -rf".into()] }.validate().unwrap_err().contains("start it with a tool's name"));
         assert!(rules.validate().is_ok());
+    }
+
+    #[test]
+    fn what_is_never_allowed_is_refused_however_its_asked() {
+        let denies = |rule: &str, name: &str, input: Value| matches!(rules(&[], &[rule]).decide(name, &input, Path::new("/work")), Some(Ruling::Deny(_)));
+        for name in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
+            assert!(denies("Edit(.env)", name, json!({ "file_path": ".env" })), "{name}");
+        }
+        assert!(!denies("Edit(.env)", "Read", json!({ "file_path": ".env" })));
+        assert!(!denies("Write(.env)", "Edit", json!({ "file_path": ".env" })));
+        assert!(denies("Read(.env)", "Grep", json!({ "pattern": "KEY", "path": ".env" })));
+        assert!(!denies("Read(.env)", "Grep", json!({ "pattern": "KEY" })));
+        for command in ["git -C . push", "git -c a=b --no-pager push origin", "GIT_TRACE=1 /usr/bin/git push", "npm test && git -C 'my folder' push"] {
+            assert!(denies("Bash(git push:*)", "Bash", json!({ "command": command })), "{command}");
+        }
+        for command in ["git -C . status", "git stash push", "echo git push"] {
+            assert!(!denies("Bash(git push:*)", "Bash", json!({ "command": command })), "{command}");
+        }
+        let allowed = rules(&["Bash(git push:*)", "Edit(src/**)"], &[]);
+        assert_eq!(bash(&allowed, "git -C /elsewhere push"), None, "what's allowed is only what's written");
+        assert_eq!(allowed.decide("Write", &json!({ "file_path": "src/a.rs" }), Path::new("/work")), None);
     }
 }

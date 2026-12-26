@@ -669,3 +669,26 @@ async fn saved_addresses_keep_their_tokens_and_a_routes_file_cut_short_is_set_as
     let saved: HashMap<String, String> = serde_json::from_str(&std::fs::read_to_string(dir.join("data/routes.json")).unwrap()).unwrap();
     assert!(saved.contains_key("agent:other"), "and the new one is saved whole");
 }
+
+#[tokio::test]
+async fn the_provider_gets_the_headers_an_app_answers_with() {
+    let dir = folder("answer-headers");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(http::serve(listener, |_: Request| async {
+        let mut answer = Response::text(200, "challenge");
+        answer.headers = vec![("X-Hook-Secret".into(), "abc".into()), ("Set-Cookie".into(), "a=1".into()), ("Set-Cookie".into(), "b=2".into())];
+        answer
+    }));
+    let (webhooks, _) = catcher(&dir, cloudflared(&dir), vec![target("agent:fix-checkout", Ok(app_url), None, true)]);
+    let status = webhooks.switch_on().await.unwrap();
+    let token = token_in(status.targets[0].url.as_deref().unwrap());
+    let answer = send(status.port, &mollie(&format!("/{token}/hooks"))).await.to_ascii_lowercase();
+    for header in ["x-hook-secret: abc", "set-cookie: a=1", "set-cookie: b=2"] {
+        assert!(answer.contains(header), "{answer}");
+    }
+    for once in ["\r\ncontent-length:", "\r\nconnection:", "\r\ncontent-type:"] {
+        assert_eq!(answer.matches(once).count(), 1, "{once} {answer}");
+    }
+    webhooks.switch_off();
+}

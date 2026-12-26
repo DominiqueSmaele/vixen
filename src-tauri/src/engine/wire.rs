@@ -72,6 +72,12 @@ pub fn parse(api: Api, body: &Value) -> Result<Reply, String> {
     }
 }
 
+/// Whether a reply `from` a provider goes back to that same one, which takes it as it came. Any
+/// other gets it written anew: it may refuse another's signed thinking, or fields it doesn't know.
+fn is_from(from: Option<&str>, ask: &Ask) -> bool {
+    from.is_none_or(|from| from == ask.endpoint.url)
+}
+
 /// Add a message, merging it into the previous one if that has the same role: Anthropic
 /// and Gemini want user and assistant turns to alternate.
 fn push(messages: &mut Vec<Value>, role: &str, key: &str, parts: Vec<Value>) {
@@ -99,7 +105,9 @@ fn anthropic_request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, Strin
                 let blocks = attachment.base64().map(|data| json!({ "type": "image", "source": { "type": "base64", "media_type": attachment.media_type, "data": data } }));
                 push(&mut messages, "user", "content", blocks.into_iter().collect());
             }
-            Item::Assistant { api: Api::Anthropic, raw, .. } if raw.is_array() => push(&mut messages, "assistant", "content", raw.as_array().cloned().unwrap_or_default()),
+            Item::Assistant { api: Api::Anthropic, from, raw, .. } if raw.is_array() && is_from(from.as_deref(), ask) => {
+                push(&mut messages, "assistant", "content", raw.as_array().cloned().unwrap_or_default());
+            }
             Item::Assistant { text, calls, .. } => {
                 let mut blocks = Vec::new();
                 if !text.is_empty() {
@@ -198,7 +206,7 @@ fn openai_request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, String)>
                     messages.push(json!({ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": url } }] }));
                 }
             }
-            Item::Assistant { api: Api::OpenAi, raw, .. } if raw.is_object() => messages.push(raw.clone()),
+            Item::Assistant { api: Api::OpenAi, from, raw, .. } if raw.is_object() && is_from(from.as_deref(), ask) => messages.push(raw.clone()),
             Item::Assistant { text, calls, .. } => messages.push(openai_message(text, calls)),
             Item::Results { outputs } => {
                 messages.extend(outputs.iter().map(|out| json!({ "role": "tool", "tool_call_id": out.id, "content": out.output })));
@@ -462,7 +470,7 @@ mod tests {
     fn conversation(api: Api, raw: Value) -> Vec<Item> {
         vec![
             Item::User { text: "Fix it".into() },
-            Item::Assistant { api, raw, text: "Looking".into(), calls: vec![Call { id: "c1".into(), name: "Read".into(), input: json!({"file_path": "a.rs"}) }] },
+            Item::Assistant { from: None, api, raw, text: "Looking".into(), calls: vec![Call { id: "c1".into(), name: "Read".into(), input: json!({"file_path": "a.rs"}) }] },
             Item::Results { outputs: vec![ToolOutput { id: "c1".into(), name: "Read".into(), output: "fn a() {}".into(), is_error: false }] },
             Item::User { text: "Also b".into() },
         ]
@@ -506,7 +514,7 @@ mod tests {
         let history = |api: Api, raw: Value| {
             vec![
                 Item::User { text: "Check the page".into() },
-                Item::Assistant { api, raw, text: String::new(), calls: vec![call.clone()] },
+                Item::Assistant { from: None, api, raw, text: String::new(), calls: vec![call.clone()] },
                 results.clone(),
                 Item::Image { attachment: attachment.clone() },
             ]
@@ -662,7 +670,13 @@ mod tests {
         let raw = json!({"role": "model", "parts": [{"text": "Looking"}, {"functionCall": {"name": "Read", "args": {"file_path": "a.rs"}}, "thoughtSignature": "abc"}]});
         let history = vec![
             Item::User { text: "Fix it".into() },
-            Item::Assistant { api: Api::Google, raw: raw.clone(), text: "Looking".into(), calls: vec![Call { id: "vixen_1".into(), name: "Read".into(), input: json!({}) }] },
+            Item::Assistant {
+                from: None,
+                api: Api::Google,
+                raw: raw.clone(),
+                text: "Looking".into(),
+                calls: vec![Call { id: "vixen_1".into(), name: "Read".into(), input: json!({}) }],
+            },
             Item::Results { outputs: vec![ToolOutput { id: "vixen_1".into(), name: "Read".into(), output: "boom".into(), is_error: true }] },
         ];
         let (url, _, body) = request(&Ask { model: "models/gemini-2.5-pro", ..ask(&end, Some("medium")) }, &history);
@@ -693,5 +707,21 @@ mod tests {
 
         let blocked = parse(Api::Google, &json!({"promptFeedback": {"blockReason": "SAFETY"}})).unwrap();
         assert!(matches!(blocked.stop, Stop::Refused(_)));
+    }
+
+    #[test]
+    fn a_reply_goes_back_as_it_came_only_to_the_provider_it_is_from() {
+        let raw = json!([{"type": "thinking", "thinking": "Hm.", "signature": "sig"}, {"type": "tool_use", "id": "c1", "name": "Read", "input": {"file_path": "a.rs"}}]);
+        let mut history = conversation(Api::Anthropic, raw);
+        let end = endpoint(Api::Anthropic, "anthropic", "https://api.anthropic.com/v1/messages");
+        let sent = |history: &[Item]| request(&ask(&end, None), history).2["messages"][1]["content"].clone();
+        for (from, thinks) in [(None, true), (Some("https://api.anthropic.com/v1/messages"), true), (Some("https://api.deepseek.com/anthropic/v1/messages"), false)] {
+            if let Item::Assistant { from: known, .. } = &mut history[1] {
+                *known = from.map(str::to_string);
+            }
+            let content = sent(&history).to_string();
+            assert_eq!(content.contains("\"thinking\""), thinks, "{from:?}: {content}");
+            assert!(content.contains("\"tool_use\"") && content.contains("c1"), "its call stays");
+        }
     }
 }

@@ -19,6 +19,7 @@ import { initResizing } from './resize.ts';
 import { initScreenshots } from './screenshot.ts';
 import { installSelectMenus } from './select-menu.ts';
 import { initSettings } from './settings.ts';
+import { ignoreComposingKeys } from './sending.ts';
 import { initSetup } from './setup.ts';
 import { initSide } from './side.ts';
 import { initTerminals } from './terminal.ts';
@@ -26,6 +27,7 @@ import { initUpdates } from './updates.ts';
 import { initWebhooks } from './webhooks.ts';
 
 installErrorReports();
+ignoreComposingKeys();
 installContextMenu();
 installImagePreview();
 installSelectMenus();

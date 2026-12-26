@@ -1084,8 +1084,7 @@ fn list_schedules(state: State<AppState>) -> Vec<schedules::ScheduleView> {
 fn save_schedule(app: AppHandle, state: State<AppState>, manager: State<Arc<AgentManager>>, schedule: schedules::ScheduleInput) -> Result<Vec<schedules::ScheduleView>, String> {
     schedule.check_project(manager.projects_with_scratch().iter().any(|project| project.id == schedule.project_id))?;
     let mut config = state.config.lock().unwrap();
-    schedules::save(&mut config.schedules, schedule)?;
-    config.try_save()?;
+    config.change_and_save(|config| schedules::save(&mut config.schedules, schedule).map(drop))?;
     // The composer makes schedules too: Settings shows them at once.
     let _ = app.emit("schedules-changed", ());
     Ok(schedule_views(&config))
@@ -1116,13 +1115,7 @@ fn list_triggers(state: State<AppState>) -> Vec<triggers::TriggerView> {
 fn save_trigger(state: State<AppState>, manager: State<Arc<AgentManager>>, trigger: triggers::TriggerInput) -> Result<Vec<triggers::TriggerView>, String> {
     trigger.check_project(manager.projects_with_scratch().iter().any(|project| project.id == trigger.project_id))?;
     let mut config = state.config.lock().unwrap();
-    let before = config.triggers.clone();
-    triggers::save(&mut config.triggers, trigger)?;
-    if let Err(error) = config.try_save() {
-        // As the user is told it isn't saved, it doesn't run either.
-        config.triggers = before;
-        return Err(error);
-    }
+    config.change_and_save(|config| triggers::save(&mut config.triggers, trigger))?;
     state.look_for_triggers.notify_one();
     Ok(trigger_views(&config))
 }
@@ -1131,8 +1124,10 @@ fn save_trigger(state: State<AppState>, manager: State<Arc<AgentManager>>, trigg
 #[tauri::command]
 fn delete_trigger(state: State<AppState>, id: String) -> Result<Vec<triggers::TriggerView>, String> {
     let mut config = state.config.lock().unwrap();
-    config.triggers.retain(|trigger| trigger.picked.id != id);
-    config.try_save()?;
+    config.change_and_save(|config| {
+        config.triggers.retain(|trigger| trigger.picked.id != id);
+        Ok(())
+    })?;
     Ok(trigger_views(&config))
 }
 
@@ -1850,9 +1845,11 @@ fn change_providers<T>(app: &AppHandle, change: impl FnOnce(&mut Vec<Provider>) 
         let mut config = state.config.lock().unwrap();
         let mut providers = config.providers.clone();
         change(&mut providers)?;
-        config.preferences.repair(&providers);
-        config.providers.clone_from(&providers);
-        config.try_save()?;
+        config.change_and_save(|config| {
+            config.preferences.repair(&providers);
+            config.providers.clone_from(&providers);
+            Ok(())
+        })?;
         (providers, config.preferences.clone())
     };
     apply_preferences(app, &app.state::<Arc<AgentManager>>(), &preferences);

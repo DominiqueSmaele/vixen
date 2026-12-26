@@ -268,6 +268,10 @@ async fn what_it_spends_counts_towards_the_tasks_limit_and_a_refused_question_op
     assert!(fixture.manager.send_from_user(&main, "More", &[]).unwrap_err().contains("limit"));
     fixture.manager.raise_budget(&main, 1.0).unwrap();
     assert_eq!(fixture.manager.allowance(&side), Some((2.0, 1.0)));
+    // Its process was told what was left before: it starts again, with what there is now.
+    assert_eq!(ask(&fixture, &main, "More?"), side);
+    fixture.wait_until(|| last_start(&fixture.log()).contains("--max-budget-usd 1.00")).await;
+    fixture.wait_for(&side, AgentStatus::Idle).await;
 
     fixture.manager.discard(&side).await.unwrap();
     fixture.manager.update(&main, |saved| saved.agent.budget_usd = Some(0.1)).unwrap();

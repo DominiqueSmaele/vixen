@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { sends, sendWithFrom, sendWithHelp, withSendKey, type Press } from '../sending-logic.ts';
+import { isComposingKey, sends, sendWithFrom, sendWithHelp, withSendKey, type Press } from '../sending-logic.ts';
 
 const enter = (held: Partial<Press> = {}): Press => ({ key: 'Enter', shiftKey: false, metaKey: false, ctrlKey: false, altKey: false, isComposing: false, ...held });
 
@@ -26,4 +26,12 @@ test('hints name the key that sends, and settings without one mean Enter', () =>
     expect(withSendKey('Send ({key})', sendWithFrom(undefined))).toBe('Send (Enter)');
     expect(withSendKey('Send ({key})', sendWithFrom('command_enter'))).toBe('Send (⌘Enter)');
     expect(sendWithHelp('command_enter')).toBe('Enter makes a new line.');
+});
+
+test('the Enter that ends a word in an input method is known in every browser', () => {
+    const press = (held: Partial<Parameters<typeof isComposingKey>[0]>) => isComposingKey({ key: 'Enter', keyCode: 13, isComposing: false, ...held });
+    expect(press({ isComposing: true }), 'as Chrome says it').toBe(true);
+    expect(press({ keyCode: 229 }), 'as WebKit does').toBe(true);
+    expect(press({})).toBe(false);
+    expect(press({ key: 'Dead', keyCode: 229 }), 'an accent’s key').toBe(false);
 });

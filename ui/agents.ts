@@ -113,7 +113,7 @@ type AgentState = {
     newTaskProjectId: string | null;
     transcripts: Record<string, Entry[]>;
     diffComments: Record<string, DiffComment[]>;
-    commentDraft: CommentDraft | null;
+    commentDrafts: Record<string, CommentDraft>;
     planDrafts: Record<string, PlanDraft>;
     attachments: Record<string, Attachments.WaitingAttachment[]>;
     imageUrls: Record<string, string>;
@@ -181,8 +181,8 @@ const agentState: AgentState = {
     transcripts: {},
     /** Comments on an agent's diff, by its id, until sent: {path, line, side, code, text}. */
     diffComments: {},
-    /** The diff line a comment is being written on: {agentId, path, line, side, code}. */
-    commentDraft: null,
+    /** The comment being written on each agent's diff, by its id: {agentId, path, line, side, code, text}. */
+    commentDrafts: {},
     /** The answers being written on plan cards, by their requests, until sent. */
     planDrafts: {},
     /** Images and files pasted, dropped or picked for a composer, by the drafts' keys, until sent. */
@@ -913,6 +913,12 @@ function limitHolds(agent: AgentView): boolean {
     return Agents.heldByLimitUntil(agent, agentState.agents, Settings.parseChoice(defaultsOf(agent).model).provider, undefined, claudeAccounts()) !== null;
 }
 
+/** That a task spent its own limit, with a way to go on. */
+function ownLimitHtml(agent: AgentView, cancel = ''): string {
+    const step = escapeHtml(Agents.formatCost(budgetStep(agent)));
+    return `<div class="status-line attention">${agentIcons.coin} Reached its ${escapeHtml(Agents.formatCost(agent.budget_usd))} spending limit.<button class="link-button" data-action="raise-budget">Allow ${step} more</button>${cancel}</div>`;
+}
+
 function statusLineHtml(agent: AgentView): string {
     if (agentState.removing.has(agent.id)) {
         const what =
@@ -925,13 +931,16 @@ function statusLineHtml(agent: AgentView): string {
     const tools = (agentState.transcripts[agent.id] ?? []).filter((entry) => entry.kind === 'tool').length;
     // What to do with a task that's finished on GitHub comes first.
     const elsewhere = movingTo(agent.id) || (agent.status === 'idle' && !agent.limit_wait && Agents.pullRequestEnding(agent));
-    const limit = elsewhere ? null : limitLine(agent, state.spending?.reached);
+    const ownLimit = Agents.budgetState(withSideSpending(agent))?.reached ?? false;
+    const limit = elsewhere ? null : limitLine(agent, state.spending?.reached, ownLimit);
+    const cancel = agent.limit_wait?.spending ? '<button class="link-button" data-action="cancel-limit-wait" title="Leave it stopped">Cancel</button>' : '';
     if (limit) {
         const anyway = '<button class="link-button" data-action="go-on-over-limit" title="No limit until midnight">Go on today</button>';
         const change = '<button class="link-button" data-action="change-limit">Change limit</button>';
-        const cancel = agent.limit_wait?.spending ? '<button class="link-button" data-action="cancel-limit-wait" title="Leave it stopped">Cancel</button>' : '';
         return `<div class="status-line wraps ${limit.offer ? 'attention' : ''}">${agentIcons.coin} ${escapeHtml(limit.text)}${limit.offer ? anyway + change : ''}${cancel}</div>`;
     }
+    // Held back by the limit for all agents too, which no longer stops it.
+    if (ownLimit && cancel && !elsewhere && !isBusy(agent)) return ownLimitHtml(agent, cancel);
     switch (agent.status) {
         case 'preparing':
             return '<div class="status-line"><span class="spinner"></span> Setting up the worktree…</div>';
@@ -960,10 +969,7 @@ function statusLineHtml(agent: AgentView): string {
         case 'failed':
             return `<div class="status-line error">${agentIcons.alert} The agent stopped with an error.<button class="link-button" data-action="continue">Try again</button></div>`;
         default:
-            if (Agents.budgetState(withSideSpending(agent))?.reached) {
-                const step = budgetStep(agent);
-                return `<div class="status-line attention">${agentIcons.coin} Reached its ${escapeHtml(Agents.formatCost(agent.budget_usd))} spending limit.<button class="link-button" data-action="raise-budget">Allow ${escapeHtml(Agents.formatCost(step))} more</button></div>`;
-            }
+            if (ownLimit) return ownLimitHtml(agent);
             if (movingTo(agent.id)) {
                 return `<div class="status-line"><span class="spinner"></span> Moving to “${escapeHtml(movingTo(agent.id))}”…</div>`;
             }
@@ -2851,8 +2857,8 @@ function commentEditorHtml(text: string): string {
 function strayCommentsHtml(files: FileDiff[], comments: DiffComment[], agent: AgentView): string {
     const where = (comment: DiffComment) => `<span class="diff-stray-line mono">${escapeHtml(comment.path)}, ${escapeHtml(Agents.lineName(comment))}</span>`;
     const stray = comments.flatMap((comment, index) => (Agents.lineInDiff(files, comment) ? [] : [diffCommentHtml(comment, index, where(comment))]));
-    const draft = agentState.commentDraft;
-    if (draft?.agentId === agent.id && draft.text.trim() && !Agents.lineInDiff(files, draft)) stray.push(where(draft) + commentEditorHtml(draft.text));
+    const draft = agentState.commentDrafts[agent.id];
+    if (draft?.text.trim() && !Agents.lineInDiff(files, draft)) stray.push(where(draft) + commentEditorHtml(draft.text));
     if (!stray.length) return '';
     return `
         <div class="diff-stray">
@@ -2861,12 +2867,18 @@ function strayCommentsHtml(files: FileDiff[], comments: DiffComment[], agent: Ag
         </div>`;
 }
 
+/** The comment being written on the open task's diff. */
+function commentDraft(): CommentDraft | null {
+    return agentState.commentDrafts[selectedAgent()?.id ?? ''] ?? null;
+}
+
 /** The comments on one diff line, and the box to write one if it's open there. */
 function lineCommentsHtml(file: FileDiff, line: Line, comments: DiffComment[]): string {
     const spot = Agents.lineSpot(line);
     const here = comments.map((comment, index) => ({ comment, index })).filter(({ comment }) => Agents.commentOn(comment, file.path, spot));
-    const writing = Agents.writingCommentOn(agentState.commentDraft, selectedAgent()?.id, file.path, spot);
-    return here.map(({ comment, index }) => diffCommentHtml(comment, index)).join('') + (writing ? commentEditorHtml(agentState.commentDraft?.text ?? '') : '');
+    const draft = commentDraft();
+    const writing = Agents.writingCommentOn(draft, selectedAgent()?.id, file.path, spot);
+    return here.map(({ comment, index }) => diffCommentHtml(comment, index)).join('') + (writing ? commentEditorHtml(draft?.text ?? '') : '');
 }
 
 /** The + on a diff line's number, which opens the box to comment on it. */
@@ -2899,8 +2911,7 @@ function fileDiffHtml(shown: ShownDiff, comments: DiffComment[], sideBySide: boo
 
 /** What a file's header says, once it's folded, of the comments on it still to send. */
 function unsentOn(file: FileDiff, comments: DiffComment[]): string {
-    const draft = agentState.commentDraft;
-    return Viewed.unsentLabel(file, comments, draft?.agentId === selectedAgent()?.id ? draft : null);
+    return Viewed.unsentLabel(file, comments, commentDraft());
 }
 
 /** Say on a file's header that the comment being written on it came or went: typing doesn't draw the changes again. */
@@ -3067,7 +3078,6 @@ async function selectAgent(id: string | null | undefined): Promise<void> {
     keptUnread = null;
     agentState.selectedAgentId = id;
     agentState.view = 'chat';
-    if (agentState.commentDraft?.agentId !== id) agentState.commentDraft = null;
     if (agentState.diffFor !== id) {
         agentState.diff = null;
         agentState.diffFingerprint = null;
@@ -3718,11 +3728,11 @@ async function mergeAgentNow(): Promise<void> {
 
 /** Keep the comment written on a diff line, and close its box. */
 function addDiffComment(agent: AgentView): void {
-    const draft = agentState.commentDraft;
-    if (!draft || draft.agentId !== agent.id) return;
+    const draft = agentState.commentDrafts[agent.id];
+    if (!draft) return;
     const text = draft.text.trim();
     if (text) agentState.diffComments[agent.id] = [...(agentState.diffComments[agent.id] ?? []), { path: draft.path, line: draft.line, side: draft.side, code: draft.code, text }];
-    agentState.commentDraft = null;
+    delete agentState.commentDrafts[agent.id];
     renderDiff();
 }
 
@@ -3740,10 +3750,23 @@ function sendDiffComments(agent: AgentView): Promise<void> {
 }
 
 /** Open the new-task composer with an agent's task, to change and start again. */
-function runAgain(agent: AgentView): void {
+async function runAgain(agent: AgentView): Promise<void> {
     const draft = Agents.rerunDraft(agent, agentState.transcripts[agent.id]);
+    const key = `new:${draft.projectId}`;
+    if (Agents.losesDraft(agentState.drafts[key], agentState.attachments[key], draft.text)) {
+        const result = await showDialog({
+            title: 'Replace the task you’re writing?',
+            body: '<p class="dialog-text">You have a new task for this project that you haven’t started. Running this one again replaces its text and files.</p>',
+            actions: [
+                { label: 'Cancel', value: null },
+                { label: 'Replace', value: 'replace', className: 'button-danger' },
+            ],
+        });
+        if (!result) return;
+    }
     agentState.newTaskProjectId = draft.projectId;
-    agentState.drafts[`new:${draft.projectId}`] = draft.text;
+    agentState.drafts[key] = draft.text;
+    delete agentState.attachments[key];
     agentState.modelChoice = draft.choice ? Settings.choiceValue(draft.choice) : null;
     agentState.effortChoice = draft.effort;
     agentState.permissionChoice = draft.permission;
@@ -4048,7 +4071,7 @@ function handleAction(action: string, agent: AgentView | null): void {
             editProjectEnv(agent?.project_id ?? newTaskProject()?.id).catch(() => {});
             break;
         case 'run-again':
-            if (agent) runAgain(agent);
+            if (agent) void runAgain(agent);
             break;
         case 'fork':
             if (agent) forkAgent(agent, null).catch(() => {});
@@ -4084,7 +4107,7 @@ function handleAction(action: string, agent: AgentView | null): void {
             if (agent) addDiffComment(agent);
             break;
         case 'cancel-comment':
-            agentState.commentDraft = null;
+            if (agent) delete agentState.commentDrafts[agent.id];
             renderDiff();
             break;
         case 'send-comments':
@@ -4362,8 +4385,8 @@ function bindAgentEvents(): void {
         if (target.dataset.commentLine && agent) {
             const { commentPath: path = '', commentSide: side, commentCode: code = '' } = target.dataset;
             // Text already written for another line of this diff moves along rather than being lost.
-            const text = agentState.commentDraft?.agentId === agent.id ? agentState.commentDraft.text : '';
-            agentState.commentDraft = { agentId: agent.id, path, line: Number(target.dataset.commentLine), side: side === 'old' ? 'old' : 'new', code, text };
+            const text = agentState.commentDrafts[agent.id]?.text ?? '';
+            agentState.commentDrafts[agent.id] = { agentId: agent.id, path, line: Number(target.dataset.commentLine), side: side === 'old' ? 'old' : 'new', code, text };
             renderDiff({ focusComment: true });
             return;
         }
@@ -4491,7 +4514,7 @@ function bindAgentEvents(): void {
             return;
         }
         if (target.id === 'comment-input') {
-            const draft = agentState.commentDraft;
+            const draft = commentDraft();
             if (!draft) return;
             const hadText = !!draft.text.trim();
             draft.text = target.value;

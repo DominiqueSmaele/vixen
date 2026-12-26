@@ -218,6 +218,15 @@ pub struct Pane {
     version: watch::Sender<u64>,
 }
 
+/// Close the windows the page in tab `target` opened.
+pub(super) async fn close_opened(connection: &Connection, target: &str) {
+    if let Ok(all) = connection.call(None, "Target.getTargets", json!({})).await {
+        for opened in all["targetInfos"].as_array().into_iter().flatten().filter(|opened| opened["openerId"] == target) {
+            let _ = connection.call(None, "Target.closeTarget", json!({ "targetId": opened["targetId"] })).await;
+        }
+    }
+}
+
 impl Pane {
     pub(super) fn new(connection: Arc<Connection>, session: String, target: String) -> Arc<Self> {
         Arc::new(Self {
@@ -344,11 +353,7 @@ impl Pane {
     fn follow(self: &Arc<Self>, url: String) {
         let pane = self.clone();
         tokio::spawn(async move {
-            if let Ok(all) = pane.connection.call(None, "Target.getTargets", json!({})).await {
-                for target in all["targetInfos"].as_array().into_iter().flatten().filter(|target| target["openerId"] == pane.target.as_str()) {
-                    let _ = pane.connection.call(None, "Target.closeTarget", json!({ "targetId": target["targetId"] })).await;
-                }
-            }
+            close_opened(&pane.connection, &pane.target).await;
             if url.starts_with("http://") || url.starts_with("https://") {
                 let _ = pane.call("Page.navigate", json!({ "url": url })).await;
             }

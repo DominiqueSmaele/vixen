@@ -254,6 +254,9 @@ async fn real_browser_lets_the_user_answer_a_pages_dialogs_and_opens_new_windows
 
     // The agent's own tab is another one, and still accepts dialogs by itself.
     let agents = browser.tab("agent-1").await.unwrap();
+    let outline = agents.open(&format!("{base}/links")).await.unwrap();
+    let outline = agents.click(&reference(&outline, "Account")).await.unwrap();
+    assert!(outline.contains("opened a new window") && outline.contains("Signed out"), "{outline}");
     assert!(agents.open(&format!("{base}/alert")).await.unwrap().contains("After the alert"));
     assert!(tab.look(0, 0).await.unwrap().url.ends_with("/account"));
     browser.stop().await;

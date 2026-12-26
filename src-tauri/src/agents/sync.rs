@@ -146,7 +146,7 @@ impl AgentManager {
     /// Put the agent's work on top of its base branch's latest commit. Refuses, changing
     /// nothing, when they conflict: then the agent can be asked to do it and resolve them.
     pub async fn update_from_base(&self, id: &str) -> Result<String, String> {
-        let _updating = self.start_git_work(id, super::UPDATING).await?;
+        let updating = self.start_git_work(id, super::UPDATING).await?;
         let agent = self.agent(id)?;
         match agent.role {
             Role::Reviewer => return Err("A reviewer works in its author's worktree. Update the author instead.".into()),
@@ -157,6 +157,9 @@ impl AgentManager {
             }
             _ => {}
         }
+        // Rebased first, a discarded task's commits would come along as new ones.
+        self.settle_before_finishing(&agent).await?;
+        let agent = self.agent(id)?;
         let (worktree, branch, base, existing) = (agent.worktree.clone(), agent.branch.clone(), agent.base_branch.clone(), agent.existing_branch);
         let outcome = tokio::task::spawn_blocking(move || -> Result<Result<(String, Option<String>), String>, String> {
             // A worktree off its branch isn't a conflict to resolve: that's said as it is.
@@ -193,11 +196,16 @@ impl AgentManager {
             }
             saved.agent.behind = 0;
             saved.agent.base_files.clear();
+            // The check passed without what came from the base branch.
+            saved.agent.check.edited |= saved.agent.merge_when_ready.on;
             saved.transcript.push(Entry::Notice { text: text.clone(), is_error: false })
         })?;
         self.emit_entry(id, index);
         self.emit_agent(id);
         self.measure(id).await?;
+        // What was pushed to its pull request isn't what it has now: merging when ready goes on from here.
+        drop(updating);
+        self.advance_soon(id);
         Ok(text)
     }
 }

@@ -182,6 +182,7 @@ impl AgentManager {
             files: Vec::new(),
             existing: None,
             reads_issue: super::tickets::Reading::default(),
+            issue: None,
         };
         let role = if reviewer { Role::Reviewer } else { Role::Worker };
         self.create_agent(&lead.project_id, task, picks, Some(&lead), role, true)
@@ -326,6 +327,7 @@ impl AgentManager {
             merged: false,
             closes: None,
             reads_issue: super::tickets::Reading::default(),
+            issue: None,
             check: super::check::CheckState::default(),
             merge_when_ready: super::auto_merge::MergeWhenReady::default(),
             stacked_on: None,
@@ -502,6 +504,11 @@ impl AgentManager {
             // Busy, on hold, changed with git, or stopped at a limit: it hears of them when that's over, unless it looks itself first.
             return;
         }
+        // It spent its own limit: it hears of them once the user allows it more.
+        let spent = || self.allowance(parent).is_some_and(|(budget, spent)| spent >= budget);
+        if spent() {
+            return;
+        }
         // Each is claimed as it's looked at: of two that look at once, one tells the lead.
         let claim = |child: &Agent| self.change(&child.id, true, |saved| std::mem::take(&mut saved.agent.unreported)).unwrap_or(false);
         let finished: Vec<Agent> = self.children(parent).into_iter().filter(|child| child.unreported && claim(child)).collect();
@@ -510,8 +517,11 @@ impl AgentManager {
         }
         let reports: Vec<String> = finished.iter().map(|child| self.report(child)).collect();
         let Some(this) = self.this.upgrade() else { return };
-        // Put on hold just now, or a git step began: it hears of them once that's over.
-        if this.send_message(parent, &reports.join("\n\n---\n\n"), super::attachments::Along::default(), Sender::ByItself).is_err_and(|error| super::waits_for_vixen(&error)) {
+        // Put on hold just now, a git step began, or it spent its limit: it hears of them once that's over.
+        if this
+            .send_message(parent, &reports.join("\n\n---\n\n"), super::attachments::Along::default(), Sender::ByItself)
+            .is_err_and(|error| super::waits_for_vixen(&error) || spent())
+        {
             for child in &finished {
                 let _ = self.change(&child.id, true, |saved| saved.agent.unreported = true);
             }

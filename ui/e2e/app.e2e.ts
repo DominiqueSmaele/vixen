@@ -7382,3 +7382,150 @@ test('templates are added, renamed and changed in Settings, and a name that is t
     await page.waitFor(`!document.querySelector('[data-edit-template="Release"]')`, 'it to be removed');
     expect(await page.clipped('#settings')).toEqual([]);
 });
+
+test('what is typed in Settings stays while something else in it is changed, and goes once saved or cancelled', async () => {
+    const page = await open({ providers: [provider({ id: 'router', name: 'OpenRouter' })] });
+    const valueOf = (selector: string) => page.eval<string>(`document.querySelector(${JSON.stringify(selector)}).value`);
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="git"]');
+    await page.click('input[name="prefix"]');
+    await page.press('End');
+    await page.type('mine');
+    const typed = await valueOf('input[name="prefix"]');
+    await page.click('[data-dropdown="merge_method"]');
+    await page.waitFor(`document.querySelector('.dropdown.open')`, 'the menu');
+    expect(await valueOf('input[name="prefix"]'), 'after opening a menu').toBe(typed);
+    await page.press('Escape');
+    await page.waitFor(`!document.querySelector('.dropdown.open')`, 'the menu to close');
+    await page.click('[data-toggle-pref="follow_pull_request_template"]');
+    expect(await valueOf('input[name="prefix"]'), 'after a switch').toBe(typed);
+
+    await page.click('[data-section="providers"]');
+    await page.click('[data-provider-open="router"]');
+    await page.click('[data-key-form="router"] input');
+    await page.type('sk-secret');
+    await page.click('[data-provider-field="name"][data-id="router"]');
+    await page.press('End');
+    await page.type(' 2');
+    // Leaving the name saves it; the click that left it still counts.
+    await page.click('[data-key-form="router"] button[type="submit"]');
+    await page.waitFor(`window.vixenFake.callsOf('set_provider_key').length === 1`, 'the key to be saved with the first click');
+    expect(await page.calls('set_provider_key')).toEqual([{ id: 'router', key: 'sk-secret' }]);
+    expect(((await page.calls('save_provider'))[0] as { provider: { name: string } }).provider.name).toBe('OpenRouter 2');
+    await page.waitFor(`document.querySelector('[data-provider="router"] .settings-label').innerText.includes('OpenRouter 2')`, 'the card to show the name');
+    await page.waitFor(`document.querySelector('[data-key-form="router"] input')?.value === ''`, 'the saved key to leave its field');
+});
+
+test('instructions that couldn’t be saved don’t say they were', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    await page.eval(`window.vixenFake.refuse('save_preferences', 'Vixen couldn’t save your settings.')`);
+    await page.click('#settings-instructions');
+    await page.type('Run the tests first.');
+    await page.waitFor(`document.querySelector('.toast.error')`, 'why not');
+    expect(await page.eval<boolean>(`document.querySelector('#instructions-saved').hidden`)).toBe(true);
+    await page.eval(`window.vixenFake.refuse('save_preferences', null)`);
+    await page.type(' Twice.');
+    await page.waitFor(`!document.querySelector('#instructions-saved').hidden`, 'word that it is saved now');
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+});
+
+test('running a task again asks before it replaces the new task being written, with its files', async () => {
+    const page = await open();
+    await page.click('#new-agent-input');
+    await page.type('Something half written');
+    await page.eval(`(() => {
+        const data = new DataTransfer();
+        data.items.add(new File(['x'], 'notes.txt', { type: 'text/plain' }));
+        document.querySelector('#new-agent-input').dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+    })()`);
+    await page.waitFor(`document.querySelector('[data-remove-attachment]')`, 'the file');
+    const runAgain = async () => {
+        await openTask(page, 'ready');
+        await page.click('[data-action="run-again"]');
+        await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the question');
+    };
+    await runAgain();
+    await page.clickText('#dialog-actions button', 'Cancel');
+    await page.click('[data-action="new-task"]');
+    await page.waitFor(`document.querySelector('#new-agent-input')?.value === 'Something half written'`, 'the draft, untouched');
+    expect(await page.visible('[data-remove-attachment]')).toBe(true);
+    await runAgain();
+    await page.clickText('#dialog-actions button', 'Replace');
+    await page.waitFor(`document.querySelector('#new-agent-input')`, 'the composer');
+    expect(await page.eval<string>(`document.querySelector('#new-agent-input').value`)).not.toContain('half written');
+    expect(await page.eval<boolean>(`!!document.querySelector('[data-remove-attachment]')`), 'the file went too').toBe(false);
+});
+
+test('the Enter that picks a word in an input method doesn’t send, confirm or choose anything', async () => {
+    const page = await open();
+    const pickWord = (selector: string) =>
+        page.eval(
+            `document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, bubbles: true, cancelable: true }))`,
+        );
+    await openTask(page, 'ready');
+    await page.click('#agent-input');
+    await page.type('にほん');
+    await pickWord('#agent-input');
+    await page.press('k', { meta: true });
+    await page.waitFor(`!document.querySelector('#palette').hidden`, 'the palette');
+    await pickWord('#palette input');
+    expect(await page.eval<boolean>(`document.querySelector('#palette').hidden`), 'nothing chosen').toBe(false);
+    await page.press('Escape');
+    expect(await page.eval<string>(`document.querySelector('#agent-input').value`)).toBe('にほん');
+    expect(await page.calls('send_to_agent')).toEqual([]);
+    await page.click('#agent-input');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the next Enter to send');
+});
+
+test('a Redis key that expired never shows the value of the one open before it', async () => {
+    const page = await open({ browsable: true });
+    await page.click('.nav-item[data-view="services"]');
+    await page.click('[data-browse="redis"]');
+    await page.waitFor(`getComputedStyle(document.querySelector('#browse-drawer')).transform === 'none'`, 'the drawer to slide in');
+    await page.click('[data-place="3"]');
+    await page.waitFor(`document.querySelector('#browse-items')?.innerText.includes('session:abc')`, 'the keys');
+    await page.click(`[data-item="${btoa('session:abc')}"]`);
+    await page.waitFor(`document.querySelector('#browse-view .browse-text')`, 'the value');
+    await page.eval(`window.vixenFake.refuse('redis_value', 'That key is gone: it may have expired. Refresh the list.')`);
+    await page.click(`[data-item="${btoa('user:1')}"]`);
+    await page.waitFor(`document.querySelector('#browse-view').innerText.includes('couldn’t read this')`, 'word that it can’t be read');
+    expect(await page.text('#browse-view')).not.toContain('cart');
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
+});
+
+test('a comment half written on one task’s diff is still there after a look at another task', async () => {
+    const task = (id: string, title: string) => agent({ id, project_id: 'shop', title, base_commit: 'abc123', changed_files: ['server.js'] });
+    const page = await open({ agents: [task('first', 'Serve the confirmation page'), task('other', 'Tidy the server')] });
+    const write = async (id: string, text: string) => {
+        await openTask(page, id);
+        await page.click('[data-agent-view="changes"]');
+        await page.waitFor(`document.querySelector('.diff-comment-add')`, 'the diff');
+        await page.click('.diff-comment-add');
+        await page.waitFor(`document.activeElement?.id === 'comment-input'`, 'the comment box');
+        await page.type(text);
+    };
+    await write('first', 'Use the port');
+    await write('other', 'Rename this');
+    for (const [id, text] of [
+        ['first', 'Use the port'],
+        ['other', 'Rename this'],
+    ] as const) {
+        await openTask(page, id);
+        await page.click('[data-agent-view="changes"]');
+        await page.waitFor(`document.querySelector('#comment-input')?.value === ${JSON.stringify(text)}`, `the comment on ${id}`);
+    }
+});
+
+test('a task held by the limit for all agents that spent its own too offers more of its own', async () => {
+    const held = agent({ id: 'held', project_id: 'shop', title: 'Work all night', budget_usd: 5, cost_usd: 5.2, limit_wait: { until: 0, whole_plan: false, spending: true } });
+    const page = await open({ agents: [held], transcripts: { held: [] } });
+    await openTask(page, 'held');
+    const line = await page.text('.status-line');
+    expect(line).toContain('Reached its $5.00 spending limit.');
+    expect(line).toContain('Cancel');
+    await page.click('[data-action="raise-budget"]');
+    expect(await page.calls('raise_budget')).toEqual([{ id: 'held', more: 5 }]);
+});

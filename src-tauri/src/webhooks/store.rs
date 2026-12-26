@@ -63,6 +63,13 @@ struct Exchange {
     response_body: String,
 }
 
+/// When a webhook came, for ordering: the instant, as its text also tells the time zone it was
+/// written in, then its place among those of the same millisecond (the number that ends its id).
+fn arrival(webhook: &WebhookSummary) -> (Option<jiff::Timestamp>, u64) {
+    let counter = webhook.id.rsplit_once('-').and_then(|(_, counter)| counter.parse().ok()).unwrap_or(0);
+    (webhook.received_at.parse().ok(), counter)
+}
+
 /// The files each webhook has.
 const FILES: [&str; 3] = ["json", "detail", "body"];
 
@@ -124,7 +131,7 @@ impl WebhookStore {
                 let _ = std::fs::remove_file(&path);
             }
         }
-        webhooks.sort_by(|a, b| b.received_at.cmp(&a.received_at).then_with(|| b.id.cmp(&a.id)));
+        webhooks.sort_by_cached_key(|webhook| std::cmp::Reverse(arrival(webhook)));
         let store = Self { dir, webhooks: Mutex::new(webhooks), counter: AtomicU64::new(0), limit: AtomicUsize::new(limit), max_bytes };
         // Webhooks kept under a higher limit.
         store.prune();
@@ -412,5 +419,33 @@ mod tests {
         store.delete(&first.id);
         assert!(store.list().is_empty());
         assert!(store.detail(&first.id).is_err());
+    }
+
+    #[test]
+    fn webhooks_from_another_time_zone_keep_their_order_when_opened_again() {
+        let dir = std::env::temp_dir().join(format!("vixen-webhooks-zones-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (id, at) in [("1-0", "2026-12-26T14:30:00+01:00"), ("2-0", "2026-12-26T09:00:00-05:00")] {
+            let webhook = WebhookSummary {
+                id: id.into(),
+                received_at: at.into(),
+                target: "project:p".into(),
+                target_label: "Shop".into(),
+                project: "Shop".into(),
+                method: "POST".into(),
+                path: "/".into(),
+                content_type: String::new(),
+                size: 0,
+                status: None,
+                error: None,
+                duration_ms: 0,
+                replay_of: None,
+            };
+            std::fs::write(dir.join(format!("{id}.json")), serde_json::to_string(&webhook).unwrap()).unwrap();
+        }
+        let ids: Vec<String> = WebhookStore::open(dir.clone(), 1, usize::MAX).list().into_iter().map(|webhook| webhook.id).collect();
+        assert_eq!(ids, ["2-0"], "the one that came last is kept");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

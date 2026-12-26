@@ -79,9 +79,13 @@ pub enum Item {
     User {
         text: String,
     },
-    /// `raw` is the message in `api`'s own format, replayed unchanged to that API.
+    /// `raw` is the message in `api`'s own format, replayed unchanged to the provider it's from.
     Assistant {
         api: Api,
+        /// The address of the provider that sent it: another that speaks the same format may refuse
+        /// what's signed for this one. None in conversations saved before Vixen noted it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
         raw: Value,
         text: String,
         calls: Vec<Call>,
@@ -611,7 +615,7 @@ impl Engine {
                 None => return self.stopped(started, inbox, queued),
             };
             make_ids_unique(self.setup.endpoint.api, &mut reply.raw, &mut reply.calls, &self.history);
-            self.record(Item::Assistant { api: self.setup.endpoint.api, raw: reply.raw.clone(), text: reply.text.clone(), calls: reply.calls.clone() });
+            self.record(self.said(&reply));
             if let Some(thought) = wire::thinking(self.setup.endpoint.api, &reply.raw) {
                 (self.emit)(Event::Thinking(thought));
             }
@@ -975,7 +979,7 @@ impl Engine {
             cost += reply.cost.unwrap_or(0.0);
             (self.emit)(Event::Spent(reply.cost.unwrap_or(0.0)));
             make_ids_unique(self.setup.endpoint.api, &mut reply.raw, &mut reply.calls, &history);
-            history.push(Item::Assistant { api: self.setup.endpoint.api, raw: reply.raw.clone(), text: reply.text.clone(), calls: reply.calls.clone() });
+            history.push(self.said(&reply));
             match reply.stop {
                 Stop::Pause => continue,
                 _ if reply.calls.is_empty() => {
@@ -985,7 +989,7 @@ impl Engine {
                 }
                 _ => {}
             }
-            let mut outputs = Vec::new();
+            let (mut outputs, mut images) = (Vec::new(), Vec::new());
             for inner in &reply.calls {
                 let ruling = (self.setup.rules)().decide(&inner.name, &inner.input, &self.setup.root);
                 let outcome = if let Some(rules::Ruling::Deny(rule)) = ruling {
@@ -995,9 +999,11 @@ impl Engine {
                 } else {
                     tools::fail(format!("{} isn't available to a subagent: it can only read, search and look things up.", inner.name))
                 };
+                images.extend(outcome.image);
                 outputs.push(ToolOutput { id: inner.id.clone(), name: inner.name.clone(), output: outcome.output, is_error: outcome.is_error });
             }
             history.push(Item::Results { outputs });
+            history.extend(images.into_iter().map(|attachment| Item::Image { attachment }));
         }
         (tools::fail("The subagent didn't finish."), spent, cost)
     }
@@ -1158,6 +1164,13 @@ impl Engine {
             self.record(Item::Image { attachment });
         }
         self.record(Item::User { text: message.text });
+    }
+
+    /// A reply as the conversation keeps it. One whose calls were written as text has no message to
+    /// replay: to a provider, its calls' results would answer nothing.
+    fn said(&self, reply: &Reply) -> Item {
+        let raw = if text_tools::wrote_calls(&reply.calls) { Value::Null } else { reply.raw.clone() };
+        Item::Assistant { api: self.setup.endpoint.api, from: Some(self.setup.endpoint.url.clone()), raw, text: reply.text.clone(), calls: reply.calls.clone() }
     }
 
     /// The tools' answers, then the screenshots they took, which models only take from the user's side.
@@ -1340,6 +1353,10 @@ fn mended(saved: Vec<Item>) -> Vec<Item> {
             history.push(Item::Results { outputs: cut_off(&mut open) });
         }
         if let Item::Assistant { api, raw, calls, .. } = &mut item {
+            // Kept by older versions of Vixen, without the calls in it.
+            if text_tools::wrote_calls(calls) {
+                *raw = Value::Null;
+            }
             let ids: Vec<String> = calls.iter().map(|call| call.id.clone()).collect();
             make_ids_unique(*api, raw, calls, &history);
             open = ids.into_iter().zip(calls.iter().cloned()).collect();
@@ -1472,6 +1489,7 @@ mod tests {
     fn a_saved_conversation_gets_an_answer_for_every_call_and_no_id_twice() {
         let call = |id: &str| Call { id: id.into(), name: "Read".into(), input: serde_json::json!({}) };
         let reply = |ids: &[&str]| Item::Assistant {
+            from: None,
             api: Api::OpenAi,
             raw: serde_json::json!({ "role": "assistant", "tool_calls": ids.iter().map(|id| serde_json::json!({ "id": id })).collect::<Vec<_>>() }),
             text: String::new(),
@@ -1510,6 +1528,7 @@ mod tests {
         let history = vec![
             Item::User { text: "hi".into() },
             Item::Assistant {
+                from: None,
                 api: Api::Google,
                 raw: serde_json::json!({"parts": []}),
                 text: "yo".into(),
@@ -1544,6 +1563,7 @@ mod tests {
         let mut history = vec![Item::User { text: "Build the importer".into() }];
         for i in 0..400 {
             history.push(Item::Assistant {
+                from: None,
                 api: Api::OpenAi,
                 raw: Value::Null,
                 text: format!("Step {i}"),

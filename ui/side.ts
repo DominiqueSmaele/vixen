@@ -355,7 +355,7 @@ function permissionHtml(entry: Extract<Entry, { kind: 'permission' }>): string {
 function drawStatus(task: AgentView, side: AgentView | null): void {
     const line = $('#side-status');
     const limitReached = Agents.budgetState(withSideSpending(task))?.reached ?? false;
-    const limit = limitLine(side ?? task, state.spending?.reached);
+    const limit = limitLine(side ?? task, state.spending?.reached, limitReached);
     const stop = side ? '<button type="button" class="link-button" data-side="stop">Stop</button>' : '';
     let html = '';
     switch (Side.sideStanding(side, sideState.asking.has(task.id), limitReached || !!limit)) {

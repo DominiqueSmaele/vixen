@@ -869,19 +869,19 @@ function showBrowserStatus(status: BrowserStatus): void {
 
 async function saveLinearKey(key: string): Promise<void> {
     loaded().linear_key_hint = await call<string>('set_linear_key', { key });
-    renderSettings();
+    redrawSettings();
     if (key) toast('Key saved in the Keychain');
 }
 
 async function saveSentryToken(token: string): Promise<void> {
     loaded().sentry_token_hint = await call<string>('set_sentry_token', { token });
-    renderSettings();
+    redrawSettings();
     if (token) toast('Token saved in the Keychain');
 }
 
 async function saveSearchKey(service: string, key: string): Promise<void> {
     loaded().search_services = await call<SearchService[]>('set_search_key', { service, key });
-    renderSettings();
+    redrawSettings();
     if (key) toast('Key saved in the Keychain');
 }
 
@@ -1008,7 +1008,7 @@ function phoneRowsHtml(view: SettingsView): string {
 
 async function savePhoneAddress(service: string, address: string, token: string): Promise<void> {
     loaded().phone = await call<PhoneView>('set_phone_address', { service, address, token });
-    renderSettings();
+    redrawSettings();
     if (address) toast('Saved in the Keychain');
 }
 
@@ -1017,7 +1017,7 @@ async function testPhone(): Promise<void> {
     if (phoneTesting) return;
     const service = loaded().preferences.phone;
     phoneTesting = true;
-    renderSettings();
+    redrawSettings();
     try {
         loaded().phone = await invoke<PhoneView>('test_phone');
         toast('Sent. Check your phone.');
@@ -1026,7 +1026,7 @@ async function testPhone(): Promise<void> {
     } finally {
         phoneTesting = false;
     }
-    renderSettings();
+    redrawSettings();
 }
 
 /** How many caught mails or webhooks to keep; also placed in Settings > Webhooks by webhooks.ts. */
@@ -1044,9 +1044,9 @@ function keptRowHtml(what: Settings.Caught): string {
 /** Save how many caught mails or webhooks to keep, first asking when that deletes any. */
 async function pickKept(what: Settings.Caught, keep: string): Promise<void> {
     const key = what === 'mails' ? 'mails_kept' : 'webhooks_kept';
-    if (settingsState.askingKept || loaded().preferences[key] === keep) return renderSettings();
+    if (settingsState.askingKept || loaded().preferences[key] === keep) return redrawSettings();
     settingsState.askingKept = true;
-    renderSettings();
+    redrawSettings();
     try {
         const count = await call<number>('caught_past_limit', { what, keep: Number(keep) });
         if (count > 0) {
@@ -1166,7 +1166,8 @@ function pickRelaySecurity(security: string): void {
     form.querySelectorAll<HTMLElement>('[data-relay-security]').forEach((button) => button.classList.toggle('active', button.dataset.relaySecurity === security));
 }
 
-async function saveRelay(form: HTMLFormElement): Promise<void> {
+/** Save the outgoing server. False when its port can't be one, which stays in the field to correct. */
+async function saveRelay(form: HTMLFormElement): Promise<boolean> {
     const field = (name: string) => {
         const input = form.elements.namedItem(name);
         return input instanceof HTMLInputElement ? input.value.trim() : '';
@@ -1175,7 +1176,7 @@ async function saveRelay(form: HTMLFormElement): Promise<void> {
     const port = Settings.parseRelayPort(field('port'), field('security'));
     if (port === null) {
         toast('Use a port between 1 and 65535, or leave it empty for the usual one.', 'error');
-        return;
+        return false;
     }
     const relay = {
         host: field('host'),
@@ -1198,6 +1199,7 @@ async function saveRelay(form: HTMLFormElement): Promise<void> {
         input.placeholder = view.relay_password ? 'Saved in the Keychain' : '';
     }
     toast(relay.host ? 'Saved the outgoing server.' : 'Removed the outgoing server.');
+    return true;
 }
 
 function storageSectionHtml(view: SettingsView): string {
@@ -1295,7 +1297,7 @@ async function pickDeleteArchivedAfter(after: string): Promise<void> {
 /** Say what deleting archived tasks after `after` days deletes now, and ask whether to. */
 async function agreesToDelete(after: string): Promise<boolean> {
     settingsState.askingAge = true;
-    renderSettings();
+    redrawSettings();
     try {
         const { title, text } = Settings.deleteArchivedQuestion(await call<CleanUpPreview>('clean_up_preview', { days: Number(after) }), after);
         const result = await showDialog({
@@ -1312,7 +1314,7 @@ async function agreesToDelete(after: string): Promise<boolean> {
         return false;
     } finally {
         settingsState.askingAge = false;
-        renderSettings();
+        redrawSettings();
     }
 }
 
@@ -1323,7 +1325,7 @@ async function lookThroughArchive(): Promise<void> {
     // Another age was picked meanwhile: its own look shows.
     if (after !== (settingsState.view?.preferences.delete_archived_after ?? '')) return;
     settingsState.cleanUpPreview = preview;
-    if (settingsState.section === 'storage') renderSettings();
+    if (settingsState.section === 'storage') redrawSettings();
 }
 
 /** What Storage shows changes while agents work, so it's looked up each time it opens. */
@@ -1336,12 +1338,12 @@ function refreshStorage(): void {
 async function measureTasks(): Promise<void> {
     if (settingsState.measuring) return;
     settingsState.measuring = true;
-    if (settingsState.section === 'storage') renderSettings();
+    if (settingsState.section === 'storage') redrawSettings();
     try {
         settingsState.sizes = await call<TaskSize[]>('task_sizes');
     } finally {
         settingsState.measuring = false;
-        if (settingsState.section === 'storage') renderSettings();
+        if (settingsState.section === 'storage') redrawSettings();
     }
 }
 
@@ -1379,13 +1381,13 @@ async function cleanUpArchived(): Promise<void> {
     });
     if (!result) return;
     settingsState.cleaningUp = true;
-    renderSettings();
+    redrawSettings();
     try {
         const done = await call<CleanUp>('clean_up_archived', { days });
         toast(done.warning ?? Settings.cleanedUpText(done.removed), done.warning ? 'error' : 'success');
     } finally {
         settingsState.cleaningUp = false;
-        renderSettings();
+        redrawSettings();
         refreshStorage();
     }
 }
@@ -1704,7 +1706,7 @@ function restoreTyped(content: Element): void {
     }
 }
 
-/** Draw Settings anew for something that happened meanwhile: what's typed and not saved stays, and so does the caret. */
+/** Draw Settings anew, for a change made in it or something that happened meanwhile: what's typed and not saved stays, and so does the caret. */
 function redrawSettings(): void {
     const content = $('#settings-content');
     const focused = document.activeElement;
@@ -1719,6 +1721,7 @@ function redrawSettings(): void {
     if (field && caret !== null) field.setSelectionRange(caret, caret);
 }
 
+/** Draw Settings afresh, without what's typed in it: `redrawSettings` keeps that. */
 function renderSettings() {
     const view = settingsState.view;
     const root = need('#settings');
@@ -1835,14 +1838,14 @@ async function savePreferences(preferences: Preferences): Promise<void> {
     const previous = loaded().preferences;
     loaded().preferences = preferences;
     applyLook(preferences);
-    renderSettings();
+    redrawSettings();
     try {
         await call('save_preferences', { preferences });
         announceProviders();
     } catch {
         loaded().preferences = previous;
         applyLook(previous);
-        renderSettings();
+        redrawSettings();
     }
 }
 
@@ -1863,12 +1866,12 @@ function saveCodeFontSoon(font: string): void {
 
 async function setOpenAtLogin(enabled: boolean): Promise<void> {
     loaded().open_at_login = enabled;
-    renderSettings();
+    redrawSettings();
     try {
         await call('set_open_at_login', { enabled });
     } catch {
         loaded().open_at_login = !enabled;
-        renderSettings();
+        redrawSettings();
     }
 }
 
@@ -1877,13 +1880,13 @@ async function setCodingAgents(enabled: boolean): Promise<void> {
     const view = loaded();
     const previous = view.preferences;
     view.preferences = Settings.withPreference(previous, 'coding_agents_mcp', enabled);
-    renderSettings();
+    redrawSettings();
     try {
         view.coding_agents = await call<ClientStatus[]>('set_coding_agents_mcp', { enabled });
     } catch {
         view.preferences = previous;
     }
-    renderSettings();
+    redrawSettings();
 }
 
 /** Save one of the text fields once typing pauses, then show its `hint`. */
@@ -1892,7 +1895,14 @@ function saveTextSoon(key: 'instructions' | 'writing_instructions', text: string
     loaded().preferences = Settings.withPreference(loaded().preferences, key, text);
     clearTimeout(settingsState.instructionsTimer);
     settingsState.instructionsTimer = window.setTimeout(async () => {
-        await call('save_preferences', { preferences: loaded().preferences }).catch(() => {});
+        // Again: another setting that couldn't be saved meanwhile put back how all were before it.
+        loaded().preferences = Settings.withPreference(loaded().preferences, key, text);
+        const saved = await call('save_preferences', { preferences: loaded().preferences }).then(
+            () => true,
+            () => false,
+        );
+        // A toast said why not.
+        if (!saved) return;
         const hint = $(hintId);
         if (hint) {
             hint.hidden = false;
@@ -1906,32 +1916,35 @@ async function saveBranchPrefix(typed: string): Promise<void> {
     const prefix = typed.trim();
     await call('save_preferences', { preferences: Settings.withPreference(loaded().preferences, 'branch_prefix', prefix) });
     loaded().preferences = Settings.withPreference(loaded().preferences, 'branch_prefix', prefix);
-    renderSettings();
+    redrawSettings();
     toast('Saved. Tasks you have keep their branches.');
 }
 
-/** Save a spending limit of the user's own. What isn't an amount stays in the field, to correct. */
-function saveLimit(key: Limits.LimitKey, typed: string): void {
+/** Save a spending limit of the user's own. False when it isn't an amount, which stays in the field to correct. */
+function saveLimit(key: Limits.LimitKey, typed: string): boolean {
     const amount = Limits.parseAmount(typed);
     if (amount === null) {
         toast(Limits.AMOUNT_PROBLEM, 'error');
-        return;
+        return false;
     }
     settingsState.customLimit = null;
-    if (loaded().preferences[key] === amount) renderSettings();
+    if (loaded().preferences[key] === amount) redrawSettings();
     else void savePreference(key, amount);
+    return true;
 }
 
-async function applySmtpPort(): Promise<void> {
+/** Catch mail on the port typed. False when it can't be one, which stays in the field to correct. */
+async function applySmtpPort(): Promise<boolean> {
     const port = Settings.parsePort($<HTMLInputElement>('#smtp-port')?.value);
     if (port == null) {
         toast(Settings.PORT_PROBLEM, 'error');
-        return;
+        return false;
     }
     const status = await call<MailServerStatus>('set_smtp_port', { port });
     state.smtp = status;
     renderSmtp();
     toast(status.running ? `Catching mail on port ${status.port}` : (status.error ?? `Port ${status.port} isn't available.`), status.running ? 'success' : 'error');
+    return true;
 }
 
 function findProvider(id: string | undefined): Provider | undefined {
@@ -1952,7 +1965,7 @@ async function addProvider(kind: string): Promise<void> {
     const added = result.providers.at(-1);
     settingsState.openProvider = added?.id ?? null;
     settingsState.entering.provider = settingsState.openProvider;
-    renderSettings();
+    redrawSettings();
     if (!added) return;
     const keyField = document.querySelector<HTMLInputElement>(`[data-key-form="${CSS.escape(added.id)}"] input`);
     (keyField ?? document.querySelector<HTMLInputElement>(`[data-provider-field="name"][data-id="${CSS.escape(added.id)}"]`))?.focus();
@@ -1970,7 +1983,7 @@ function changeProvider(id: string, change: Partial<Provider>, redraw: 'all' | '
     if (!current) return;
     const changed = { ...current, ...change };
     loaded().providers = loaded().providers.map((provider) => (provider.id === id ? changed : provider));
-    if (redraw === 'all') renderSettings();
+    if (redraw === 'all') redrawSettings();
     if (redraw === 'models') renderModelList(id);
 
     settingsState.saving = settingsState.saving.then(async () => {
@@ -1996,14 +2009,14 @@ function changeProvider(id: string, change: Partial<Provider>, redraw: 'all' | '
 async function saveProviderKey(id: string, key: string): Promise<void> {
     if (!key.trim()) return;
     takeProviders(await call<ProvidersView>('set_provider_key', { id, key }));
-    renderSettings();
+    redrawSettings();
     toast('Key saved in the Keychain');
     void refreshModels(id, { quiet: true });
 }
 
 async function removeProviderKey(id: string): Promise<void> {
     takeProviders(await call<ProvidersView>('set_provider_key', { id, key: '' }));
-    renderSettings();
+    redrawSettings();
 }
 
 async function refreshModels(id: string, { quiet = false }: { quiet?: boolean } = {}): Promise<void> {
@@ -2022,19 +2035,21 @@ async function refreshModels(id: string, { quiet = false }: { quiet?: boolean } 
     }
 }
 
-function addCustomModel(id: string, modelId: string): void {
+/** Add a model by its id. False when it can't be one, which stays in the field to correct. */
+function addCustomModel(id: string, modelId: string): boolean {
     const provider = findProvider(id);
     const model = modelId.trim();
-    if (!provider || !model) return;
+    if (!provider || !model) return false;
     if (!/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/.test(model)) {
         toast('Model ids use letters, digits and . _ : / @ + -', 'error');
-        return;
+        return false;
     }
     const exists = provider.available.some((candidate) => candidate.id === model);
     changeProvider(id, {
         available: exists ? provider.available : [...provider.available, { id: model, name: '', custom: true }],
         models: Settings.withModel(provider.models, model, true),
     });
+    return true;
 }
 
 async function removeProvider(id: string): Promise<void> {
@@ -2051,7 +2066,7 @@ async function removeProvider(id: string): Promise<void> {
     if (!result) return;
     takeProviders(await call<ProvidersView>('remove_provider', { id }));
     if (settingsState.openProvider === id) settingsState.openProvider = null;
-    renderSettings();
+    redrawSettings();
 }
 
 // ---- Events -----------------------------------------------------------------------
@@ -2059,12 +2074,32 @@ async function removeProvider(id: string): Promise<void> {
 function closeMenu(): boolean {
     if (!settingsState.openMenu) return false;
     settingsState.openMenu = null;
-    renderSettings();
+    redrawSettings();
     return true;
+}
+
+let pointerDown = false;
+
+/**
+ * Run `draw` at once, or after the click under way: leaving a field by pressing a button changes
+ * the field first, and a button drawn anew before it's let go gets no click.
+ */
+function afterClick(draw: () => void): void {
+    if (!pointerDown) return draw();
+    const done = () => {
+        window.removeEventListener('pointerup', done, true);
+        window.removeEventListener('pointercancel', done, true);
+        // The click itself comes right after the pointer is up.
+        setTimeout(draw);
+    };
+    window.addEventListener('pointerup', done, true);
+    window.addEventListener('pointercancel', done, true);
 }
 
 function bindSettingsEvents() {
     const root = need('#settings');
+    window.addEventListener('pointerdown', () => (pointerDown = true), true);
+    for (const up of ['pointerup', 'pointercancel']) window.addEventListener(up, () => (pointerDown = false), true);
     bindSettingsSearch();
 
     root.addEventListener('click', (event) => {
@@ -2100,7 +2135,7 @@ function bindSettingsEvents() {
                 settingsState.openProvider = settingsState.openProvider === id ? null : id;
                 settingsState.entering.provider = settingsState.openProvider;
                 settingsState.openMenu = null;
-                renderSettings();
+                redrawSettings();
                 if (settingsState.openProvider === 'claude_code') void refreshSignIns().catch(() => {});
             }
             return;
@@ -2120,7 +2155,7 @@ function bindSettingsEvents() {
         const menu = data.dropdown ?? Object.entries(menus).find(([attribute]) => data[attribute])?.[1];
         if (menu) {
             settingsState.openMenu = settingsState.openMenu === menu ? null : menu;
-            renderSettings();
+            redrawSettings();
             // One at the bottom of the page would open out of sight.
             root.querySelector('.dropdown.open .dropdown-menu')?.scrollIntoView({ block: 'nearest' });
             root.querySelector('.dropdown.open .dropdown-option.selected')?.scrollIntoView({ block: 'nearest' });
@@ -2155,10 +2190,10 @@ function bindSettingsEvents() {
             settingsState.openMenu = null;
             if (Limits.isLimitKey(data.pref) && data.value === Limits.CUSTOM) {
                 settingsState.customLimit = data.pref;
-                renderSettings();
+                redrawSettings();
                 $<HTMLInputElement>('#custom-limit')?.select();
             } else if (data.pref === 'agent_budget' && data.value === Limits.CUSTOM) {
-                renderSettings();
+                redrawSettings();
                 void pickCustomBudget(loaded().preferences.agent_budget);
             } else if (data.pref === 'delete_archived_after') void pickDeleteArchivedAfter(data.value ?? '');
             else if (data.pref === 'mails_kept') void pickKept('mails', data.value ?? '');
@@ -2168,7 +2203,9 @@ function bindSettingsEvents() {
         }
         if (data.cancelLimit !== undefined) {
             settingsState.customLimit = null;
-            renderSettings();
+            // Cancelled, so what was typed goes too.
+            if (button.form) sentForms.add(button.form);
+            redrawSettings();
             return;
         }
         if (Look.isSizeKey(data.size)) {
@@ -2274,7 +2311,7 @@ function bindSettingsEvents() {
         }
         if (data.modelFilter) {
             settingsState.modelFilter[data.modelFilter] = data.value ?? 'all';
-            renderSettings();
+            redrawSettings();
             return;
         }
         if (data.expandGroup) {
@@ -2298,22 +2335,31 @@ function bindSettingsEvents() {
         event.preventDefault();
         const form = event.target;
         if (!(form instanceof HTMLFormElement)) return;
-        sentForms.add(form);
         const field = (name: string) => {
             const input = form.elements.namedItem(name);
             return input instanceof HTMLInputElement ? input.value : '';
         };
         const key = field('key').trim();
-        if (form.id === 'smtp-port-form') applySmtpPort().catch(() => {});
-        if (form.id === 'branch-prefix-form') saveBranchPrefix(field('prefix')).catch(() => {});
-        if (Limits.isLimitKey(form.dataset.limitForm)) saveLimit(form.dataset.limitForm, field('amount'));
-        if (form.id === 'relay-form') saveRelay(form).catch(() => {});
-        if (form.dataset.keyForm) saveProviderKey(form.dataset.keyForm, field('key')).catch(() => {});
-        if (form.dataset.searchKeyForm && key) saveSearchKey(form.dataset.searchKeyForm, key).catch(() => {});
-        if (form.dataset.phoneForm && field('address').trim()) savePhoneAddress(form.dataset.phoneForm, field('address'), field('token')).catch(() => {});
-        if (form.dataset.linearKeyForm !== undefined && key) saveLinearKey(key).catch(() => {});
-        if (form.dataset.sentryTokenForm !== undefined && key) saveSentryToken(key).catch(() => {});
-        if (form.dataset.modelForm) addCustomModel(form.dataset.modelForm, field('model'));
+        // What it couldn't save is still unsaved: it stays in its fields, to correct.
+        const send = (saving: Promise<unknown>) => {
+            sentForms.add(form);
+            saving.then(
+                (saved) => saved === false && sentForms.delete(form),
+                () => sentForms.delete(form),
+            );
+        };
+        if (form.id === 'smtp-port-form') send(applySmtpPort());
+        if (form.id === 'branch-prefix-form') send(saveBranchPrefix(field('prefix')));
+        if (form.id === 'relay-form') send(saveRelay(form));
+        if (form.dataset.keyForm && key) send(saveProviderKey(form.dataset.keyForm, key));
+        if (form.dataset.searchKeyForm && key) send(saveSearchKey(form.dataset.searchKeyForm, key));
+        if (form.dataset.phoneForm && field('address').trim()) send(savePhoneAddress(form.dataset.phoneForm, field('address'), field('token')));
+        if (form.dataset.linearKeyForm !== undefined && key) send(saveLinearKey(key));
+        if (form.dataset.sentryTokenForm !== undefined && key) send(saveSentryToken(key));
+        // These draw Settings again before they answer.
+        sentForms.add(form);
+        if (Limits.isLimitKey(form.dataset.limitForm) && !saveLimit(form.dataset.limitForm, field('amount'))) sentForms.delete(form);
+        if (form.dataset.modelForm && !addCustomModel(form.dataset.modelForm, field('model'))) sentForms.delete(form);
     });
 
     root.addEventListener('input', (event) => {
@@ -2341,7 +2387,9 @@ function bindSettingsEvents() {
                 target.value = provider.name;
                 return;
             }
-            changeProvider(provider.id, field === 'name' ? { name: value } : { base_url: value });
+            target.value = value;
+            changeProvider(provider.id, field === 'name' ? { name: value } : { base_url: value }, 'none');
+            afterClick(redrawSettings);
             return;
         }
         if (target.dataset.events) {
@@ -2460,7 +2508,7 @@ async function initSettings(): Promise<void> {
     bindTriggerDialog();
     settingsState.view = await invoke<SettingsView>('get_settings');
     applyLook(loaded().preferences);
-    renderSettings();
+    redrawSettings();
     announceProviders();
     void waitForClaudePath();
     settingsState.dictationLanguages = await invoke<DictationLanguage[]>('dictation_languages').catch(() => []);
@@ -2477,7 +2525,7 @@ ContextMenu.register('.provider-card[data-provider]', (card) => {
     const toggleOpen = () => {
         settingsState.openProvider = open ? null : provider.id;
         settingsState.entering.provider = settingsState.openProvider;
-        renderSettings();
+        redrawSettings();
     };
     return [
         { label: open ? 'Collapse' : 'Show Settings', run: toggleOpen },

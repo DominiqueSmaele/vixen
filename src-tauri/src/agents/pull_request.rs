@@ -97,7 +97,7 @@ fn read(view: &Value, inline: &Value) -> Vec<News> {
     let head = view["headRefOid"].as_str().unwrap_or_default();
     let mut news = Vec::new();
 
-    for check in view["statusCheckRollup"].as_array().into_iter().flatten() {
+    for check in &pull_request_status::checks_of(view) {
         let name = check_name(check).unwrap_or("A check");
         if pull_request_status::outcome(conclusion(check)) == CheckOutcome::Failed {
             news.push(News { key: check_key(head, name), line: format!("The check “{name}” failed.") });
@@ -246,7 +246,7 @@ impl MergeMethod {
 /// it would touch the worktree's checkout. Only while its head is still `head`, the commit its
 /// checks ran on. True when its commits went in as they are, false when they were squashed or
 /// rebased.
-pub fn merge(launch: &Launch, url: &str, head: &str, method: MergeMethod) -> Result<bool, String> {
+fn merge(launch: &Launch, url: &str, head: &str, method: MergeMethod) -> Result<bool, String> {
     let gh = gh(launch)?;
     let mut refused = String::new();
     for method in method.flags() {
@@ -261,6 +261,22 @@ pub fn merge(launch: &Launch, url: &str, head: &str, method: MergeMethod) -> Res
         }
     }
     Err(refused)
+}
+
+/// What came of asking GitHub to merge a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Merging {
+    /// It's merged; `kept` as `merge` says.
+    Done { kept: bool },
+    /// GitHub took it and merges it later, as with a merge queue, or couldn't say yet.
+    Sent,
+}
+
+/// `merge`, and then whether GitHub says it's merged: `gh` is as content when it only joined a queue.
+pub(super) fn merge_and_look(launch: &Launch, url: &str, head: &str, method: MergeMethod) -> Result<Merging, String> {
+    let kept = merge(launch, url, head, method)?;
+    let merged = state_of(launch, url).is_ok_and(|(state, _)| state == "MERGED");
+    Ok(if merged { Merging::Done { kept } } else { Merging::Sent })
 }
 
 /// What `gh` answers to `args`, as JSON.

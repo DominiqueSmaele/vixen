@@ -912,32 +912,65 @@ fn risky_wherever(lower: &str) -> bool {
 fn git_commands(command: &str) -> Vec<String> {
     let words: Vec<&str> = command.split_whitespace().collect();
     let starts = words.iter().enumerate().filter(|(_, word)| **word == "git" || word.ends_with("/git")).map(|(at, _)| at + 1);
-    starts
-        .map(|mut at| {
-            while let Some(word) = words.get(at).filter(|word| word.starts_with('-')) {
-                // Lowercased already: -C and -c both take a value of their own.
-                at += if matches!(*word, "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--config-env") { 2 } else { 1 };
-            }
-            format!(" git {} ", words.get(at..).unwrap_or_default().join(" "))
-        })
-        .collect()
+    starts.map(|at| format!(" git {} ", words[after_git_options(&words, at)..].join(" "))).collect()
 }
 
-/// The command with every quoted text emptied: '...' and "..." become "".
+/// A git command as a project's rules name it, such as `git push origin` for `git -C . push origin`:
+/// without what's set before it, git's own options and the folder git is in. None for any other.
+pub(super) fn plain_git(command: &str) -> Option<String> {
+    let words: Vec<String> = shell_words(command).into_iter().map(|word| word.text).collect();
+    let at = words.iter().position(|word| word.starts_with('-') || !word.contains('='))?;
+    let program = words.get(at)?;
+    (program == "git" || program.ends_with("/git")).then(|| format!("git {}", words[after_git_options(&words, at + 1)..].join(" ")).trim_end().to_string())
+}
+
+/// Where git's subcommand is among `words`, from `at` on: after options such as `-C folder`.
+fn after_git_options<S: AsRef<str>>(words: &[S], mut at: usize) -> usize {
+    while let Some(word) = words.get(at).map(AsRef::as_ref).filter(|word| word.starts_with('-')) {
+        let takes_value = matches!(word, "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--config-env");
+        at += if takes_value { 2 } else { 1 };
+    }
+    at.min(words.len())
+}
+
+/// Whether a `'` after `text` opens a `$'...'`: `$$` is a variable of its own, and `\$` a plain dollar.
+fn opens_escaped(text: &str) -> bool {
+    let before = text.trim_end_matches('$');
+    let escaped = (before.len() - before.trim_end_matches('\\').len()) % 2;
+    (text.len() - before.len()).saturating_sub(escaped) % 2 == 1
+}
+
+/// The command with every quoted text emptied, '...' and "..." become "", and its comments left
+/// out, as an apostrophe in one opens no quote.
 fn without_quotes(command: &str) -> String {
     let mut text = String::with_capacity(command.len());
-    let mut chars = command.chars();
+    let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\\' => {
                 text.push(c);
                 text.extend(chars.next());
             }
+            '#' if text.chars().next_back().is_none_or(|before| before.is_whitespace() || matches!(before, ';' | '&' | '|' | '(' | ')')) => {
+                while chars.next_if(|inner| *inner != '\n').is_some() {}
+            }
             '\'' | '"' => {
-                // A quote left open takes the rest.
-                let inner: String = chars.by_ref().take_while(|inner| *inner != c).collect();
-                // In double quotes, a command swapped in still runs: it counts.
-                if c == '"' && (inner.contains("$(") || inner.contains('`')) {
+                // A backslash keeps the quote after it from closing the text, but not in plain '...'.
+                let escapes = c == '"' || opens_escaped(&text);
+                let (mut inner, mut closed) = (String::new(), false);
+                while let Some(next) = chars.next() {
+                    if next == c {
+                        closed = true;
+                        break;
+                    }
+                    inner.push(next);
+                    if next == '\\' && escapes {
+                        inner.extend(chars.next());
+                    }
+                }
+                // In double quotes, a command swapped in still runs: it counts. So does all after a
+                // quote that's never closed: the shell reads this another way, as in a heredoc.
+                if !closed || (c == '"' && (inner.contains("$(") || inner.contains('`'))) {
                     text.push(' ');
                     text.push_str(&inner);
                     text.push(' ');
@@ -1305,6 +1338,10 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
         match (pattern.first(), text.first()) {
             (None, None) => true,
             (Some('*'), _) if pattern.get(1) == Some(&'*') => {
+                // At the end it takes everything below, as in `src/**`.
+                if pattern.len() == 2 {
+                    return true;
+                }
                 let rest = if pattern.get(2) == Some(&'/') { &pattern[3..] } else { &pattern[2..] };
                 (0..=text.len()).any(|i| (i == 0 || text[i - 1] == '/') && matches(rest, &text[i..])) || matches(rest, text)
             }
@@ -1322,13 +1359,14 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
 async fn glob(root: &Path, pattern: &str) -> Result<String, String> {
     let output = tokio::process::Command::new("git")
         .args(crate::agents::git::SAFE_SETTINGS)
-        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+        // Ended by a NUL, as git writes names with other letters than ASCII's between quotes otherwise.
+        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
         .current_dir(root)
         .output()
         .await
         .map_err(|e| e.to_string())?;
     let listing = String::from_utf8_lossy(&output.stdout);
-    let found: Vec<&str> = listing.lines().filter(|path| glob_match(pattern, path)).collect();
+    let found: Vec<&str> = listing.split('\0').filter(|path| !path.is_empty() && glob_match(pattern, path)).collect();
     if found.is_empty() {
         return Ok(format!("No files match {pattern}."));
     }
@@ -1367,7 +1405,9 @@ async fn grep_attached(folder: &Path, pattern: &str, file: &Path) -> Result<Stri
 }
 
 async fn found_by_grep(folder: &Path, pattern: &str, args: &[String]) -> Result<String, String> {
-    let output = tokio::process::Command::new("git").args(crate::agents::git::SAFE_SETTINGS).args(args).current_dir(folder).output().await.map_err(|e| e.to_string())?;
+    // Names as they are, also with other letters than ASCII's.
+    let settings = crate::agents::git::SAFE_SETTINGS.into_iter().chain(["-c", "core.quotePath=false"]);
+    let output = tokio::process::Command::new("git").args(settings).args(args).current_dir(folder).output().await.map_err(|e| e.to_string())?;
     match output.status.code() {
         Some(0) => Ok(cut(&String::from_utf8_lossy(&output.stdout))),
         Some(1) => Ok(format!("No matches for {pattern}.")),
@@ -1656,7 +1696,8 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
     Some(decode_entities(value))
 }
 
-fn decode_entities(text: &str) -> String {
+/// `text` with HTML's entities, such as `&amp;` and `&#x3D;`, as the characters they stand for.
+pub(crate) fn decode_entities(text: &str) -> String {
     if !text.contains('&') {
         return text.to_string();
     }
@@ -2280,6 +2321,41 @@ mod tests {
         for safe in ["vendor/bin/pest", "npm test", "git status", "git diff", "ls -la", "cargo build", "php artisan migrate:fresh --seed"] {
             assert!(!is_risky(safe), "{safe}");
         }
+    }
+
+    #[test]
+    fn nothing_hides_the_rest_of_a_command_from_the_risk_check() {
+        for risky in [
+            r#"git commit -m "Fix \"x\" handling" && git push origin main"#,
+            r#"echo "a \"b\" c"; git reset --hard"#,
+            r"echo $'it\'s' && git push; echo 'done'",
+            r"echo $$'a\'; git push; echo 'done'",
+            r"echo \$'a\'; git push; echo 'done'",
+            r"echo $$$'\''; git push; echo 'done'",
+            "npm test # don't stop\ngit push origin main",
+            "cat <<EOF\nit's\nEOF\ngit push origin main",
+        ] {
+            assert!(is_risky(risky), "{risky}");
+        }
+        for safe in [r#"git commit -m "Don't \"git push\" twice""#, r"echo 'a\' && ls", "ls # git push later", "echo a#b"] {
+            assert!(!is_risky(safe), "{safe}");
+        }
+    }
+
+    #[tokio::test]
+    async fn glob_and_grep_give_names_as_they_are_and_everything_below_a_folder() {
+        let root = std::env::temp_dir().join(format!("vixen-glob-names-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        std::process::Command::new("git").args(["init", "--quiet"]).current_dir(&root).status().unwrap();
+        for file in ["café.md", "src/a.rs", "src/deep/b.rs"] {
+            std::fs::write(root.join(file), "needle\n").unwrap();
+        }
+        let found = |pattern: &'static str| glob(&root, pattern);
+        assert_eq!(found("**/*.md").await.unwrap(), "café.md\n");
+        assert_eq!(found("src/**").await.unwrap(), "src/a.rs\nsrc/deep/b.rs\n");
+        assert_eq!(found("**").await.unwrap().lines().count(), 3);
+        assert!(grep(&root, None, "needle", None).await.unwrap().contains("café.md:1:needle"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

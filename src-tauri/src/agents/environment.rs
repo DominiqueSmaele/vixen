@@ -1,6 +1,7 @@
 //! Gives each agent's app its own corner: a port for its dev server, its own database,
 //! cache and session names, and an SMTP username so caught mail can be traced back to it.
-//! Everything goes into the worktree's own `.env`; the main checkout's is never touched.
+//! Everything goes into the worktree's own `.env`; the main checkout's is never touched. Where git
+//! tracks the `.env`, it goes into the environment of what runs in the worktree instead.
 
 use serde::{Deserialize, Serialize};
 use std::net::TcpListener;
@@ -27,6 +28,10 @@ pub struct AgentEnv {
     pub mail_user: Option<String>,
     /// The keys Vixen changed in the worktree's `.env`, as they are now.
     pub changed: Vec<(String, String)>,
+    /// Git tracks the `.env`, so Vixen leaves the file alone, or its values would be committed with
+    /// the task's work: what runs in the worktree gets `changed` as environment variables instead.
+    #[ts(skip)]
+    pub env_in_git: bool,
 }
 
 impl AgentEnv {

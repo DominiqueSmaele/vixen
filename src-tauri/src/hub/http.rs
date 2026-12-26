@@ -62,11 +62,27 @@ where
     H: Fn(Request) -> F + Clone + Send + Sync + 'static,
     F: Future<Output = Response> + Send,
 {
-    serve_limited(listener, MAX_BODY, handler).await;
+    serve_with(listener, MAX_BODY, is_wait, handler).await;
 }
 
-/// `serve`, turning away bodies bigger than `max_body` bytes with a 413.
+/// Whether a request only waits for something to happen. Once its client is gone nobody hears of
+/// it, and what it would have been given is left for the next one that waits.
+fn is_wait(request: &Request) -> bool {
+    request.method == "GET" && request.path.starts_with("/api/") && request.path.ends_with("/wait")
+}
+
+/// `serve`, turning away bodies bigger than `max_body` bytes with a 413, and finishing every
+/// request also when its client is gone.
 pub async fn serve_limited<H, F>(listener: TcpListener, max_body: usize, handler: H)
+where
+    H: Fn(Request) -> F + Clone + Send + Sync + 'static,
+    F: Future<Output = Response> + Send,
+{
+    serve_with(listener, max_body, |_| false, handler).await;
+}
+
+/// `serve_limited`, dropping a request that `ends_with_client` when its client goes away.
+async fn serve_with<H, F>(listener: TcpListener, max_body: usize, ends_with_client: fn(&Request) -> bool, handler: H)
 where
     H: Fn(Request) -> F + Clone + Send + Sync + 'static,
     F: Future<Output = Response> + Send,
@@ -75,12 +91,12 @@ where
         let Ok((stream, _)) = listener.accept().await else { continue };
         let handler = handler.clone();
         tokio::spawn(async move {
-            let _ = connection(stream, max_body, handler).await;
+            let _ = connection(stream, max_body, ends_with_client, handler).await;
         });
     }
 }
 
-async fn connection<H, F>(stream: TcpStream, max_body: usize, handler: H) -> std::io::Result<()>
+async fn connection<H, F>(stream: TcpStream, max_body: usize, ends_with_client: fn(&Request) -> bool, handler: H) -> std::io::Result<()>
 where
     H: Fn(Request) -> F,
     F: Future<Output = Response>,
@@ -98,11 +114,27 @@ where
             }
         };
         let keep_alive = !request.header("connection").is_some_and(|value| value.eq_ignore_ascii_case("close"));
-        let response = handler(request).await;
+        let watched = ends_with_client(&request);
+        let answer = handler(request);
+        let response = if watched {
+            tokio::select! {
+                response = answer => response,
+                () = client_left(&mut reader) => return Ok(()),
+            }
+        } else {
+            answer.await
+        };
         write_response(&mut writer, &response, keep_alive).await?;
         if !keep_alive {
             return Ok(());
         }
+    }
+}
+
+/// Wait until the client closes its side. One that sent its next request already is still there.
+async fn client_left<R: AsyncBufRead + Unpin>(reader: &mut R) {
+    if reader.fill_buf().await.is_ok_and(|more| !more.is_empty()) {
+        std::future::pending::<()>().await;
     }
 }
 

@@ -444,7 +444,7 @@ pub fn links(html: &str) -> Vec<String> {
             Some(q @ ('"' | '\'')) => html[start + 1..].split(q).next().unwrap_or_default().to_string(),
             _ => html[start..].split(|c: char| c.is_whitespace() || c == '>').next().unwrap_or_default().to_string(),
         };
-        let value = value.replace("&amp;", "&");
+        let value = crate::engine::tools::decode_entities(&value);
         if !value.is_empty() && !value.starts_with('#') && !found.contains(&value) {
             found.push(value);
         }

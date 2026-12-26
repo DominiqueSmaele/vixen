@@ -142,7 +142,18 @@ impl AgentManager {
     /// Commit everything and push the agent's branch to origin, without a pull request.
     /// The worktree and the agent stay. Returns a sentence to show.
     pub async fn push(&self, id: &str, message: &str) -> Result<String, String> {
-        let _pushing = self.start_git_work(id, super::PUSHING).await?;
+        let pushing = self.start_git_work(id, super::PUSHING).await?;
+        let pushed = self.push_held(id, message).await;
+        drop(pushing);
+        // Merging when ready takes in what was pushed by hand.
+        if pushed.is_ok() {
+            self.advance_soon(id);
+        }
+        pushed
+    }
+
+    /// `push`, for a caller that marked the task as having its worktree changed already.
+    async fn push_held(&self, id: &str, message: &str) -> Result<String, String> {
         let (agent, project) = self.finishable(id)?;
         match agent.role {
             Role::Reviewer => return Err("A reviewer changes nothing, so there's nothing to push.".into()),

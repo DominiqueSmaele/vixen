@@ -46,13 +46,18 @@ export function reachedLabel({ period, limit_usd }: Reached): string {
 
 /**
  * What a task that isn't at work says about the limit for all agents; null when that has nothing
- * to do with it. `offer` when the user can go on anyway.
+ * to do with it. `offer` when the user can go on anyway. A task that spent its `ownLimit` too
+ * only goes on once that is raised, so then it says that instead.
  */
-export function limitLine(agent: Pick<AgentView, 'status' | 'after' | 'limit_wait'>, reached: Reached | null | undefined): { text: string; offer: boolean } | null {
+export function limitLine(
+    agent: Pick<AgentView, 'status' | 'after' | 'limit_wait'>,
+    reached: Reached | null | undefined,
+    ownLimit = false,
+): { text: string; offer: boolean } | null {
     if (!['queued', 'idle', 'failed'].includes(agent.status)) return null;
     // It waits for another task, or for Claude, first.
     if (agent.status === 'queued' && agent.after) return null;
     if (agent.limit_wait && !agent.limit_wait.spending) return null;
     if (reached) return { text: reachedLabel(reached), offer: true };
-    return agent.limit_wait?.spending ? { text: 'Held by the spending limit. Goes on in a moment.', offer: false } : null;
+    return agent.limit_wait?.spending && !ownLimit ? { text: 'Held by the spending limit. Goes on in a moment.', offer: false } : null;
 }

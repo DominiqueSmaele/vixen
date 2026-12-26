@@ -3,6 +3,7 @@
 //! through MCP.
 
 use super::{Hub, browser, code, requests, tasks, team, worktree};
+use crate::agents::environment::MAIL_USER_PREFIX;
 use crate::engine::side;
 use crate::engine::tools::{Decision, Outcome, Spec, fail, html_to_text, ok};
 use crate::mail::MailSummary;
@@ -258,7 +259,7 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome 
             None => Err("id is required.".to_string()),
         },
         "mail_wait" => mail_wait(hub, agent, input).await,
-        "mail_clear" => Ok(mail_clear(hub, agent, input["all"].as_bool().unwrap_or(false))),
+        "mail_clear" => mail_clear(hub, agent, input["all"].as_bool().unwrap_or(false)),
         "webhook_list" => webhook_list(hub, &looks_at, input),
         "webhook_read" => match text("id") {
             Some(id) => webhook_read(hub, &id),
@@ -329,9 +330,11 @@ fn mail_user(hub: &Hub, agent: &str) -> Option<String> {
 /// The line about what Vixen set in the agent's `.env`, if anything. The webhook address
 /// changes with each tunnel, so only the current one, on its own line, is shown, even for
 /// agents saved while it was still recorded here.
-pub(super) fn set_by_vixen(changed: &[(String, String)]) -> Option<String> {
+pub(super) fn set_by_vixen(changed: &[(String, String)], in_git: bool) -> Option<String> {
     let set: Vec<String> = changed.iter().filter(|(key, _)| key != crate::webhooks::ENV_KEY).map(|(key, value)| format!("{key}={value}")).collect();
-    (!set.is_empty()).then(|| format!("Set in .env by Vixen: {}", set.join(", ")))
+    (!set.is_empty()).then(|| {
+        format!("{}: {}", if in_git { "Given to the app and your commands as environment variables, as git tracks the .env" } else { "Set in .env by Vixen" }, set.join(", "))
+    })
 }
 
 fn environment(hub: &Hub, agent: &str) -> String {
@@ -361,7 +364,7 @@ fn environment(hub: &Hub, agent: &str) -> String {
                     lines.push(format!("Webhooks on this Mac: {local}/<the app's path> reaches the app through Vixen's catcher, without the tunnel"));
                 }
             }
-            lines.extend(set_by_vixen(&env.changed));
+            lines.extend(set_by_vixen(&env.changed, env.env_in_git));
             if super::requests::offered(hub) {
                 lines.push("Runtime context: on; request_list and request_read show what each request to the app did, once its dev server was started with it on".into());
             }
@@ -442,10 +445,13 @@ pub(super) fn mail_read(hub: &Hub, id: &str) -> Result<String, String> {
 }
 
 async fn mail_wait(hub: &Hub, agent: &str, input: &Value) -> Result<String, String> {
-    let user = if input["all"].as_bool().unwrap_or(false) { None } else { mail_user(hub, agent) };
+    let all = input["all"].as_bool().unwrap_or(false);
+    let user = if all { None } else { mail_user(hub, agent) };
+    // Another agent's app sent it, which that agent may be waiting for.
+    let not_its_own = |mail: &MailSummary| !all && user.is_none() && hub.agents().is_some() && mail.smtp_user.as_deref().is_some_and(|user| user.starts_with(MAIL_USER_PREFIX));
     let timeout = input["timeout_seconds"].as_u64().unwrap_or(30).clamp(1, MAX_WAIT);
     let (to, subject) = (input["to"].as_str().map(str::to_string), input["subject"].as_str().map(str::to_string));
-    match hub.wait_for_mail(Duration::from_secs(timeout), |mail| matches(mail, to.as_deref(), subject.as_deref(), user.as_deref())).await {
+    match hub.wait_for_mail(Duration::from_secs(timeout), |mail| !not_its_own(mail) && matches(mail, to.as_deref(), subject.as_deref(), user.as_deref())).await {
         Some(mail) => mail_read(hub, &mail.id),
         None => Err(format!(
             "No matching mail arrived within {}.{}",
@@ -455,13 +461,20 @@ async fn mail_wait(hub: &Hub, agent: &str, input: &Value) -> Result<String, Stri
     }
 }
 
-fn mail_clear(hub: &Hub, agent: &str, all: bool) -> String {
+fn mail_clear(hub: &Hub, agent: &str, all: bool) -> Result<String, String> {
     let user = if all { None } else { mail_user(hub, agent) };
+    if user.is_none() && !all {
+        // Without a name of its own to go by, this would delete the mail of the user and other agents.
+        return Err(
+            "This worktree's app has no mail username of its own, so Vixen can't tell which mail it sent. Nothing was deleted. Wait for mail by its address or subject instead."
+                .into(),
+        );
+    }
     let doomed: Vec<String> = hub.mail.list().into_iter().filter(|mail| matches(mail, None, None, user.as_deref())).map(|mail| mail.id).collect();
     for id in &doomed {
         hub.mail.delete(id);
     }
-    format!("Deleted {} {}.", doomed.len(), if doomed.len() == 1 { "mail" } else { "mails" })
+    Ok(format!("Deleted {} {}.", doomed.len(), if doomed.len() == 1 { "mail" } else { "mails" }))
 }
 
 pub(super) const NO_WEBHOOKS: &str = "Vixen's webhook catcher isn't running.";

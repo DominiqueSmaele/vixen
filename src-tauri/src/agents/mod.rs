@@ -93,8 +93,11 @@ use stream::{Context, Entry, Event, Tokens, Transcript};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
+use total_limit::Unheard;
 
 const STDERR_LINES: usize = 30;
+/// What an agent that failed is told when the user has it try again.
+const TRY_AGAIN: &str = "Your last turn stopped with an error. Try again.";
 const DEV_LOG_LINES: usize = 500;
 /// How long a preview waits for the app to start listening.
 const DEV_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -430,6 +433,10 @@ pub struct Agent {
     #[serde(default)]
     #[ts(skip)]
     pub reads_issue: tickets::Reading,
+    /// The issue a trigger started it for. None for any other task, which reads the first issue its message links to.
+    #[serde(default)]
+    #[ts(skip)]
+    pub issue: Option<String>,
     /// How it fares with its project's check.
     #[serde(default)]
     pub check: check::CheckState,
@@ -525,6 +532,8 @@ pub struct Picks {
     pub existing: Option<existing_branch::Existing>,
     /// How much of an issue the message links to the task reads.
     pub reads_issue: tickets::Reading,
+    /// The issue it starts for, when that isn't the first the message links to.
+    pub issue: Option<String>,
 }
 
 /// The branches a new agent can start from.
@@ -1534,7 +1543,7 @@ impl AgentManager {
 
     /// Start an agent. Workers and reviewers come with the agent that started them.
     fn create_agent(self: &Arc<Self>, project_id: &str, prompt: &str, picks: Picks, parent: Option<&Agent>, role: Role, reports: bool) -> Result<AgentView, String> {
-        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images, files, existing, reads_issue } = picks;
+        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images, files, existing, reads_issue, issue } = picks;
         // Built on another task: its branch, with its work so far committed, is where this one starts.
         let below = match stacked_on.filter(|id| !id.is_empty()) {
             Some(id) if role == Role::Solo || role == Role::Lead => Some(self.stack_base(&id, project_id)?),
@@ -1660,6 +1669,7 @@ impl AgentManager {
             merged: false,
             closes: None,
             reads_issue,
+            issue,
             check: check::CheckState::default(),
             merge_when_ready: auto_merge::MergeWhenReady::default(),
             stacked_on,
@@ -1795,8 +1805,8 @@ impl AgentManager {
     /// issue's title to name the task by. As it was, without a title, when there's no issue
     /// or it can't be read; the conversation says which.
     async fn read_ticket(self: &Arc<Self>, id: &str, prompt: String) -> (String, Option<String>) {
-        let reading = self.with_agent(id, |saved| saved.agent.reads_issue).unwrap_or_default();
-        let Some(link) = tickets::find(&prompt).filter(|_| reading != tickets::Reading::Nothing) else { return (prompt, None) };
+        let (reading, issue) = self.with_agent(id, |saved| (saved.agent.reads_issue, saved.agent.issue.clone())).unwrap_or_default();
+        let Some(link) = tickets::find(issue.as_deref().unwrap_or(&prompt)).filter(|_| reading != tickets::Reading::Nothing) else { return (prompt, None) };
         let slot = self.launch.clone();
         let Ok(launch) = tokio::task::spawn_blocking(move || slot.wait().clone()).await else { return (prompt, None) };
         let linear = self.options.lock().unwrap().linear.clone();
@@ -1821,9 +1831,22 @@ impl AgentManager {
             return;
         }
         let agent = id.to_string();
-        if let Err(error) = self.start_then(id, Box::new(move |manager| manager.give_first_message(&agent, prompt))) {
+        let start = new_token();
+        let (images, files) = self.with_agent(id, |saved| first_attached(&saved.transcript)).unwrap_or_default();
+        let unheard = Unheard { start, text: self.told_for(id, &prompt), images, files };
+        let _ = self.change(id, false, |saved| saved.held_back.unheard = vec![unheard]);
+        let first = move |manager: &Arc<Self>| {
+            manager.heard(&agent, start);
+            manager.give_first_message(&agent, prompt);
+        };
+        if let Err(error) = self.start_then(id, Box::new(first)) {
             self.fail(id, error);
         }
+    }
+
+    /// The agent that started as `start` is given what waited for that.
+    fn heard(&self, id: &str, start: u64) {
+        let _ = self.change(id, false, |saved| saved.held_back.unheard.retain(|unheard| unheard.start != start));
     }
 
     /// Give an agent that just started its first message.
@@ -1998,7 +2021,7 @@ impl AgentManager {
                 pull_request_status::take_fix(saved, problem, ask, text)?;
             }
             saved.agent.limit_wait = None;
-            saved.agent.status = AgentStatus::Working;
+            let before = std::mem::replace(&mut saved.agent.status, AgentStatus::Working);
             saved.agent.error = None;
             saved.agent.unseen = false;
             saved.agent.interrupted = false;
@@ -2006,7 +2029,12 @@ impl AgentManager {
             if by_user {
                 saved.agent.check.failures = 0;
             }
-            let held_back = std::mem::take(&mut saved.held_back);
+            // At work, it may wait for its CLI's update, which gives it these itself. A command goes by itself.
+            let keeps = !matches!(before, AgentStatus::Idle | AgentStatus::Failed) || compact.is_some();
+            let mut held_back = std::mem::take(&mut saved.held_back);
+            if keeps {
+                saved.held_back.unheard = std::mem::take(&mut held_back.unheard);
+            }
             let first = held_back.first.map(|first| (first, first_attached(&saved.transcript)));
             // Its own words have them already when that's what it goes on with.
             let missed = if sender == Sender::WithinTotal { Vec::new() } else { held_back.messages };
@@ -2015,12 +2043,12 @@ impl AgentManager {
             Ok((
                 saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone(), files: files.clone(), typed_by_user: Some(typed_by_user) }),
                 saved.agent.last_message.clone(),
-                first,
+                (held_back.unheard, first),
                 (missed, shown),
             ))
         });
         // Refused after all: nothing in the conversation would lead to what was saved for it.
-        let (index, after, first, (missed, shown)) = started.and_then(|started| started.map_err(String::from)).inspect_err(|_| stored.discard())?;
+        let (index, after, (unheard, first), (missed, shown)) = started.and_then(|started| started.map_err(String::from)).inspect_err(|_| stored.discard())?;
         self.keep_checkpoint(id, index, snapshot, after);
         // One sent while the agent works joins a turn whose model is noted already.
         if matches!(status, AgentStatus::Idle | AgentStatus::Failed) {
@@ -2042,18 +2070,26 @@ impl AgentManager {
         for missed in missed.iter().rev() {
             text = format!("{missed}\n\n---\n\n{text}");
         }
-        let (mut images, mut files) = (images, files);
-        // Held back by the spending limit, its first message goes along now.
-        if let Some((first, attached)) = first {
-            let first = if self.started_by_agent(id) { first } else { self.told_for(id, &first) };
-            text = format!("{first}\n\n{text}");
-            images.splice(0..0, attached.0);
-            files.splice(0..0, attached.1);
-        }
+        let start = new_token();
+        // Held back by the spending limit, its first message goes along now. So does what an agent
+        // that couldn't start never got.
+        let first = first.map(|(first, (images, files))| {
+            let text = if self.started_by_agent(id) { first } else { self.told_for(id, &first) };
+            Unheard { start, text, images, files }
+        });
+        let before: Vec<Unheard> = first.into_iter().chain(unheard).map(|unheard| Unheard { start, ..unheard }).collect();
+        // Until the agent has them, in case it doesn't start. Only having it go on says nothing new.
+        let goes_on = matches!(sender, Sender::Continue | Sender::ContinueAll | Sender::AfterLimit | Sender::Moved) || text == TRY_AGAIN || compact.is_some();
+        let own = (!goes_on).then(|| Unheard { start, text: text.clone(), images: images.clone(), files: files.clone() });
+        let _ = self.change(id, false, |saved| saved.held_back.unheard.extend(before.iter().cloned().chain(own)));
+        text = before.iter().map(|unheard| unheard.text.as_str()).chain([text.as_str()]).collect::<Vec<_>>().join("\n\n");
+        let images: Vec<PathBuf> = before.iter().flat_map(|unheard| unheard.images.clone()).chain(images).collect();
+        let files: Vec<AttachedFile> = before.into_iter().flat_map(|unheard| unheard.files).chain(files).collect();
         // Claude Code compacts when it's sent the command, as it runs its other ones.
         let by_request = compact.filter(|_| runtime != Runtime::ClaudeCode).map(str::to_string);
         // Once started: starting may leave a note for the agent, such as a fork's summary.
         let give = move |manager: &Arc<Self>| {
+            manager.heard(&agent, start);
             let input = match by_request {
                 Some(instructions) => Input::Compact { instructions },
                 None => Input::User(attachments::message(&manager.with_background(&agent, manager.with_note_beside(&agent, text)), &images, &files)),
@@ -2095,7 +2131,7 @@ impl AgentManager {
         let (status, interrupted) = self.with_agent(id, |saved| (saved.agent.status, saved.agent.interrupted))?;
         match (status, interrupted) {
             (AgentStatus::Idle, true) => self.send_message(id, continue_all::CARRY_ON, Along::default(), Sender::Continue),
-            (AgentStatus::Failed, _) => self.send(id, "Your last turn stopped with an error. Try again."),
+            (AgentStatus::Failed, _) => self.send(id, TRY_AGAIN),
             _ => Err(continue_all::NOTHING_TO_CONTINUE.into()),
         }
     }
@@ -2134,8 +2170,14 @@ impl AgentManager {
     /// can keep working on review comments. Returns the pull request's address. Without a
     /// `message`, a model writes the pull request's title and description.
     pub async fn open_pull_request(&self, id: &str, message: &str) -> Result<String, String> {
-        let _pushing = self.start_git_work(id, PUSHING).await?;
-        self.open_pull_request_held(id, message).await
+        let pushing = self.start_git_work(id, PUSHING).await?;
+        let opened = self.open_pull_request_held(id, message).await;
+        drop(pushing);
+        // Merging when ready takes in what was pushed by hand.
+        if opened.is_ok() {
+            self.advance_soon(id);
+        }
+        opened
     }
 
     /// `open_pull_request`, for a caller that marked the task as having its worktree changed already.
@@ -2295,6 +2337,8 @@ impl AgentManager {
             }
             let index = self.update(id, |saved| {
                 saved.agent.status = AgentStatus::Idle;
+                // Called back by the user, so the next message doesn't bring it along.
+                saved.held_back.unheard.clear();
                 saved.transcript.push(Entry::Notice { text: "Stopped before it started.".into(), is_error: false })
             })?;
             self.emit_entry(id, index);
@@ -2818,7 +2862,22 @@ impl AgentManager {
         add("VIXEN_BASE_BRANCH", agent.base_branch.clone());
         add("VIXEN_PROJECT_PATH", project.path.display().to_string());
         add("VIXEN_WORKTREE", agent.worktree.display().to_string());
+        for (key, value) in self.env_beside_git(id) {
+            add(&key, value);
+        }
         Ok(env)
+    }
+
+    /// What everything that runs in the worktree of agent `id` needs in its environment, as its `.env`
+    /// is git's and can't hold it. Empty for one whose `.env` has it. A reviewer has its author's.
+    fn env_beside_git(&self, id: &str) -> Vec<(String, String)> {
+        let Ok(agent) = self.agent(id) else { return Vec::new() };
+        let owner = agent.parent_id.as_deref().filter(|_| agent.role == Role::Reviewer).and_then(|author| self.agent(author).ok()).unwrap_or(agent);
+        if !owner.env.env_in_git {
+            return Vec::new();
+        }
+        let webhooks = owner.env.port.and_then(|_| self.host.webhook_url(&owner.id)).map(|url| (crate::webhooks::ENV_KEY.to_string(), url));
+        owner.env.changed.into_iter().chain(webhooks).collect()
     }
 
     /// One agent, as saved.
@@ -2869,7 +2928,7 @@ impl AgentManager {
                 label: agent.title,
                 project,
                 app_url: Ok(url),
-                env_file: Some(agent.worktree.join(".env")),
+                env_file: (!agent.env.env_in_git).then(|| agent.worktree.join(".env")),
                 add_key: true,
             });
         }
@@ -3215,7 +3274,11 @@ impl AgentManager {
         }
         env.mail_user = plan.mail_user;
         env.redis_db = plan.redis_db;
-        if !plan.changes.is_empty() {
+        let folder = worktree.to_path_buf();
+        env.env_in_git = tokio::task::spawn_blocking(move || git::run(&folder, &["ls-files", "--error-unmatch", "--", ".env"]).is_ok()).await.unwrap_or(false);
+        if env.env_in_git {
+            env.changed = plan.changes.into_iter().filter(|(key, _)| key != crate::webhooks::ENV_KEY).collect();
+        } else if !plan.changes.is_empty() {
             if let Err(error) = std::fs::write(&env_file, environment::apply(&text, &plan.changes)) {
                 problems.push(format!("Couldn't change the worktree's .env: {error}"));
             } else {
@@ -3439,7 +3502,11 @@ impl AgentManager {
             })?;
         }
         // Only Claude Code agents choose; the engine always runs Vixen's tools itself.
-        let env = side::environment(&launch.env, side.is_some());
+        let mut env = side::environment(&launch.env, side.is_some());
+        for (key, value) in self.env_beside_git(id) {
+            env.retain(|(known, _)| *known != key);
+            env.push((key, value));
+        }
         let vixen = (endpoint.is_none() && options.vixen_tools && tools.is_some()).then(|| {
             Arc::new(VixenTools {
                 toolbox: Toolbox::new(root.clone(), env.clone(), options.search.clone())
@@ -4278,7 +4345,12 @@ impl AgentManager {
         // A running Claude Code was told what was left when it started: it starts again.
         // What was spent beside it counts too, so there's really that much more.
         let beside = self.allowance(id).map_or(0.0, |(_, spent)| spent);
-        self.reconfigure(id, |agent| agent.budget_usd = Some(agent.budget_usd.unwrap_or(agent.cost_usd).max(agent.cost_usd).max(beside) + more))
+        self.reconfigure(id, |agent| agent.budget_usd = Some(agent.budget_usd.unwrap_or(agent.cost_usd).max(agent.cost_usd).max(beside) + more))?;
+        self.tell_side_of_allowance(id);
+        // What waited for it: its workers' reports, and going on after the limit over all agents.
+        self.report_soon(id);
+        self.start_queued();
+        Ok(())
     }
 
     /// What the agent may still spend, read when asked; None for no limit.
@@ -4305,6 +4377,11 @@ impl AgentManager {
     /// costs is added to the agent's.
     pub async fn research(&self, id: &str, mcp_config: &str, allowed: &[String], model: Option<&str>, prompt: &str) -> Result<String, String> {
         self.within_total()?;
+        let own = self.allowance(id).map(|(budget, spent)| budget - spent);
+        if own.is_some_and(|left| left <= 0.0) {
+            return Err("This agent has spent its limit, so no subagent starts. Finish with what you know.".into());
+        }
+        let left = own.into_iter().chain(self.total_left()).reduce(f64::min);
         let launch = self.launch_for(id).await?;
         let worktree = self.workplace(id)?;
         let _lease = self.coding_tools.wait_to_use(cli::CLAUDE.program).await;
@@ -4321,7 +4398,7 @@ impl AgentManager {
         if let Some(model) = model {
             command.args(["--model", model]);
         }
-        if let Some(left) = self.total_left() {
+        if let Some(left) = left {
             command.args(["--max-budget-usd", &format!("{:.2}", left.max(0.01))]);
         }
         let mut child = command
@@ -4717,7 +4794,11 @@ fn environment_prompt(env: &AgentEnv) -> String {
     // before it stopped being recorded may still list it.
     let keys: Vec<&str> = env.changed.iter().map(|(key, _)| key.as_str()).filter(|key| *key != crate::webhooks::ENV_KEY).collect();
     if !keys.is_empty() {
-        lines.push(format!("- Vixen set these keys in this worktree's .env for that; keep them: {}.", keys.join(", ")));
+        lines.push(if env.env_in_git {
+            format!("- Git tracks this project's .env, so Vixen gives your commands and the app these as environment variables instead, which win from the .env: {}. Leave the .env as it is.", keys.join(", "))
+        } else {
+            format!("- Vixen set these keys in this worktree's .env for that; keep them: {}.", keys.join(", "))
+        });
     }
     if lines.is_empty() {
         return String::new();

@@ -291,6 +291,8 @@ pub fn run_due(config: &Mutex<Config>, now: &ZonedDateTime, mut start: impl FnMu
         if due.is_empty() {
             return false;
         }
+        // Before they start: should Vixen stop halfway, they don't start a second time.
+        config.save();
         due
     };
     let results: Vec<(String, Result<String, String>)> = due.iter().map(|schedule| (schedule.id.clone(), start(schedule))).collect();
@@ -312,7 +314,10 @@ pub fn run_now(config: &Mutex<Config>, id: &str, now: &ZonedDateTime, start: imp
         let mut config = config.lock().unwrap();
         let schedule = config.schedules.iter_mut().find(|schedule| schedule.id == id).ok_or("That schedule is gone.")?;
         schedule.last_run = Some(at);
-        schedule.clone()
+        let schedule = schedule.clone();
+        // Before it starts, as `run_due` does.
+        config.save();
+        schedule
     };
     let started = start(&schedule);
     let mut config = config.lock().unwrap();
@@ -721,5 +726,27 @@ mod tests {
         let json = serde_json::to_string(&saved).unwrap();
         assert!(json.contains(r#""repeat":"weekly""#), "{json}");
         assert_eq!(serde_json::from_str::<Schedule>(&json).unwrap(), saved);
+    }
+
+    #[test]
+    fn a_run_is_saved_before_its_task_starts_so_a_crash_doesnt_start_it_twice() {
+        let folder = std::env::temp_dir().join(format!("vixen-schedule-crash-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("config.json");
+        let mut config = Config::load(&path);
+        config.schedules = vec![schedule(Repeat::Daily, "09:00")];
+        let config = Mutex::new(config);
+        let now = at("2026-12-18T09:00:05");
+        let due_on_disk = || Config::load(&path).schedules.iter().any(|schedule| schedule.is_due(&now));
+        config.lock().unwrap().save();
+        assert!(due_on_disk());
+        let mut starts = 0;
+        run_due(&config, &now, |_| {
+            starts += 1;
+            assert!(!due_on_disk(), "a Vixen opened now leaves it");
+            Ok("agent-1".into())
+        });
+        assert_eq!(starts, 1);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }
