@@ -5,7 +5,7 @@
 //! module finds the CLI, runs it in its own process group and carries the messages.
 
 use super::{AgentManager, Running, STDERR_LINES, forget_process, new_token, remember_process, shell_env};
-use crate::agents::stream::{Entry, Event};
+use crate::agents::stream::{Entry, Event, Tokens};
 use crate::engine::Input;
 use crate::engine::plan::EXIT_PLAN;
 use serde_json::Value;
@@ -21,8 +21,9 @@ use tokio::sync::mpsc;
 pub(super) trait Protocol: Send + 'static {
     /// What to send once the program runs: its handshake.
     fn open(&mut self) -> Vec<Value>;
-    /// What to send for something Vixen tells the agent: a message, an answer, a stop.
-    fn input(&mut self, input: Input) -> Vec<Value>;
+    /// Take something Vixen tells the agent, a message, an answer or a stop: what to send for it,
+    /// and what happened.
+    fn input(&mut self, input: Input) -> Reply;
     /// Take a message the program sent: what to send back, and what happened.
     fn read(&mut self, message: &Value) -> Reply;
 }
@@ -43,15 +44,31 @@ pub(super) struct Reply {
     pub send: Vec<Value>,
     /// What happened, for the conversation.
     pub events: Vec<Event>,
+    /// The program can't go on, as when it opened no conversation: it's stopped, so the next
+    /// message starts it afresh.
+    pub ends: bool,
+}
+
+/// What a turn stopped before the CLI began it says, and that it ended.
+pub(super) fn stopped_before_start() -> Vec<Event> {
+    vec![
+        Event::Notice { text: "Stopped before it started.".into(), is_error: false },
+        Event::TurnEnded { is_error: true, cost_usd: 0.0, tokens: Tokens::default(), duration_ms: 0, summary: String::new(), goes_on: false },
+    ]
 }
 
 impl Reply {
     pub fn send(message: Value) -> Self {
-        Self { send: vec![message], events: Vec::new() }
+        Self { send: vec![message], ..Self::default() }
     }
 
     pub fn events(events: Vec<Event>) -> Self {
-        Self { send: Vec::new(), events }
+        Self { events, ..Self::default() }
+    }
+
+    /// What happened as the program couldn't go on.
+    pub fn ending(events: Vec<Event>) -> Self {
+        Self { events, ends: true, ..Self::default() }
     }
 }
 
@@ -181,11 +198,15 @@ impl AgentManager {
 
         let (input, mut queue) = mpsc::unbounded_channel::<Input>();
         let (speaker, sender) = (protocol.clone(), outbox.clone());
+        let (listener, listening) = (self.clone(), id.to_string());
         tauri::async_runtime::spawn(async move {
             while let Some(input) = queue.recv().await {
-                let messages = speaker.lock().unwrap().input(input);
-                for message in messages {
+                let reply = speaker.lock().unwrap().input(input);
+                for message in reply.send {
                     let _ = sender.send(message);
+                }
+                for event in reply.events {
+                    listener.take_cli_event(&listening, event);
                 }
             }
         });
@@ -214,11 +235,21 @@ impl AgentManager {
         let lease = launching.lease;
         tauri::async_runtime::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
+            let mut ended = false;
             while let Ok(Some(line)) = lines.next_line().await {
+                // Read on until it's gone, but nothing it still says counts.
+                if ended {
+                    continue;
+                }
                 let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
                 let reply = protocol.lock().unwrap().read(&message);
                 for message in reply.send {
                     let _ = outbox.send(message);
+                }
+                if reply.ends {
+                    ended = true;
+                    // Before its turn ends: from then on a message starts the CLI again.
+                    manager.kill_run(&id, token);
                 }
                 for event in reply.events {
                     manager.take_cli_event(&id, event);

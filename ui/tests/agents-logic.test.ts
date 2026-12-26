@@ -1110,6 +1110,13 @@ test('a message that could not be sent goes back in the composer, above what was
     expect(logic.restoredDraft('Fix the cart.', 'And the tests.')).toBe('Fix the cart.\nAnd the tests.');
 });
 
+test('what is typed while a task starts stays in the new-task box, without the message that went', () => {
+    expect(logic.draftAfterStart('Fix the cart.', 'Fix the cart.')).toBe('');
+    expect(logic.draftAfterStart('Fix the cart.', 'Fix the cart.\nThen the tests.')).toBe('Then the tests.');
+    expect(logic.draftAfterStart('Fix the cart.', 'Something else')).toBe('Something else');
+    expect(logic.draftAfterStart('Fix the cart.', '')).toBe('');
+});
+
 test('an action started again while it is under way does nothing, and can run again once it has finished or failed', async () => {
     const once = logic.oneAtATime();
     const ran: string[] = [];

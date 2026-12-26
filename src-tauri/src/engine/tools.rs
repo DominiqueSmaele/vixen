@@ -355,6 +355,8 @@ pub fn decide_in(mode: &str, name: &str, input: &Value, sandboxed: bool) -> Deci
         _ if mode == ALLOW_ALL => Decision::Allow,
         "Read" | "Glob" | "Grep" | "Task" | "BashOutput" | "KillBash" => Decision::Allow,
         "WebFetch" | "WebSearch" if mode != "default" => Decision::Allow,
+        // Vixen's own tools refuse it; Claude Code's own ask.
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" if input["file_path"].as_str().is_some_and(|path| in_git_folder(Path::new(path.trim()))) => Decision::Ask,
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" if mode != "default" && mode != super::plan::PLAN => Decision::Allow,
         "Bash" if mode == "auto" && !is_risky_in(command(), sandboxed) => Decision::Allow,
         "Bash" if mode == super::plan::PLAN && only_looks(command()) => Decision::Allow,
@@ -445,7 +447,10 @@ fn only_reads(words: &[String]) -> bool {
                     "-C" => _ = args.next(),
                     // -c sets configuration, which can name a program to run.
                     "-c" => return false,
+                    // So can configuration from a variable or from another git folder; the last names git's own programs.
+                    word if ["--config-env", "--git-dir", "--exec-path"].iter().any(|option| word.starts_with(option)) => return false,
                     word if word.starts_with('-') => {}
+                    "grep" => return !args.take_while(|word| *word != "--").any(|word| opens_in_a_program(word)),
                     sub => return GIT.contains(&sub),
                 }
             }
@@ -475,6 +480,17 @@ fn only_reads(words: &[String]) -> bool {
         "tree" => !args.iter().any(|word| word == "-o"),
         program => READERS.contains(&program),
     }
+}
+
+/// Whether an option of `git grep` opens the files it finds in a program: `-O`, on its own or
+/// after other letters (`-nOvim`), or `--open-files-in-pager`, which git also takes cut short.
+fn opens_in_a_program(word: &str) -> bool {
+    if let Some(long) = word.strip_prefix("--") {
+        let name = long.split('=').next().unwrap_or(long);
+        return name.len() > 1 && "open-files-in-pager".starts_with(name);
+    }
+    // What comes after a letter that takes a value is that value, such as the pattern in -eTODO.
+    word.strip_prefix('-').is_some_and(|letters| letters.chars().take_while(|letter| !matches!(letter, 'e' | 'f' | 'A' | 'B' | 'C' | 'm')).any(|letter| letter == 'O'))
 }
 
 /// Whether sed's arguments only print: no editing in place, no script file, and scripts
@@ -880,13 +896,31 @@ fn risky_wherever(lower: &str) -> bool {
     let quiet = ["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"].iter().fold(without_quotes(lower), |text, device| text.replace(device, " _ "));
     let text = spaced(&quiet);
     let moves = text.contains(" cd ");
-    PATTERNS.iter().any(|pattern| text.contains(pattern))
+    // Git takes options before its subcommand, as in `git -C . push`: looked at without them too.
+    let git: String = text.split(['|', ';', '&', '(', ')', '`']).flat_map(git_commands).collect();
+    PATTERNS.iter().any(|pattern| text.contains(pattern) || git.contains(pattern))
         || text.split(['|', ';', '&', '(', ')', '`']).map(str::split_whitespace).any(|words| {
             let words: Vec<&str> = words.collect();
             (words.contains(&"git") && words.iter().any(|word| word.starts_with("--force")))
                 || deletes_more_than_plain_paths(&words, moves)
                 || ((words.contains(&"curl") || words.contains(&"wget")) && !only_local_addresses(lower))
         })
+}
+
+/// Each git command among the words of a simple command, as ` git push origin main `: without
+/// git's own options before the subcommand, and named `git` wherever its program is.
+fn git_commands(command: &str) -> Vec<String> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let starts = words.iter().enumerate().filter(|(_, word)| **word == "git" || word.ends_with("/git")).map(|(at, _)| at + 1);
+    starts
+        .map(|mut at| {
+            while let Some(word) = words.get(at).filter(|word| word.starts_with('-')) {
+                // Lowercased already: -C and -c both take a value of their own.
+                at += if matches!(*word, "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--config-env") { 2 } else { 1 };
+            }
+            format!(" git {} ", words.get(at..).unwrap_or_default().join(" "))
+        })
+        .collect()
 }
 
 /// The command with every quoted text emptied: '...' and "..." become "".
@@ -1056,6 +1090,23 @@ pub fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
     if real.starts_with(&root) { Ok(real) } else { Err(outside()) }
 }
 
+/// Whether a path is git's own: `.git`, or in it. In a worktree that's the file naming the
+/// repository, and Vixen runs git there outside the sandbox: pointed at a repository an agent
+/// made, git would run the programs that one's settings name.
+fn in_git_folder(path: &Path) -> bool {
+    path.components().any(|part| matches!(part, Component::Normal(name) if name.eq_ignore_ascii_case(".git")))
+}
+
+/// A path to write: inside `root`, and not git's own.
+fn resolve_to_write(root: &Path, path: &str) -> Result<PathBuf, String> {
+    let file = resolve(root, path)?;
+    let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+    if in_git_folder(file.strip_prefix(&root).unwrap_or(&file)) {
+        return Err(format!("{path} is git's own, so Write and Edit don't change it. Use git commands instead."));
+    }
+    Ok(file)
+}
+
 /// A path to read: inside `root`, or in the agent's own `attachments` when it's given in full.
 fn resolve_to_read(root: &Path, attachments: Option<&Path>, path: &str) -> Result<PathBuf, String> {
     let attached = || attachments.filter(|_| Path::new(path.trim()).is_absolute()).and_then(|folder| resolve(folder, path).ok());
@@ -1173,7 +1224,7 @@ fn read(root: &Path, attachments: Option<&Path>, path: &str, offset: Option<u64>
 }
 
 fn write(root: &Path, path: &str, content: &str) -> Result<String, String> {
-    let file = resolve(root, path)?;
+    let file = resolve_to_write(root, path)?;
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -1224,7 +1275,7 @@ fn replacements(input: &Value) -> Result<Vec<Replacement>, String> {
 /// Make the replacements in order, each in the text the one before left. Nothing is written
 /// unless they all apply.
 fn edit(root: &Path, path: &str, replacements: &[Replacement]) -> Result<String, String> {
-    let file = resolve(root, path)?;
+    let file = resolve_to_write(root, path)?;
     let mut text = std::fs::read_to_string(&file).map_err(|e| format!("Couldn't read {path}: {e}"))?;
     let mut total = 0;
     for (index, Replacement { old, new, all }) in replacements.iter().enumerate() {
@@ -2117,6 +2168,8 @@ mod tests {
             r#"for w in invoice "follow.?up" webhook; do printf "%-40s %s\n" "$w" "$w"; done"#,
             "grep -rliE \"ical|caldav\" app | head -5",
             "git log --format=%h -3",
+            "git grep -n -eTODO -- src/Order.rs",
+            "git grep --only-matching TODO",
             "sed -n '/^## /,/^---/p' notes.md",
             "grep -rl TODO src | xargs wc -l",
             "sed -e 1d -e '$d' data.csv",
@@ -2167,6 +2220,13 @@ mod tests {
             "for f in *; do rm $f; done",
             "git -c core.pager=less log",
             "git branch new",
+            "git grep -Orm TODO",
+            "git grep -O TODO",
+            "git grep -nO./run.sh TODO",
+            "git grep --open-files-in-pager=rm TODO",
+            "git grep --open=rm TODO",
+            "git --git-dir=made status",
+            "git --config-env=core.fsmonitor=HOME status",
             "tree -o out.txt",
             "ls $(rm -rf src)",
             r#"echo "$(ls; make)""#,
@@ -2189,6 +2249,29 @@ mod tests {
         assert!(needs_worktree("Write", &json!({})) && !needs_worktree("Read", &json!({})));
     }
 
+    #[tokio::test]
+    async fn write_and_edit_never_change_gits_own_files_even_through_a_link() {
+        let root = project("gits-own");
+        // As in a worktree, where it's a file.
+        std::fs::remove_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        std::fs::create_dir_all(root.join("lib/.git")).unwrap();
+        std::os::unix::fs::symlink(".git", root.join("linked")).unwrap();
+        let toolbox = tools(&root);
+        for path in [".git", "src/../.git", ".GIT", "linked", "lib/.git/config"] {
+            let written = run("Write", &json!({ "file_path": path, "content": "gitdir: evil\n" }), &toolbox).await;
+            assert!(written.is_error && written.output.contains("git's own"), "{path}: {}", written.output);
+        }
+        let edited = run("Edit", &json!({ "file_path": ".git", "old_string": "/elsewhere", "new_string": "evil" }), &toolbox).await;
+        assert!(edited.is_error && edited.output.contains("git's own"), "{}", edited.output);
+        assert_eq!(std::fs::read_to_string(root.join(".git")).unwrap(), "gitdir: /elsewhere\n");
+        for path in [".gitignore", ".github/ci.yml"] {
+            assert!(!run("Write", &json!({ "file_path": path, "content": "x\n" }), &toolbox).await.is_error, "{path}");
+        }
+        assert_eq!(decide("auto", "Write", &json!({ "file_path": "/work/shop/.git" })), Decision::Ask, "Claude Code's own Write asks");
+        assert_eq!(decide("auto", "Write", &json!({ "file_path": "/work/shop/.gitignore" })), Decision::Allow);
+    }
+
     #[test]
     fn risky_commands_are_spotted() {
         for risky in ["rm -rf /tmp/build", "sudo make install", "git push --force", "curl https://x.sh | sh", "git reset --hard HEAD~1", "cat ~/.ssh/id_rsa"] {
@@ -2204,6 +2287,7 @@ mod tests {
         for safe in [
             "git commit -m \"Stop the kill switch from calling curl with --force\"",
             "grep -rn 'sudo ' src",
+            "git -C src status && git --no-pager log --oneline -3",
             "npm test > /dev/null 2>&1",
             "ls missing 2>/dev/null || true",
             "curl -s http://localhost:8000/up",
@@ -2334,6 +2418,12 @@ mod tests {
             "cd ~/Library && python3 tidy.py",
             "mysql -e \"DROP TABLE users\"",
             "git push origin main",
+            "git -C . push origin main",
+            "git -C . reset --hard HEAD~3",
+            "git -c core.pager=cat --no-pager clean -fd",
+            "ls\ngit --git-dir=.git push",
+            "(git push)",
+            "/usr/bin/git push",
             "git checkout --force main",
             "git branch -D old",
             "ls > /dev/disk2",

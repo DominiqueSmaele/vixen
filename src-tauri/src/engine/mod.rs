@@ -596,20 +596,21 @@ impl Engine {
             {
                 (self.emit)(Event::Notice { text: "Stopped: this agent reached its spending limit. Allow it more to let it go on.".into(), is_error: false });
                 // Its work stopped part-way, as Claude Code's does: not a turn that finished well.
-                return self.end(started, true);
+                return self.end(started, true, inbox, queued);
             }
             if (self.setup.over_limit)() {
-                return self.stopped_over_limit(started);
+                return self.stopped_over_limit(started, inbox, queued);
             }
-            let (reply, shown) = match self.ask(inbox, queued).await {
+            let (mut reply, shown) = match self.ask(inbox, queued).await {
                 Some(Ok(answer)) => answer,
-                Some(Err(error)) if error == OVER_LIMIT => return self.stopped_over_limit(started),
+                Some(Err(error)) if error == OVER_LIMIT => return self.stopped_over_limit(started, inbox, queued),
                 Some(Err(error)) => {
                     (self.emit)(Event::Notice { text: error, is_error: true });
-                    return self.end(started, true);
+                    return self.end(started, true, inbox, queued);
                 }
-                None => return self.stopped(started),
+                None => return self.stopped(started, inbox, queued),
             };
+            make_ids_unique(self.setup.endpoint.api, &mut reply.raw, &mut reply.calls, &self.history);
             self.record(Item::Assistant { api: self.setup.endpoint.api, raw: reply.raw.clone(), text: reply.text.clone(), calls: reply.calls.clone() });
             if let Some(thought) = wire::thinking(self.setup.endpoint.api, &reply.raw) {
                 (self.emit)(Event::Thinking(thought));
@@ -630,20 +631,20 @@ impl Engine {
                             |call: &Call| ToolOutput { id: call.id.clone(), name: call.name.clone(), output: "Not run: the provider stopped the reply.".into(), is_error: true };
                         self.record_results(reply.calls.iter().map(not_run).collect(), Vec::new());
                     }
-                    return self.end(started, true);
+                    return self.end(started, true, inbox, queued);
                 }
                 Stop::Length => {
                     (self.emit)(Event::Notice { text: "The reply hit the model's length limit. Send a message to continue.".into(), is_error: false });
-                    return self.end(started, true);
+                    return self.end(started, true, inbox, queued);
                 }
                 // The provider's own search paused; asking again lets it go on.
                 Stop::Pause => continue,
-                Stop::Done if reply.calls.is_empty() => return self.end(started, false),
+                Stop::Done if reply.calls.is_empty() => return self.end(started, false, inbox, queued),
                 _ => {}
             }
 
             if !self.run_calls(&reply, inbox, queued).await {
-                return self.stopped(started);
+                return self.stopped(started, inbox, queued);
             }
             // Messages sent while it worked go in now, so the model sees them at once.
             // Compacting waits for the turn to end, and what was sent after it waits with it.
@@ -652,7 +653,7 @@ impl Engine {
             }
         }
         (self.emit)(Event::Notice { text: format!("Stopped after {MAX_STEPS} steps. Send a message to let it continue."), is_error: false });
-        self.end(started, true);
+        self.end(started, true, inbox, queued);
     }
 
     /// Ask the model for its next step. The conversation is summarized first when it has
@@ -660,7 +661,7 @@ impl Engine {
     /// None if the user stopped it.
     async fn ask(&mut self, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Waiting>) -> Option<Result<(Reply, String), String>> {
         if self.needs_summary()
-            && let Err(error) = until_interrupted(self.compact(""), inbox, queued).await?
+            && let Err(error) = until_interrupted(self.make_room(), inbox, queued).await?
         {
             return Some(Err(error));
         }
@@ -722,7 +723,7 @@ impl Engine {
                 }
                 Err(Failure::Overflow) => {
                     compacted = true;
-                    if let Err(error) = until_interrupted(self.compact(""), inbox, queued).await? {
+                    if let Err(error) = until_interrupted(self.make_room(), inbox, queued).await? {
                         return Some(Err(error));
                     }
                     if (self.setup.over_limit)() {
@@ -811,34 +812,59 @@ impl Engine {
         self.cost_usd = 0.0;
         if self.history.is_empty() {
             (self.emit)(Event::Notice { text: "There's no conversation to compact yet.".into(), is_error: false });
-            return self.end(started, false);
+            return self.end(started, false, inbox, queued);
         }
         if (self.setup.over_limit)() {
-            return self.stopped_over_limit(started);
+            return self.stopped_over_limit(started, inbox, queued);
         }
-        match until_interrupted(self.compact(instructions), inbox, queued).await {
-            Some(Ok(())) => self.end(started, false),
+        match until_interrupted(self.compact(instructions, self.history.len()), inbox, queued).await {
+            Some(Ok(())) => self.end(started, false, inbox, queued),
             Some(Err(error)) => {
                 (self.emit)(Event::Notice { text: error, is_error: true });
-                self.end(started, true);
+                self.end(started, true, inbox, queued);
             }
-            None => self.stopped(started),
+            None => self.stopped(started, inbox, queued),
         }
     }
 
-    /// Replace the conversation with a summary the model writes of it. Until the summary is
+    /// Summarize the conversation because it outgrew the model. The messages the model hasn't
+    /// answered yet stay as they were sent: a summary cuts long ones and leaves out images.
+    async fn make_room(&mut self) -> Result<(), String> {
+        let sent = |item: &Item| matches!(item, Item::User { .. } | Item::Image { .. });
+        let answered = self.history.iter().rposition(|item| !sent(item)).map_or(0, |last| last + 1);
+        let unanswered = &self.history[answered..];
+        // Only the screenshots of the last tools: the summary says what came of those.
+        if !unanswered.iter().any(|item| matches!(item, Item::User { .. })) {
+            return self.compact("", self.history.len()).await;
+        }
+        if answered == 0 {
+            let whole = |item: &Item| matches!(item, Item::User { text } if text.chars().count() <= SUMMARY_MESSAGE_CHARS);
+            if unanswered.iter().all(whole) {
+                return self.compact("", self.history.len()).await;
+            }
+            // Left out of the conversation, or every message after it would fail as this one did.
+            self.history.clear();
+            self.save();
+            return Err(
+                "Your message is too long for this model, so it wasn't sent. Shorten it, attach the long part as a file, or pick a model with a larger context window.".into()
+            );
+        }
+        self.compact("", answered).await
+    }
+
+    /// Replace the first `upto` items of the conversation with a summary the model writes of them. Until the summary is
     /// there nothing changes, so stopping or failing leaves the conversation whole.
-    async fn compact(&mut self, instructions: &str) -> Result<(), String> {
+    async fn compact(&mut self, instructions: &str, upto: usize) -> Result<(), String> {
         // Stopped halfway, the turn's end says it's over.
         (self.emit)(Event::Compacting(true));
-        let done = self.summarize(instructions).await;
+        let done = self.summarize(instructions, upto).await;
         (self.emit)(Event::Compacting(false));
         done
     }
 
-    async fn summarize(&mut self, instructions: &str) -> Result<(), String> {
+    async fn summarize(&mut self, instructions: &str, upto: usize) -> Result<(), String> {
         let wishes = if instructions.is_empty() { String::new() } else { format!("\n\nThe user asks of this summary: {instructions}") };
-        let request = vec![Item::User { text: format!("{SUMMARY_REQUEST}{wishes}\n\n<session>\n{}\n</session>", condense(&self.history)) }];
+        let request = vec![Item::User { text: format!("{SUMMARY_REQUEST}{wishes}\n\n<session>\n{}\n</session>", condense(&self.history[..upto])) }];
         let reply = self.client.send(SUMMARY_SYSTEM, &request, &[], false, None).await.map_err(|failure| match failure {
             Failure::Overflow => "The conversation is too long for this model to summarize. Start a new agent, or pick a model with a larger context window.".to_string(),
             Failure::NoTools => "The model couldn't summarize the conversation.".to_string(),
@@ -848,8 +874,8 @@ impl Engine {
         if reply.text.trim().is_empty() {
             return Err("The model couldn't summarize the conversation to make room. Try again, or start a new agent.".into());
         }
-        self.history.clear();
-        self.record(Item::User { text: format!("{SUMMARY_HEADER}\n\n{}", reply.text.trim()) });
+        self.history.splice(..upto, [Item::User { text: format!("{SUMMARY_HEADER}\n\n{}", reply.text.trim()) }]);
+        self.save();
         self.filled = 0;
         self.after_summary = None;
         (self.emit)(Event::Compacted);
@@ -940,7 +966,7 @@ impl Engine {
                 return (tools::fail(OVER_LIMIT), spent, cost);
             }
             let offered: &[tools::Spec] = if step + 1 == TASK_STEPS { &[] } else { &specs };
-            let reply = match client.send(&system, &history, offered, native && !offered.is_empty(), None).await {
+            let mut reply = match client.send(&system, &history, offered, native && !offered.is_empty(), None).await {
                 Ok(reply) => reply,
                 Err(Failure::Other(error)) => return (tools::fail(format!("The subagent stopped: {error}")), spent, cost),
                 Err(_) => return (tools::fail("The subagent's conversation got too long. Ask a narrower question."), spent, cost),
@@ -948,6 +974,7 @@ impl Engine {
             spent += reply.usage;
             cost += reply.cost.unwrap_or(0.0);
             (self.emit)(Event::Spent(reply.cost.unwrap_or(0.0)));
+            make_ids_unique(self.setup.endpoint.api, &mut reply.raw, &mut reply.calls, &history);
             history.push(Item::Assistant { api: self.setup.endpoint.api, raw: reply.raw.clone(), text: reply.text.clone(), calls: reply.calls.clone() });
             match reply.stop {
                 Stop::Pause => continue,
@@ -1077,26 +1104,36 @@ impl Engine {
         })
     }
 
-    fn stopped(&self, started: Instant) {
+    fn stopped(&self, started: Instant, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Waiting>) {
         (self.emit)(Event::Notice { text: "Stopped.".into(), is_error: false });
         // As Claude Code says of a turn the user interrupted: the project's check, merging when
         // ready and a reviewer's verdict don't take a half-done turn for a finished one.
-        self.end(started, true);
+        self.end(started, true, inbox, queued);
     }
 
     /// End a turn the spending limit for all agents stopped: it goes on once that allows it.
-    fn stopped_over_limit(&self, started: Instant) {
+    fn stopped_over_limit(&self, started: Instant, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Waiting>) {
         (self.emit)(Event::OverLimit);
-        self.end(started, true);
+        self.end(started, true, inbox, queued);
     }
 
-    fn end(&self, started: Instant, is_error: bool) {
+    /// End the turn. Messages sent during it start the next one right away, so the agent isn't done then.
+    fn end(&self, started: Instant, is_error: bool, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Waiting>) {
+        while let Ok(input) = inbox.try_recv() {
+            match input {
+                Input::User(message) => queued.push_back(Waiting::Message(message)),
+                Input::Compact { instructions } => queued.push_back(Waiting::Compact { instructions }),
+                // Meant for the turn that just ended.
+                _ => {}
+            }
+        }
         (self.emit)(Event::TurnEnded {
             is_error,
             cost_usd: self.cost_usd,
             tokens: self.spent,
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             summary: String::new(),
+            goes_on: !queued.is_empty(),
         });
     }
 
@@ -1133,6 +1170,10 @@ impl Engine {
 
     fn record(&mut self, item: Item) {
         self.history.push(item);
+        self.save();
+    }
+
+    fn save(&self) {
         if let Ok(json) = serde_json::to_string(&self.history) {
             crate::agents::write_atomically_or_log(&self.setup.history_file, &json);
         }
@@ -1156,6 +1197,9 @@ Write it as notes to yourself. Don't call any tools.";
 const SUMMARY_HEADER: &str =
     "This conversation was summarized because it grew too long for the model. Continue the work from this summary; re-read files when you need their exact contents.";
 
+/// How much of each of the user's messages the model reads to summarize a conversation.
+const SUMMARY_MESSAGE_CHARS: usize = 8_000;
+
 /// The conversation as plain text for summarizing: long outputs clipped, and the middle
 /// left out when even that is too long (the first request and the latest steps stay).
 fn condense(history: &[Item]) -> String {
@@ -1163,7 +1207,7 @@ fn condense(history: &[Item]) -> String {
     let parts: Vec<String> = history
         .iter()
         .map(|item| match item {
-            Item::User { text } => format!("USER:\n{}\n", clip(text, 8_000)),
+            Item::User { text } => format!("USER:\n{}\n", clip(text, SUMMARY_MESSAGE_CHARS)),
             Item::Image { .. } => "USER: (attached an image)\n".to_string(),
             Item::Assistant { text, calls, .. } => {
                 let mut part = String::new();
@@ -1269,7 +1313,65 @@ async fn answer(request_id: &str, inbox: &mut UnboundedReceiver<Input>, queued: 
 }
 
 fn load_history(file: &Path) -> Vec<Item> {
-    std::fs::read_to_string(file).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default()
+    mended(std::fs::read_to_string(file).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default())
+}
+
+/// What the model hears of a call that was running when Vixen closed.
+const CUT_OFF: &str = "Vixen closed before this finished, so its result is unknown. Check what it did before running it again.";
+
+/// A saved conversation as every provider takes it: each tool call answered, also those that ran
+/// when Vixen closed, and no id on two calls, as older versions of Vixen gave the ones it made up.
+fn mended(saved: Vec<Item>) -> Vec<Item> {
+    let mut history: Vec<Item> = Vec::with_capacity(saved.len());
+    // The calls of the reply before, by the id they had, that no result answered yet.
+    let mut open: Vec<(String, Call)> = Vec::new();
+    let cut_off = |open: &mut Vec<(String, Call)>| -> Vec<ToolOutput> {
+        open.drain(..).map(|(_, call)| ToolOutput { id: call.id, name: call.name, output: CUT_OFF.into(), is_error: true }).collect()
+    };
+    for mut item in saved {
+        if let Item::Results { outputs } = &mut item {
+            for output in outputs.iter_mut() {
+                if let Some(at) = open.iter().position(|(id, _)| *id == output.id) {
+                    output.id = open.remove(at).1.id;
+                }
+            }
+            outputs.extend(cut_off(&mut open));
+        } else if !open.is_empty() {
+            history.push(Item::Results { outputs: cut_off(&mut open) });
+        }
+        if let Item::Assistant { api, raw, calls, .. } = &mut item {
+            let ids: Vec<String> = calls.iter().map(|call| call.id.clone()).collect();
+            make_ids_unique(*api, raw, calls, &history);
+            open = ids.into_iter().zip(calls.iter().cloned()).collect();
+        }
+        history.push(item);
+    }
+    if !open.is_empty() {
+        history.push(Item::Results { outputs: cut_off(&mut open) });
+    }
+    history
+}
+
+/// Give a reply's calls ids no other call in `history` has. A provider's own are unique, but the
+/// ones Vixen makes up for calls without one start over in each reply, and Anthropic refuses a
+/// conversation with an id twice, as after a switch to one of its models.
+fn make_ids_unique(api: Api, raw: &mut Value, calls: &mut [Call], history: &[Item]) {
+    let mut taken: std::collections::HashSet<String> =
+        history.iter().filter_map(|item| if let Item::Assistant { calls, .. } = item { Some(calls) } else { None }).flatten().map(|call| call.id.clone()).collect();
+    for (index, call) in calls.iter_mut().enumerate() {
+        if taken.contains(&call.id) {
+            let mut count = 2;
+            while taken.contains(&format!("{}_{count}", call.id)) {
+                count += 1;
+            }
+            call.id = format!("{}_{count}", call.id);
+            // An OpenAI-style reply is sent back as it came, with its calls' ids in it.
+            if api == Api::OpenAi && raw["tool_calls"][index].is_object() {
+                raw["tool_calls"][index]["id"] = Value::String(call.id.clone());
+            }
+        }
+        taken.insert(call.id.clone());
+    }
 }
 
 /// The engine's system prompt: how to work, then the project's and the user's instructions.
@@ -1364,6 +1466,43 @@ mod tests {
 
         std::fs::write(dir.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
         assert!(!system_prompt(&dir, "").contains("from CLAUDE.md"));
+    }
+
+    #[test]
+    fn a_saved_conversation_gets_an_answer_for_every_call_and_no_id_twice() {
+        let call = |id: &str| Call { id: id.into(), name: "Read".into(), input: serde_json::json!({}) };
+        let reply = |ids: &[&str]| Item::Assistant {
+            api: Api::OpenAi,
+            raw: serde_json::json!({ "role": "assistant", "tool_calls": ids.iter().map(|id| serde_json::json!({ "id": id })).collect::<Vec<_>>() }),
+            text: String::new(),
+            calls: ids.iter().map(|id| call(id)).collect(),
+        };
+        let result = |id: &str| ToolOutput { id: id.into(), name: "Read".into(), output: "x".into(), is_error: false };
+        let user = || Item::User { text: "Go on".into() };
+        let history = mended(vec![
+            user(),
+            reply(&["call_0", "call_1"]),
+            Item::Results { outputs: vec![result("call_0"), result("call_1")] },
+            reply(&["call_0"]),
+            Item::Results { outputs: vec![result("call_0")] },
+            // Vixen closed during this one, and the user went on.
+            reply(&["call_0"]),
+            user(),
+            reply(&["mine"]),
+        ]);
+
+        let mut seen = std::collections::HashSet::new();
+        for (at, item) in history.iter().enumerate() {
+            let Item::Assistant { calls, raw, .. } = item else { continue };
+            let Some(Item::Results { outputs }) = history.get(at + 1) else { panic!("no answer after {at}: {history:#?}") };
+            for (index, (call, output)) in calls.iter().zip(outputs).enumerate() {
+                assert!(seen.insert(call.id.clone()), "{} twice", call.id);
+                assert_eq!((&output.id, raw["tool_calls"][index]["id"].as_str()), (&call.id, Some(call.id.as_str())));
+            }
+            assert_eq!(calls.len(), outputs.len());
+        }
+        assert_eq!(seen.len(), 5);
+        assert_eq!(mended(history.clone()), history, "one that's whole stays as it is");
     }
 
     #[test]

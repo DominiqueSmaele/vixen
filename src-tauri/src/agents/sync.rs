@@ -158,22 +158,26 @@ impl AgentManager {
             _ => {}
         }
         let (worktree, branch, base, existing) = (agent.worktree.clone(), agent.branch.clone(), agent.base_branch.clone(), agent.existing_branch);
-        let outcome = tokio::task::spawn_blocking(move || -> Result<Result<String, String>, String> {
+        let outcome = tokio::task::spawn_blocking(move || -> Result<Result<(String, Option<String>), String>, String> {
             // A worktree off its branch isn't a conflict to resolve: that's said as it is.
             git::check_worktree(&worktree, &branch)?;
             if !existing {
-                return Ok(git::rebase_onto(&worktree, &branch, &base));
+                // What was pushed of this branch, whose commits the rebase makes again as new ones. Commits
+                // someone else pushed aren't on it, and are never replaced.
+                let on_branch = |tip: &String| git::run(&worktree, &["merge-base", "--is-ancestor", tip, "HEAD"]).is_ok();
+                let pushed = git::remote_tip(&worktree, &branch).filter(on_branch);
+                return Ok(git::rebase_onto(&worktree, &branch, &base).map(|commit| (commit, pushed.filter(|tip| !on_branch(tip)))));
             }
             // Others may have its commits, so it isn't rebased; a merge could mix with work that isn't committed.
             if git::has_uncommitted_changes(&worktree)? {
                 return Err(format!("This branch was there before the task, so {base} is merged into it. Commit its changes first, then update."));
             }
-            Ok(git::merge_base_in(&worktree, &base))
+            Ok(git::merge_base_in(&worktree, &base).map(|commit| (commit, None)))
         })
         .await
         .map_err(|e| e.to_string())??;
-        let new_base = match outcome {
-            Ok(commit) => commit,
+        let (new_base, replaced) = match outcome {
+            Ok(updated) => updated,
             Err(error) => return Err(format!("{error} Nothing was changed. Ask the agent to update and resolve the conflicts.")),
         };
         let text = if existing {
@@ -183,6 +187,10 @@ impl AgentManager {
         };
         let index = self.update(id, |saved| {
             saved.agent.base_commit = new_base;
+            // The oldest is what origin still has, if it was rewritten twice before a push.
+            if saved.agent.restack.replaces.is_none() {
+                saved.agent.restack.replaces = replaced;
+            }
             saved.agent.behind = 0;
             saved.agent.base_files.clear();
             saved.transcript.push(Entry::Notice { text: text.clone(), is_error: false })

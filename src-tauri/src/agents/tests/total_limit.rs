@@ -88,6 +88,32 @@ async fn engine_agents_at_work_share_the_limit_and_go_on_by_themselves_the_next_
 }
 
 #[tokio::test]
+async fn a_message_sent_during_the_turn_the_limit_stops_waits_with_it() {
+    let fixture = Fixture::new("total-waiting-message");
+    let gate = fixture.test.root.join("go");
+    let command = format!("until [ -e '{}' ]; do sleep 0.05; done", gate.display());
+    let api = MockApi::start(vec![(200, tool_reply("", "Bash", json!({ "command": command }))), (200, text_reply("Both done."))]).await;
+    fixture.manager.set_options(AgentOptions { total: Limits { day: Some(1.0), week: None }, permission_mode: "allowAll".into(), ..api.options() });
+    let id = fixture.manager.create_with(&fixture.project.id, "One", Some(on_test("m")), None).unwrap().agent.id;
+    fixture.wait_until(|| kinds(&fixture.manager.transcript(&id).unwrap()).contains(&"tool")).await;
+    fixture.manager.send(&id, "And two").unwrap();
+    spend(&fixture, 2.0);
+    std::fs::write(&gate, "").unwrap();
+    fixture.wait_until(|| held(&fixture, &id)).await;
+    assert_eq!(api.count(), 1, "the message makes no request either");
+    let told = fixture.host.notifications.lock().unwrap().clone();
+    assert!(!told.iter().any(|(_, body)| body.starts_with("Finished")), "{told:?}");
+
+    a_day_passes(&fixture.manager);
+    fixture.manager.look_at_limits();
+    fixture.wait_until(|| api.count() == 2).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let asked = api.request(1)["messages"].to_string();
+    assert_eq!(asked.matches("And two").count(), 1, "{asked}");
+    assert!(!held(&fixture, &id));
+}
+
+#[tokio::test]
 async fn claude_code_stops_once_its_call_is_answered_and_its_turn_costs_what_it_says_in_the_end() {
     let fixture = Fixture::new("total-claude");
     fixture.manager.set_options(daily(1.0));

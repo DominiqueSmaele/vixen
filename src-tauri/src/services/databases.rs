@@ -141,8 +141,48 @@ impl ServiceManager {
             let _ = std::fs::remove_file(&file);
             return Err(error);
         }
+        if instance.kind() == "mysql"
+            && let Err(error) = self.keep_defaults(&instance, name, &file).await
+        {
+            let _ = std::fs::remove_file(&file);
+            return Err(error);
+        }
         let size = std::fs::metadata(&file).map(|meta| meta.len()).unwrap_or(0);
         Ok(Snapshot { id: file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(), taken_at: stamp, size })
+    }
+
+    /// End the MySQL dump `file` of `name` with the database's own character set and collation,
+    /// which new tables get: mysqldump writes only those of the tables there are.
+    async fn keep_defaults(&self, instance: &Instance, name: &str, file: &Path) -> Result<(), String> {
+        use std::io::Write;
+        let port = self.service_config(instance).port.to_string();
+        let mut command = Command::new(self.binary_path(instance, "mysql"));
+        command.args(["-uroot", "-h127.0.0.1", &format!("-P{port}"), "-N", "-B", "-e", "SELECT @@character_set_database, @@collation_database", name]);
+        let said = self.run_captured(&mut command, None).await?;
+        let plain = |word: &&str| word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let words: Vec<&str> = said.split_whitespace().filter(plain).collect();
+        let [set, collation] = words.as_slice() else { return Err("Vixen couldn't read the database's character set, so no snapshot was taken.".into()) };
+        // Without a name it's about the database the dump is loaded into.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(file)
+            .and_then(|mut dump| writeln!(dump, "\nALTER DATABASE CHARACTER SET {set} COLLATE {collation};"))
+            .map_err(|error| format!("Vixen couldn't finish the snapshot: {error}"))
+    }
+
+    /// Give the PostgreSQL database `to` the settings made on `from` with ALTER DATABASE, such as
+    /// its search path, which a dump leaves out.
+    async fn copy_settings(&self, instance: &Instance, from: &str, to: &str) -> Result<(), String> {
+        let port = self.service_config(instance).port.to_string();
+        let mut command = Command::new(self.binary_path(instance, "psql"));
+        command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "-d", from, "-v", "ON_ERROR_STOP=1", "-q", "-c"]);
+        // Connected to `from`, its settings are the current ones. Their names are the server's own.
+        command.arg(format!(
+            "DO $$ DECLARE setting text; BEGIN FOR setting IN SELECT split_part(unnest(setconfig), '=', 1) FROM pg_db_role_setting \
+             JOIN pg_database ON pg_database.oid = setdatabase WHERE datname = current_database() AND setrole = 0 \
+             LOOP EXECUTE format('ALTER DATABASE %I SET %s FROM CURRENT', '{to}', setting); END LOOP; END $$"
+        ));
+        self.run_captured(&mut command, None).await.map(|_| ())
     }
 
     /// Replace `name` with what it held in `snapshot`. The snapshot is loaded into a database of
@@ -161,6 +201,12 @@ impl ServiceManager {
         }
 
         if instance.kind() == "postgres" {
+            // One deleted since the snapshot has no settings to keep.
+            let there = self.databases(&instance.id).await?.iter().any(|database| database.name == name && database.size.is_some());
+            if there && let Err(error) = self.copy_settings(&instance, name, &scratch).await {
+                let _ = self.drop_database(&instance.id, &scratch).await;
+                return Err(format!("{} “{name}” is as it was.", sentence(&error)));
+            }
             // PostgreSQL renames a database, so the loaded copy simply takes the old one's place.
             if let Err(error) = self.drop_database(&instance.id, name).await {
                 let _ = self.drop_database(&instance.id, &scratch).await;
@@ -293,8 +339,9 @@ mod tests {
 
         let ran = brew.calls();
         assert!(ran[1].contains("--exit-on-error -d vixen_restore_"), "{ran:?}");
-        assert!(ran[2].starts_with("dropdb") && ran[2].ends_with("-- shop"), "{ran:?}");
-        assert!(ran[3].starts_with("psql") && ran[3].ends_with("RENAME TO \"shop\""), "the loaded copy takes its place: {ran:?}");
+        let (dropped, renamed) = (ran.len() - 2, ran.len() - 1);
+        assert!(ran[dropped].starts_with("dropdb") && ran[dropped].ends_with("-- shop"), "{ran:?}");
+        assert!(ran[renamed].starts_with("psql") && ran[renamed].ends_with("RENAME TO \"shop\""), "the loaded copy takes its place: {ran:?}");
     }
 
     #[test]

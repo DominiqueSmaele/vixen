@@ -3342,6 +3342,9 @@ function startAgent(projectId: string | undefined, prompt: string): Promise<void
 
 async function createAgent(projectId: string, prompt: string): Promise<void> {
     const attached = agentState.attachments[`new:${projectId}`] ?? [];
+    // Starting can take a while: what's picked, typed or opened meanwhile isn't this task's.
+    const picked = newTaskPicks();
+    const opened = agentState.selectedAgentId;
     const choice = agentState.modelChoice ? Settings.parseChoice(agentState.modelChoice) : null;
     const effort = agentState.effortChoice;
     const permissionMode = agentState.permissionChoice;
@@ -3364,18 +3367,41 @@ async function createAgent(projectId: string, prompt: string): Promise<void> {
     };
     const created = await call<AgentView>('create_agent', { ...asked, files: await Attachments.filesOf(attached) });
     agentState.attachments[`new:${projectId}`] = (agentState.attachments[`new:${projectId}`] ?? []).filter((attachment) => !attached.includes(attachment));
-    agentState.baseChoice = null;
-    agentState.onBaseChoice = false;
-    agentState.dismissedPullRequest = null;
-    agentState.afterChoice = null;
-    agentState.stackChoice = null;
-    agentState.leadChoice = false;
-    agentState.drafts[`new:${projectId}`] = '';
-    agentState.modelChoice = null;
-    agentState.effortChoice = null;
-    agentState.permissionChoice = null;
+    if (JSON.stringify(newTaskPicks()) === JSON.stringify(picked)) {
+        agentState.baseChoice = null;
+        agentState.onBaseChoice = false;
+        agentState.dismissedPullRequest = null;
+        agentState.afterChoice = null;
+        agentState.stackChoice = null;
+        agentState.leadChoice = false;
+        agentState.modelChoice = null;
+        agentState.effortChoice = null;
+        agentState.permissionChoice = null;
+    }
+    const left = Agents.draftAfterStart(prompt, agentState.drafts[`new:${projectId}`] ?? '');
+    agentState.drafts[`new:${projectId}`] = left;
     agentState.agents = Agents.upsertById(agentState.agents, created);
-    await selectAgent(created.id);
+    if (!left && state.view === 'agents' && agentState.selectedAgentId === opened && newTaskProject()?.id === picked.projectId) {
+        await selectAgent(created.id);
+        return;
+    }
+    renderTaskList();
+    toast(`Started “${created.title}”.`);
+    const input = $<HTMLTextAreaElement>('#new-agent-input');
+    if (!input || newTaskProject()?.id !== projectId) return;
+    // Only the message that went leaves the box, so typing goes on where it was.
+    const fromEnd = input.value.length - input.selectionStart;
+    input.value = left;
+    input.setSelectionRange(Math.max(0, left.length - fromEnd), Math.max(0, left.length - fromEnd));
+    autosize(input);
+    const form = input.form;
+    if (form) refreshAttachments(form);
+}
+
+/** What the new-task composer has picked, for which project. */
+function newTaskPicks() {
+    const { baseChoice, onBaseChoice, dismissedPullRequest, afterChoice, stackChoice, leadChoice, modelChoice, effortChoice, permissionChoice } = agentState;
+    return { projectId: newTaskProject()?.id, baseChoice, onBaseChoice, dismissedPullRequest, afterChoice, stackChoice, leadChoice, modelChoice, effortChoice, permissionChoice };
 }
 
 /** Whose commands the message box offers. */

@@ -280,10 +280,20 @@ impl AgentManager {
             }
             match self.open_pull_request_held(id, "").await {
                 Ok(_) => {
+                    // The project's commit hooks may have changed the files, as a formatter does: what counts is what was pushed.
+                    let worktree = agent.worktree.clone();
+                    let tree = tokio::task::spawn_blocking(move || git::run(&worktree, &["rev-parse", "HEAD^{tree}"]).ok()).await.ok().flatten();
+                    let pushed = tree.map_or_else(|| files.clone(), |tree| tree.trim().to_string());
+                    let reviewed_again = wish.review && pushed != files;
                     let _ = self.update(id, |saved| {
-                        saved.agent.merge_when_ready.pushed = Some(files);
+                        saved.agent.merge_when_ready.pushed = Some(pushed);
                         saved.agent.merge_when_ready.quiet_head = None;
                     });
+                    if reviewed_again {
+                        self.say(id, "A commit hook changed the files after their review, so a reviewer looks at them again.", false);
+                        self.advance_soon(id);
+                        return;
+                    }
                     self.say(id, "Vixen merges the pull request once its checks pass.", false);
                 }
                 // Stopped already, as its pull request was found merged or closed meanwhile.

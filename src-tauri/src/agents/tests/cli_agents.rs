@@ -1221,3 +1221,74 @@ async fn codex_and_gemini_hear_where_an_attached_file_is_and_gemini_may_look_in_
         }
     }
 }
+
+/// A fake `codex` that refuses to open a conversation until `claude.log.signed-in` is there, and
+/// answers for the thread only once `claude.log.hold-open` is gone.
+fn install_codex_opening_slowly(fixture: &Fixture) {
+    let start = "*'\"method\":\"thread/start\"'*) printf";
+    let slow = r#"*'"method":"thread/start"'*)
+      if [ ! -e "$FAKE_CLAUDE_LOG.signed-in" ]; then printf '%s\n' '{"id":'$id',"error":{"code":-32600,"message":"Not signed in."}}'; continue; fi
+      while [ -e "$FAKE_CLAUDE_LOG.hold-open" ]; do sleep 0.05; done
+      printf"#;
+    assert!(FAKE_CODEX.contains(start));
+    install(fixture, "codex", &FAKE_CODEX.replace(start, slow));
+}
+
+#[tokio::test]
+async fn an_agent_whose_cli_couldnt_open_a_conversation_starts_it_afresh_with_the_next_message() {
+    let fixture = Fixture::new("codex-not-signed-in");
+    install_codex_opening_slowly(&fixture);
+    let id = fixture.manager.create_with(&fixture.project.id, "Look around", Some(codex("")), None).unwrap().agent.id;
+    let view = fixture.wait_for(&id, AgentStatus::Idle).await;
+    let said = entry_texts(&fixture.manager.transcript(&id).unwrap());
+    assert!(said.contains("Codex couldn't start a conversation: Not signed in."), "{said}");
+    assert!(!view.running, "a Codex that opened nothing isn't kept");
+
+    std::fs::write(fixture.test.root.join("claude.log.signed-in"), "").unwrap();
+    fixture.manager.send(&id, "Try again").unwrap();
+    fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Got it")).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(turns_sent_to_codex(&fixture), ["Try again"]);
+}
+
+#[tokio::test]
+async fn an_agent_stopped_while_its_cli_opens_the_conversation_never_starts_on_the_message() {
+    let fixture = Fixture::new("codex-stopped-opening");
+    install_codex_opening_slowly(&fixture);
+    let hold = fixture.test.root.join("claude.log.hold-open");
+    std::fs::write(fixture.test.root.join("claude.log.signed-in"), "").unwrap();
+    std::fs::write(&hold, "").unwrap();
+    let id = fixture.manager.create_with(&fixture.project.id, "Look around", Some(codex("")), None).unwrap().agent.id;
+    fixture.wait_until(|| sent_methods(&fixture).contains(&"thread/start".to_string())).await;
+    fixture.manager.stop(&id).unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert!(has_notice(&fixture, &id, "Stopped before it started."));
+
+    std::fs::remove_file(&hold).unwrap();
+    fixture.manager.send(&id, "Now go").unwrap();
+    fixture.wait_until(|| !turns_sent_to_codex(&fixture).is_empty()).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    assert_eq!(turns_sent_to_codex(&fixture), ["Now go"]);
+}
+
+#[tokio::test]
+async fn a_turn_that_a_waiting_message_follows_isnt_called_finished_checked_or_merged() {
+    let fixture = Fixture::new("codex-goes-on");
+    install_codex(&fixture);
+    fixture.manager.set_options(AgentOptions { permission_mode: "default".into(), ..AgentOptions::default() });
+    let id = fixture.manager.create_with(&fixture.project.id, "please-ask first", Some(codex("")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+    fixture.manager.set_merge_when_ready(&id, true, false).unwrap();
+    fixture.manager.send(&id, "please-hang on this").unwrap();
+    let request =
+        fixture.manager.transcript(&id).unwrap().into_iter().find_map(|entry| if let Entry::Permission { request_id, .. } = entry { Some(request_id) } else { None }).unwrap();
+    fixture.manager.answer_permission(&id, &request, true).unwrap();
+    fixture.wait_until(|| turns_sent_to_codex(&fixture).len() == 2 && kinds(&fixture.manager.transcript(&id).unwrap()).contains(&"turn_ended")).await;
+    // Longer than a merge would take to begin.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let view = fixture.agent(&id);
+    assert_eq!(view.agent.status, AgentStatus::Working, "it works on the second message");
+    assert!(view.running && !fixture.test.repo.join("x").exists(), "nothing merged or stopped it");
+    let told = fixture.host.notifications.lock().unwrap().clone();
+    assert!(!told.iter().any(|(_, body)| body.starts_with("Finished")), "{told:?}");
+}

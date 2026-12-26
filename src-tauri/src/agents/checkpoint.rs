@@ -41,13 +41,13 @@ impl AgentManager {
     pub fn restore_checkpoint(&self, id: &str, entry: usize) -> Result<(), String> {
         // Not while the files are merged, committed or rebased: that would mix the two.
         let _restoring = self.start_git_work_now(id, super::RESTORING)?;
-        let (status, worktree, commit, message, (base_commit, base_branch)) = self.with_agent(id, |saved| {
+        let (status, worktree, commit, message, (branch, base_commit, base_branch)) = self.with_agent(id, |saved| {
             let commit = saved.agent.checkpoints.iter().find(|checkpoint| checkpoint.entry == entry).map(|checkpoint| checkpoint.commit.clone());
             let message = match saved.transcript.entries.get(entry) {
                 Some(Entry::User { text, .. }) => excerpt(text),
                 _ => String::new(),
             };
-            (saved.agent.status, saved.agent.worktree.clone(), commit, message, (saved.agent.base_commit.clone(), saved.agent.base_branch.clone()))
+            (saved.agent.status, saved.agent.worktree.clone(), commit, message, (saved.agent.branch.clone(), saved.agent.base_commit.clone(), saved.agent.base_branch.clone()))
         })?;
         if self.is_archived(id) {
             return Err(super::ARCHIVED.into());
@@ -56,6 +56,8 @@ impl AgentManager {
         if matches!(status, AgentStatus::Working | AgentStatus::NeedsYou | AgentStatus::Preparing) {
             return Err("The agent is still working. Stop it, or wait for its turn to end, then restore the files.".into());
         }
+        // Restoring moves the branch the worktree is on: only ever the task's own.
+        git::check_worktree(&worktree, &branch)?;
         // How things are now, in case the user wants them back: git keeps it under the agent's
         // checkpoints. Without it, restoring would throw the work away for good.
         git::checkpoint(&worktree, id).map_err(|error| format!("{error} So nothing was restored, and the files are as they were."))?;

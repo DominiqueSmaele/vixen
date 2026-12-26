@@ -392,10 +392,15 @@ impl AgentManager {
     /// Snapshot what `agent` hasn't committed, from before teardown touches anything, and save
     /// which snapshot that is. Only once this went through may its worktree go.
     async fn save_work(&self, agent: &Agent) -> Result<(), String> {
-        let (worktree, agent_id) = (agent.worktree.clone(), agent.id.clone());
-        let work = tokio::task::spawn_blocking(move || if git::has_uncommitted_changes(&worktree)? { git::checkpoint(&worktree, &agent_id).map(Some) } else { Ok(None) })
-            .await
-            .map_err(|e| e.to_string())??;
+        let (worktree, agent_id, base) = (agent.worktree.clone(), agent.id.clone(), agent.base_commit.clone());
+        let work = tokio::task::spawn_blocking(move || {
+            let changed = git::has_uncommitted_changes(&worktree)?;
+            // A snapshot has only which commit a submodule is at, not what's in it.
+            git::check_submodules(&worktree, &base)?;
+            if changed { git::checkpoint(&worktree, &agent_id).map(Some) } else { Ok(None) }
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         self.update_on_disk(&agent.id, |saved| {
             if let Some(archived) = &mut saved.agent.archived {
                 archived.work = work;

@@ -93,6 +93,103 @@ pub fn has_submodules(worktree: &Path) -> Result<bool, String> {
     submodules(worktree, &[]).map(|paths| !paths.is_empty())
 }
 
+/// Refuse to go on when a submodule in `worktree` holds work that would go with the worktree:
+/// files changed in it, or commits its remote doesn't have. `base` is the commit the task started
+/// from, whose own submodule commits are no work of the task's.
+pub fn check_submodules(worktree: &Path, base: &str) -> Result<(), String> {
+    let at_work: Vec<String> = submodules(worktree, &[])?
+        .into_iter()
+        .filter(|path| {
+            let pinned = run(worktree, &["rev-parse", "--verify", "--quiet", &format!("{base}:{path}")]).ok();
+            // One Vixen can't tell about may hold work too.
+            holds_work(&worktree.join(path), pinned.as_deref().map(str::trim)).unwrap_or(true)
+        })
+        .map(|path| format!("“{path}”"))
+        .collect();
+    match at_work.as_slice() {
+        [] => Ok(()),
+        [one] => Err(format!(
+            "The submodule {one} has work of its own that isn't pushed, which would be lost with this worktree. Commit and push it inside the submodule, or ask the agent to, then try again."
+        )),
+        several => Err(format!(
+            "The submodules {} have work of their own that isn't pushed, which would be lost with this worktree. Commit and push it inside each, or ask the agent to, then try again.",
+            several.join(", ")
+        )),
+    }
+}
+
+/// Whether the repository checked out in `folder` has changed files, or commits that neither its
+/// remotes nor `pinned` have. Its own settings may name programs, so git never reads them: it
+/// looks through an empty repository of Vixen's that borrows the other's objects and refs.
+fn holds_work(folder: &Path, pinned: Option<&str>) -> Result<bool, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let lens = std::env::temp_dir().join(format!("vixen-submodule-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let looked = holds_work_through(&lens, folder, pinned);
+    let _ = std::fs::remove_dir_all(&lens);
+    looked
+}
+
+fn holds_work_through(lens: &Path, folder: &Path, pinned: Option<&str>) -> Result<bool, String> {
+    let couldnt = |error: std::io::Error| format!("Couldn't look in the submodule {}: {error}", folder.display());
+    let git = folder.join(".git");
+    let git = if git.is_dir() {
+        git
+    } else {
+        let named = std::fs::read_to_string(&git).map_err(couldnt)?;
+        folder.join(named.trim().strip_prefix("gitdir:").unwrap_or_default().trim())
+    };
+    let git = std::fs::canonicalize(git).map_err(couldnt)?;
+    run(&std::env::temp_dir(), &["init", "--quiet", "--bare", "--template=", &lens.to_string_lossy()])?;
+    std::fs::create_dir_all(lens.join("objects/info")).map_err(couldnt)?;
+    std::fs::write(lens.join("objects/info/alternates"), format!("{}\n", git.join("objects").display())).map_err(couldnt)?;
+    std::fs::copy(git.join("HEAD"), lens.join("HEAD")).map_err(couldnt)?;
+    for file in ["packed-refs", "shallow"] {
+        if git.join(file).is_file() {
+            std::fs::copy(git.join(file), lens.join(file)).map_err(couldnt)?;
+        }
+    }
+    copy_refs(&git.join("refs"), &lens.join("refs")).map_err(couldnt)?;
+
+    let env = [("GIT_DIR", lens), ("GIT_WORK_TREE", folder)];
+    let look = |args: &[&str]| run_with(folder, args, &env);
+    if look(&["rev-parse", "--verify", "--quiet", "refs/stash"]).is_ok() {
+        return Ok(true);
+    }
+    let mut args = vec!["rev-list", "--count", "HEAD", "--branches", "--not", "--remotes"];
+    args.extend(pinned.filter(|commit| look(&["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_ok()));
+    if look(&args)?.trim() != "0" {
+        return Ok(true);
+    }
+    look(&["read-tree", "HEAD"])?;
+    if !look(&["status", "--porcelain", "--ignore-submodules=dirty"])?.trim().is_empty() {
+        return Ok(true);
+    }
+    // Those inside it the same way.
+    let inside = look(&["ls-files", "--stage", "-z"])?;
+    for (meta, path) in inside.split('\0').filter_map(|entry| entry.split_once('\t')).filter(|(meta, _)| meta.starts_with("160000 ")) {
+        let nested = folder.join(path);
+        if std::fs::symlink_metadata(nested.join(".git")).is_ok() && holds_work(&nested, meta.split(' ').nth(1))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Copy a repository's loose refs, which are small text files in folders; links are left out.
+fn copy_refs(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_refs(&entry.path(), &to.join(entry.file_name()))?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), to.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
 /// `git add --all`, without looking inside submodules (see `command`), which `add` has no
 /// option for: they're left out, and then only the commit each is at is staged.
 fn stage_all(worktree: &Path, env: &[(&str, &Path)]) -> Result<(), String> {
@@ -1369,6 +1466,51 @@ pub mod tests {
         assert!(has_uncommitted_changes(&worktree).unwrap());
         assert_eq!(subcommand(&["-c", "status=1", "--no-optional-locks", "diff", "status"]), Some(3));
         assert_eq!(subcommand(&["-c"]), None);
+    }
+
+    #[test]
+    fn a_submodules_own_work_is_found_without_running_what_its_settings_name() {
+        let test = TestRepo::new("submodule-work");
+        let worktree = test.worktree("one");
+        create_worktree(&test.repo, &worktree, "vixen/one", "main").unwrap();
+        let (sub, ran) = (worktree.join("sub"), test.root.join("ran"));
+        std::fs::create_dir_all(&sub).unwrap();
+        let commit = |folder: &Path, message: &str| {
+            run(folder, &["add", "."]).unwrap();
+            run(folder, &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "--quiet", "-m", message]).unwrap();
+        };
+        run(&sub, &["init", "--quiet", "--initial-branch=main"]).unwrap();
+        std::fs::write(sub.join(".gitattributes"), "*.txt filter=planted\n").unwrap();
+        std::fs::write(sub.join("a.txt"), "one\n").unwrap();
+        commit(&sub, "One");
+        assert!(commit_all(&worktree, "Add a submodule").unwrap());
+        let base = run(&worktree, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        run(&sub, &["config", "filter.planted.clean", &format!("touch '{}'; cat", ran.display())]).unwrap();
+        run(&sub, &["config", "core.fsmonitor", &format!("touch '{}'", ran.display())]).unwrap();
+
+        assert_eq!(check_submodules(&worktree, &base), Ok(()), "at the commit the task started from, unchanged");
+        assert!(check_submodules(&worktree, "main").is_err(), "a commit that's nowhere else");
+        std::fs::write(sub.join("a.txt"), "two\n").unwrap();
+        assert!(check_submodules(&worktree, &base).unwrap_err().contains("“sub”"), "a file changed in place");
+        assert!(!ran.exists(), "a program its settings name ran");
+
+        run(&sub, &["config", "--unset", "filter.planted.clean"]).unwrap();
+        run(&sub, &["config", "--unset", "core.fsmonitor"]).unwrap();
+        run(&sub, &["-c", "user.name=T", "-c", "user.email=t@example.com", "stash", "--quiet"]).unwrap();
+        assert!(check_submodules(&worktree, &base).is_err(), "stashed work");
+        run(&sub, &["stash", "drop", "--quiet"]).unwrap();
+        assert_eq!(check_submodules(&worktree, &base), Ok(()));
+        // A submodule in the submodule.
+        let inner = sub.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        run(&inner, &["init", "--quiet"]).unwrap();
+        std::fs::write(inner.join("b.txt"), "b\n").unwrap();
+        commit(&inner, "Inner");
+        commit(&sub, "With one inside");
+        assert!(commit_all(&worktree, "Move the submodule").unwrap());
+        assert_eq!(check_submodules(&worktree, "HEAD"), Ok(()));
+        std::fs::write(inner.join("new.txt"), "work\n").unwrap();
+        assert!(check_submodules(&worktree, "HEAD").is_err());
     }
 
     #[test]

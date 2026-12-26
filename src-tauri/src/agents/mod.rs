@@ -565,6 +565,12 @@ const ARCHIVING: &str = "Vixen is archiving this task.";
 /// ... while Vixen throws a task's work away.
 const DISCARDING: &str = "Vixen is discarding this task.";
 
+/// Whether a message was refused for something of Vixen's that passes, and that says so when it's
+/// done: a hold, or a git step in the task's worktree.
+fn waits_for_vixen(refused: &str) -> bool {
+    [hold::HELD, stack::SETTLING, FINISHING, COMMITTING, PUSHING, UPDATING, RESTORING, ARCHIVING, DISCARDING].contains(&refused)
+}
+
 /// How often a git step looks whether a change for the task's stack is done, and how many
 /// times: ten seconds in all.
 const SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
@@ -583,6 +589,8 @@ impl Drop for Finishing<'_> {
         if work.is_some_and(|work| work.settle_after) {
             self.manager.settle_soon(&self.id);
         }
+        // So did what its workers finished meanwhile.
+        self.manager.report_soon(&self.id);
     }
 }
 
@@ -2448,6 +2456,7 @@ impl AgentManager {
         let merged = tokio::task::spawn_blocking(move || -> Result<(String, bool), String> {
             let agent = merging;
             git::check_worktree(&agent.worktree, &agent.branch)?;
+            git::check_submodules(&agent.worktree, &agent.base_commit)?;
             // Pull requests merged on GitHub since: the base takes them first, as a new task's
             // does, or else the push after the merge would be refused.
             if pull_base {
@@ -3810,8 +3819,10 @@ impl AgentManager {
         };
         let mut held = false;
         let side = self.with_agent(id, |saved| saved.agent.side_of.is_some()).unwrap_or(false);
+        // Nor is one that messages sent during it follow: that turn has started already.
+        let goes_on = matches!(event, Event::TurnEnded { goes_on: true, .. });
         let mut check = match &event {
-            Event::TurnEnded { is_error: false, .. } if limit_wait.is_none() => self.check_command(id),
+            Event::TurnEnded { is_error: false, .. } if limit_wait.is_none() && !goes_on => self.check_command(id),
             _ => None,
         };
         let outcome = self.change_held(id, save, |saved, on_hold| {
@@ -3861,6 +3872,10 @@ impl AgentManager {
                     expired = saved.transcript.expire_permissions_but_plans();
                     if saved.transcript.pending_permissions() > 0 {
                         check = None;
+                    }
+                    if goes_on {
+                        saved.agent.status = if saved.transcript.pending_permissions() > 0 { AgentStatus::NeedsYou } else { AgentStatus::Working };
+                        return Some((index, settled, before != saved.agent.status));
                     }
                     if let Some(wait) = limit_wait.filter(|_| saved.transcript.pending_permissions() == 0) {
                         held = true;
@@ -3940,6 +3955,8 @@ impl AgentManager {
         if let Some(command) = check {
             self.refresh_standing(id);
             self.check_after_turn(id, command);
+        } else if goes_on {
+            self.refresh_standing(id);
         } else if held {
             self.refresh_standing(id);
             if limit_wait.is_some_and(|wait| wait.spending) {
@@ -4347,6 +4364,14 @@ impl AgentManager {
         let Err(input) = self.answer_plan(id, input) else { return };
         if let Some(process) = self.running.lock().unwrap().get(id) {
             let _ = process.input.send(input);
+        }
+    }
+
+    /// `kill`, of the run `token` only: a newer one stays.
+    fn kill_run(&self, id: &str, token: u64) {
+        let runs = self.running.lock().unwrap().get(id).is_some_and(|process| process.token == token);
+        if runs {
+            self.kill(id);
         }
     }
 

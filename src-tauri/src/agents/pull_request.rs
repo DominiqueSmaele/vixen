@@ -438,7 +438,7 @@ impl AgentManager {
             "MERGED" => {
                 // Squashed or rebased by hand on GitHub: the tasks built on it drop its own
                 // commits, as its base has them in another form.
-                let squashed = if self.above(id).is_empty() { None } else { self.squashed_onto(&agent, head).await };
+                let squashed = if self.built_on(id).is_empty() { None } else { self.squashed_onto(&agent, head).await };
                 let _ = self.update(id, |saved| {
                     saved.agent.merged = true;
                     saved.agent.merge_when_ready.on = false;

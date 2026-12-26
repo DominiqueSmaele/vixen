@@ -66,6 +66,8 @@ pub enum Event {
         tokens: Tokens,
         duration_ms: u64,
         summary: String,
+        /// Another turn starts right away, on messages sent during this one: the agent isn't done.
+        goes_on: bool,
     },
     /// How much of the Claude plan's session and weekly limits is used.
     Usage(Usage),
@@ -276,6 +278,7 @@ pub fn parse_line(line: &str) -> Vec<Event> {
                 tokens: Tokens::from_anthropic(&value["usage"]),
                 duration_ms: value["duration_ms"].as_u64().unwrap_or(0),
                 summary: value["result"].as_str().unwrap_or_default().to_string(),
+                goes_on: false,
             },
         ],
         _ => Vec::new(),
@@ -1034,7 +1037,8 @@ mod tests {
                     cost_usd: 0.0,
                     tokens: Tokens { input: 3, cache_read: 12000, cache_write: 800, output: 95 },
                     duration_ms: 2529,
-                    summary: "Created b.txt".into()
+                    summary: "Created b.txt".into(),
+                    goes_on: false,
                 }
             ]
         );
