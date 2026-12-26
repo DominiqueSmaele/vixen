@@ -1,6 +1,7 @@
 // The commands a message box offers after a slash: what's being typed, which commands match it
 // and what picking one does. No DOM here; commands.ts draws the menu.
 
+import { sends, type Press, type SendWith } from './sending-logic.ts';
 import type { ChatCommand } from './rust/ChatCommand.ts';
 
 /** What Vixen does itself for a command, instead of telling the agent. */
@@ -90,8 +91,15 @@ export function runsAtOnce(command: ChatCommand, message: string): boolean {
     return command.kind === 'command' && !command.argument_hint;
 }
 
-/** What a key does while the menu shows `count` commands, or null for a key it leaves alone. */
-export function menuKey(press: { key: string; shiftKey: boolean; metaKey: boolean; ctrlKey: boolean; altKey: boolean }, count: number): MenuKey | null {
+/**
+ * What a key does while the menu shows `count` commands, or null for a key it leaves alone. When
+ * ⌘Enter sends messages it runs a command too, and Enter only puts one in the message.
+ */
+export function menuKey(press: Press, count: number, sendWith: SendWith = 'enter'): MenuKey | null {
+    if (sendWith === 'command_enter' && press.key === 'Enter') {
+        if (sends(press, sendWith)) return count ? 'run' : null;
+        return count && !press.shiftKey && !press.metaKey && !press.ctrlKey && !press.altKey ? 'complete' : null;
+    }
     if (press.shiftKey || press.metaKey || press.ctrlKey || press.altKey) return null;
     if (press.key === 'Escape') return 'close';
     if (!count) return null;

@@ -7,8 +7,10 @@
 import * as Agents from './agents-logic.ts';
 import { agentIcons, agentState, answerOnce, autosize, elementFrom, loadTranscript, markdownOf, openAgent, selectAgent } from './agents.ts';
 import { $, call, closest, escapeHtml, need, pageCovered, showDialog, state, toast } from './app.ts';
+import { limitLine } from './spending-limit-logic.ts';
 import type { AgentView } from './rust/AgentView.ts';
 import type { Entry } from './rust/Entry.ts';
+import { sendHint, sendsMessage } from './sending.ts';
 import * as Side from './side-logic.ts';
 
 const sideState = {
@@ -231,7 +233,7 @@ export function renderSide(): void {
             <div id="side-status"></div>
             <form class="composer" id="side-composer">
                 <textarea id="side-input" rows="1" aria-label="Side question" spellcheck="false"></textarea>
-                <button class="send-button" type="submit" title="Ask (Enter)">${agentIcons.send}</button>
+                <button class="send-button" type="submit" ${sendHint('title', 'Ask ({key})')}>${agentIcons.send}</button>
             </form>`;
         Object.assign(shown, { for: over.id, head: '', status: '', blocks: [] });
         showDraft(over.id);
@@ -353,9 +355,10 @@ function permissionHtml(entry: Extract<Entry, { kind: 'permission' }>): string {
 function drawStatus(task: AgentView, side: AgentView | null): void {
     const line = $('#side-status');
     const limitReached = Agents.budgetState(withSideSpending(task))?.reached ?? false;
+    const limit = limitLine(side ?? task, state.spending?.reached);
     const stop = side ? '<button type="button" class="link-button" data-side="stop">Stop</button>' : '';
     let html = '';
-    switch (Side.sideStanding(side, sideState.asking.has(task.id), limitReached)) {
+    switch (Side.sideStanding(side, sideState.asking.has(task.id), limitReached || !!limit)) {
         case 'working':
             html = `<div class="status-line"><span class="spinner"></span> Looking into it…${stop}</div>`;
             break;
@@ -363,7 +366,7 @@ function drawStatus(task: AgentView, side: AgentView | null): void {
             html = `<div class="status-line attention">${agentIcons.shield} Waiting for your approval above${stop}</div>`;
             break;
         case 'limit':
-            html = `<div class="status-line attention">${agentIcons.coin} The task reached its spending limit.</div>`;
+            html = `<div class="status-line attention">${agentIcons.coin} ${escapeHtml(limit?.text ?? 'The task reached its spending limit.')}</div>`;
             break;
         case 'failed':
             html = `<div class="status-line error">${agentIcons.alert} It stopped with an error.<button type="button" class="link-button" data-side="continue">Try again</button></div>`;
@@ -416,7 +419,7 @@ export function initSide(): void {
         autosize(box);
     });
     overlay.addEventListener('keydown', (event) => {
-        if (event.key !== 'Enter' || event.shiftKey || event.isComposing || !(event.target instanceof HTMLTextAreaElement)) return;
+        if (!(event.target instanceof HTMLTextAreaElement) || !sendsMessage(event)) return;
         event.preventDefault();
         event.target.form?.requestSubmit();
     });

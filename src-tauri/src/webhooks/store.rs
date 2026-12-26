@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// How much of the app's answer is kept: enough to read an error page's message.
 const MAX_ANSWER: usize = 64 * 1024;
@@ -93,8 +93,8 @@ pub struct WebhookStore {
     /// Newest first.
     webhooks: Mutex<Vec<WebhookSummary>>,
     counter: AtomicU64,
-    /// How many are kept; adding one more deletes the oldest.
-    limit: usize,
+    /// How many are kept, as picked in Settings; adding one more deletes the oldest.
+    limit: AtomicUsize,
     /// How many bytes of bodies are kept, all together; past it the oldest go too. The newest
     /// is always kept.
     max_bytes: usize,
@@ -125,7 +125,39 @@ impl WebhookStore {
             }
         }
         webhooks.sort_by(|a, b| b.received_at.cmp(&a.received_at).then_with(|| b.id.cmp(&a.id)));
-        Self { dir, webhooks: Mutex::new(webhooks), counter: AtomicU64::new(0), limit: limit.max(1), max_bytes }
+        let store = Self { dir, webhooks: Mutex::new(webhooks), counter: AtomicU64::new(0), limit: AtomicUsize::new(limit), max_bytes };
+        // Webhooks kept under a higher limit.
+        store.prune();
+        store
+    }
+
+    /// Keep `limit` webhooks from now on, deleting the oldest past it at once.
+    pub fn set_limit(&self, limit: usize) {
+        self.limit.store(limit, Ordering::Relaxed);
+        self.prune();
+    }
+
+    /// How many webhooks `set_limit` would delete now.
+    pub fn past_limit(&self, limit: usize) -> usize {
+        let webhooks = self.webhooks.lock().unwrap();
+        webhooks.len() - self.keeps(&webhooks, limit)
+    }
+
+    /// How many of `webhooks`, newest first, stay with at most `limit` of them.
+    fn keeps(&self, webhooks: &[WebhookSummary], limit: usize) -> usize {
+        crate::kept::newest(webhooks.iter().map(|webhook| webhook.size), limit, self.max_bytes)
+    }
+
+    /// Delete the oldest webhooks past the limits.
+    fn prune(&self) {
+        let doomed: Vec<String> = {
+            let mut webhooks = self.webhooks.lock().unwrap();
+            let keep = self.keeps(&webhooks, self.limit.load(Ordering::Relaxed));
+            webhooks.split_off(keep).into_iter().map(|webhook| webhook.id).collect()
+        };
+        for id in &doomed {
+            self.remove_files(id);
+        }
     }
 
     pub fn list(&self) -> Vec<WebhookSummary> {
@@ -172,24 +204,8 @@ impl WebhookStore {
             self.remove_files(&id);
             return Err(error);
         }
-        let doomed: Vec<String> = {
-            let mut webhooks = self.webhooks.lock().unwrap();
-            webhooks.insert(0, summary.clone());
-            let mut total = 0;
-            let keep = webhooks
-                .iter()
-                .take(self.limit)
-                .take_while(|webhook| {
-                    let first = total == 0;
-                    total += webhook.size.max(1);
-                    first || total <= self.max_bytes
-                })
-                .count();
-            webhooks.split_off(keep).into_iter().map(|webhook| webhook.id).collect()
-        };
-        for id in &doomed {
-            self.remove_files(id);
-        }
+        self.webhooks.lock().unwrap().insert(0, summary.clone());
+        self.prune();
         Ok(summary)
     }
 
@@ -339,6 +355,23 @@ mod tests {
         assert!(dir.join(format!("{}.body", middle.id)).exists());
         let reopened: Vec<String> = WebhookStore::open(dir, 2, usize::MAX).list().into_iter().map(|webhook| webhook.id).collect();
         assert_eq!(reopened, [newest.id, middle.id]);
+    }
+
+    #[test]
+    fn a_lower_limit_deletes_as_many_of_the_oldest_as_it_said_and_a_higher_one_none() {
+        let dir = folder("limit-change");
+        let store = WebhookStore::open(dir.clone(), 4, usize::MAX);
+        for path in ["/1", "/2", "/3", "/4"] {
+            store.add(caught(path, Err("down".into()))).unwrap();
+        }
+        let paths = |store: &WebhookStore| store.list().into_iter().map(|webhook| webhook.path).collect::<Vec<_>>();
+        assert_eq!((store.past_limit(10), store.past_limit(3)), (0, 1));
+        store.set_limit(10);
+        assert_eq!(paths(&store).len(), 4);
+        store.set_limit(3);
+        assert_eq!(paths(&store), ["/4", "/3", "/2"]);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3 * FILES.len(), "their files are gone too");
+        assert_eq!(paths(&WebhookStore::open(dir, 1, usize::MAX)), ["/4"], "and one lowered just before Vixen closed holds when it opens");
     }
 
     #[test]

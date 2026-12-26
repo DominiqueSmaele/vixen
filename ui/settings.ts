@@ -53,16 +53,20 @@ import {
     showDialog,
     stackEnvHtml,
     state,
+    takeMailsKept,
     toast,
 } from './app.ts';
 import { ContextMenu } from './context-menu.ts';
 import * as Look from './look-logic.ts';
 import { applyLook } from './look.ts';
+import { sendKeys, sendWithFrom, sendWithHelp } from './sending-logic.ts';
+import { takeSendWith } from './sending.ts';
 import * as Settings from './settings-logic.ts';
+import * as Limits from './spending-limit-logic.ts';
 import { checkResult } from './updates-logic.ts';
 import { refreshUpdateStatus, restartToUpdate, updateState } from './updates.ts';
 import { claudeAccountsHtml, refreshSignIns } from './claude-accounts.ts';
-import { webhooksSectionHtml } from './webhooks.ts';
+import { takeWebhooksKept, webhooksSectionHtml } from './webhooks.ts';
 
 type SettingsState = {
     view: SettingsView | null;
@@ -83,9 +87,13 @@ type SettingsState = {
     measuring: boolean;
     cleaningUp: boolean;
     askingAge: boolean;
+    /** Counting what keeping fewer mails or webhooks deletes, or asking whether to. */
+    askingKept: boolean;
     cleanUpPreview: CleanUpPreview | null;
     /** What macOS can dictate in; empty until it has said. */
     dictationLanguages: DictationLanguage[];
+    /** The spending limit the user types an amount of their own for. */
+    customLimit: Limits.LimitKey | null;
 };
 
 /** A choice in a dropdown or segmented control. */
@@ -118,9 +126,11 @@ const settingsState: SettingsState = {
     cleaningUp: false,
     /** Counting what a newly picked age deletes, or asking whether to. */
     askingAge: false,
+    askingKept: false,
     /** What Vixen deletes by itself, and which old tasks it keeps; null while it never does. */
     cleanUpPreview: null,
     dictationLanguages: [],
+    customLimit: null,
 };
 
 const MAX_MODEL_GROUPS = 150;
@@ -241,6 +251,18 @@ function dropdownHtml(key: string, value: string, options: Option[]): string {
                     : ''
             }
         </div>`;
+}
+
+/** A spending limit for all agents: a menu of amounts, or a field for the user's own once they pick Custom. */
+function limitHtml(key: Limits.LimitKey, value: string): string {
+    if (settingsState.customLimit !== key || drawingWhole) return dropdownHtml(key, value, Limits.limitOptions(key, value));
+    const label = key === 'daily_limit' ? 'Daily limit' : 'Weekly limit';
+    return `
+        <form class="inline-form" data-limit-form="${key}">
+            <input type="text" class="input input-port" id="custom-limit" name="amount" inputmode="decimal" aria-label="${label} in dollars" value="${escapeHtml(value)}" placeholder="$25" autocomplete="off" spellcheck="false">
+            <button class="button" type="submit">Save</button>
+            <button class="link-button" type="button" data-cancel-limit>Cancel</button>
+        </form>`;
 }
 
 /** What a row can have besides its text and control. */
@@ -381,6 +403,12 @@ function generalSectionHtml(view: SettingsView): string {
                 rowHtml('Keyboard shortcuts', 'See them all, and change any.', '<button class="button" type="button" data-show-shortcuts>Change</button>', {
                     words: 'keybinding keybindings key bindings hotkey hotkeys',
                 }) +
+                rowHtml(
+                    'Send messages with',
+                    escapeHtml(sendWithHelp(sendWithFrom(view.preferences.send_with))),
+                    segmentedHtml('send_with', sendWithFrom(view.preferences.send_with), sendKeys),
+                    { words: 'return key new line newline submit command cmd' },
+                ) +
                 rowHtml('Setup', 'See what Vixen found on this Mac.', '<button class="button" type="button" data-open-setup>Open Setup</button>', {
                     words: 'onboarding welcome wizard install',
                 }),
@@ -443,19 +471,65 @@ function reviewerModelHtml(view: SettingsView): string {
     });
 }
 
-/** Saved prompts, to remove ones no longer wanted. They're saved from the composer. */
+/** Saved prompts to start agents with, each to change or remove, then one to add another. */
 function templatesHtml(templates: Template[]): string {
-    if (!templates.length) return rowHtml('Templates', 'Save one from the composer’s Templates menu.', '', { words: 'saved prompts snippets' });
-    return templates
-        .map((template, index) =>
-            rowHtml(
-                index === 0 ? `Templates · ${escapeHtml(template.name)}` : escapeHtml(template.name),
-                ownHelpHtml(Settings.templatePreview(template.text)),
-                `<button class="button" data-delete-template="${escapeHtml(template.name)}">Remove</button>`,
-                { words: 'saved prompts snippets templates', key: `template:${template.name}` },
-            ),
-        )
-        .join('');
+    const words = 'saved prompts snippets templates';
+    const rows = templates.map((template) =>
+        rowHtml(
+            escapeHtml(template.name),
+            ownHelpHtml(Settings.templatePreview(template.text)),
+            `<button class="button" type="button" data-edit-template="${escapeHtml(template.name)}" aria-label="${escapeHtml(`Edit “${template.name}”`)}">Edit</button>
+             <button class="button" type="button" data-delete-template="${escapeHtml(template.name)}" aria-label="${escapeHtml(`Remove “${template.name}”`)}">Remove</button>`,
+            { words, key: `template:${template.name}` },
+        ),
+    );
+    const add = rowHtml(
+        templates.length ? 'Another template' : 'Templates',
+        'Prompts to start agents from, in the composer’s + menu.',
+        '<button class="button" type="button" data-new-template>New Template</button>',
+        { words, key: 'new-template' },
+    );
+    return rows.join('') + add;
+}
+
+/** Show the templates as saved now, here and in the composer. */
+function takeTemplates(templates: Template[]): void {
+    agentState.templates = templates;
+    if (!settingsState.view) return;
+    settingsState.view.templates = templates;
+    redrawSettings();
+}
+
+/** Make a template, or change the one called `original`, in a dialog that asks again until it can be saved. */
+async function editTemplate(original: string | null, typed: Template): Promise<void> {
+    const asked = showDialog({
+        title: original === null ? 'New template' : 'Edit template',
+        body: `
+            <div class="form-stack">
+                <label class="field">
+                    <span class="field-label">Name</span>
+                    <input class="input" id="template-name" value="${escapeHtml(typed.name)}" placeholder="Upgrade dependencies">
+                </label>
+                <label class="field">
+                    <span class="field-label">Prompt</span>
+                    <textarea class="input" id="template-text" rows="8" placeholder="Update the dependencies, run the tests and fix what breaks.">${escapeHtml(typed.text)}</textarea>
+                </label>
+            </div>`,
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: original === null ? 'Add Template' : 'Save', value: 'save', className: 'button-primary' },
+        ],
+    });
+    $('#template-name')?.focus();
+    const result = await asked;
+    if (!result) return;
+    const template = { name: $<HTMLInputElement>('#template-name')?.value ?? '', text: $<HTMLTextAreaElement>('#template-text')?.value ?? '' };
+    try {
+        takeTemplates(await call<Template[]>('edit_template', { original, ...template }));
+    } catch {
+        // `call` said why, such as a name another template has: nothing typed is lost.
+        await editTemplate(original, template);
+    }
 }
 
 /** Show the schedules as saved now. */
@@ -524,40 +598,64 @@ function agentsSectionHtml(view: SettingsView): string {
                 ),
         ) +
         sectionHtml(
-            'Tasks',
+            'Starting tasks',
             rowHtml(
                 'Worktrees when needed',
                 'Set up a worktree only once an agent changes something.',
                 toggleHtml('worktree_when_needed', preferences.worktree_when_needed ?? true),
             ) +
-                rowHtml('Code map', 'Agents look up your code instead of reading whole files.', toggleHtml('code_map', preferences.code_map ?? true), { words: 'index codebase' }) +
-                rowHtml(
-                    'Auto-start dev servers',
-                    'When a task’s worktree is ready, and when you open it.',
-                    toggleHtml('auto_start_dev_servers', preferences.auto_start_dev_servers ?? false),
-                    { words: 'preview run app automatically' },
-                ) +
-                rowHtml('Split big requests', 'Agents suggest one task per feature you ask for.', toggleHtml('split_requests', preferences.split_requests ?? true)) +
-                rowHtml('Tell agents about conflicts', 'When another task changes the same lines.', toggleHtml('tell_conflicts', preferences.tell_conflicts ?? true), {
-                    words: 'merge conflict overlap',
-                }) +
-                rowHtml('Runtime context', 'Agents see each request’s queries, logs, jobs and HTTP calls.', toggleHtml('runtime_context', preferences.runtime_context ?? false)) +
                 rowHtml(
                     'Pull before starting',
                     'When your base branch is behind, new tasks and merges pull it first.',
                     toggleHtml('pull_base_branch', preferences.pull_base_branch ?? true),
                 ) +
                 rowHtml(
-                    'Agents at once',
-                    escapeHtml(Settings.maxAgentsHelp(preferences.max_agents)),
-                    dropdownHtml('max_agents', preferences.max_agents ?? '', Settings.maxAgents),
-                    { words: 'parallel concurrent maximum queue limit' },
+                    'Auto-start dev servers',
+                    'When a task’s worktree is ready, and when you open it.',
+                    toggleHtml('auto_start_dev_servers', preferences.auto_start_dev_servers ?? false),
+                    { words: 'preview run app automatically' },
                 ) +
+                rowHtml('Split big requests', 'Agents suggest one task per feature you ask for.', toggleHtml('split_requests', preferences.split_requests ?? true)),
+        ) +
+        sectionHtml(
+            'While tasks work',
+            rowHtml('Code map', 'Agents look up your code instead of reading whole files.', toggleHtml('code_map', preferences.code_map ?? true), { words: 'index codebase' }) +
+                rowHtml('Runtime context', 'Agents see each request’s queries, logs, jobs and HTTP calls.', toggleHtml('runtime_context', preferences.runtime_context ?? false)) +
+                rowHtml('Tell agents about conflicts', 'When another task changes the same lines.', toggleHtml('tell_conflicts', preferences.tell_conflicts ?? true), {
+                    words: 'merge conflict overlap',
+                }) +
+                rowHtml(
+                    'Keep the Mac awake',
+                    'Also while waiting for the Claude limit. A closed lid on battery still sleeps.',
+                    toggleHtml('keep_awake', preferences.keep_awake ?? true),
+                    { words: 'sleep caffeinate' },
+                ),
+        ) +
+        sectionHtml(
+            'Limits',
+            rowHtml('Agents at once', escapeHtml(Settings.maxAgentsHelp(preferences.max_agents)), dropdownHtml('max_agents', preferences.max_agents ?? '', Settings.maxAgents), {
+                words: 'parallel concurrent maximum queue limit',
+            }) +
                 rowHtml(
                     'Spending limit',
                     escapeHtml(Settings.agentBudgetHelp(preferences.agent_budget)),
-                    dropdownHtml('agent_budget', preferences.agent_budget ?? '', Settings.agentBudgets),
-                    { words: 'budget cost money price' },
+                    dropdownHtml('agent_budget', preferences.agent_budget ?? '', Settings.agentBudgets(preferences.agent_budget ?? '')),
+                    { words: 'budget cost money price amount' },
+                ) +
+                rowHtml('Daily limit', 'Stops all agents until midnight, then they go on by themselves.', limitHtml('daily_limit', preferences.daily_limit ?? ''), {
+                    words: 'spending budget cost money price total all agents day',
+                }) +
+                rowHtml('Weekly limit', 'Last 7 days. Claude plans count at API prices, Codex and Gemini not at all.', limitHtml('weekly_limit', preferences.weekly_limit ?? ''), {
+                    words: 'spending budget cost money price total all agents week',
+                }) +
+                rowHtml('Checks at once', 'The rest wait. They share the Mac’s cores.', dropdownHtml('checks_at_once', preferences.checks_at_once ?? '2', Settings.checksAtOnce), {
+                    words: 'parallel concurrent maximum tests cpu queue limit',
+                }) +
+                rowHtml(
+                    'Time limit for scripts',
+                    'Setup scripts and checks that take longer are stopped.',
+                    dropdownHtml('script_timeout', preferences.script_timeout ?? '15', Settings.scriptTimeouts),
+                    { words: 'timeout minutes tests maximum' },
                 ) +
                 rowHtml(
                     'Summarize long chats at',
@@ -565,6 +663,18 @@ function agentsSectionHtml(view: SettingsView): string {
                     dropdownHtml('compact_at', preferences.compact_at ?? '400000', Settings.compactAt),
                     { words: 'compact context window summary' },
                 ) +
+                rowHtml(
+                    'Go on after the Claude limit',
+                    'Stopped and queued tasks continue once it resets.',
+                    toggleHtml('continue_after_limit', preferences.continue_after_limit ?? true),
+                    { words: 'resume rate usage' },
+                ),
+        ) +
+        sectionHtml(
+            'When tasks finish',
+            rowHtml('Review rounds', 'After this many, the merge is left to you.', dropdownHtml('review_rounds', preferences.review_rounds ?? '3', Settings.reviewRounds), {
+                words: 'code review merge when ready maximum reviewer',
+            }) +
                 rowHtml(
                     'Keep tasks merged in Vixen',
                     'In the archive, with their conversation. Otherwise they’re deleted.',
@@ -574,18 +684,6 @@ function agentsSectionHtml(view: SettingsView): string {
                     'Auto-archive tasks merged on GitHub',
                     'Once idle. Needs “GitHub pull requests” switched on.',
                     toggleHtml('archive_merged_on_github', preferences.archive_merged_on_github ?? false),
-                ) +
-                rowHtml(
-                    'Keep the Mac awake',
-                    'Also while waiting for the Claude limit. A closed lid on battery still sleeps.',
-                    toggleHtml('keep_awake', preferences.keep_awake ?? true),
-                    { words: 'sleep caffeinate' },
-                ) +
-                rowHtml(
-                    'Go on after the Claude limit',
-                    'Stopped and queued tasks continue once it resets.',
-                    toggleHtml('continue_after_limit', preferences.continue_after_limit ?? true),
-                    { words: 'resume rate usage' },
                 ),
         ) +
         sectionHtml(
@@ -596,8 +694,9 @@ function agentsSectionHtml(view: SettingsView): string {
                      <div class="settings-help">Added to every agent’s instructions.</div>
                  </div>
                  <textarea class="input settings-textarea" id="settings-instructions" rows="4" spellcheck="false" placeholder="For example: run the affected tests before you finish, and keep commits small.">${escapeHtml(preferences.instructions)}</textarea>
-             </div>` + templatesHtml(view.templates ?? []),
-        )
+             </div>`,
+        ) +
+        sectionHtml('Templates', templatesHtml(view.templates ?? []))
     );
 }
 
@@ -814,14 +913,52 @@ function soundControlHtml(view: SettingsView, key: SoundPreference): string {
 
 function notificationsSectionHtml(view: SettingsView): string {
     const preferences = view.preferences;
-    return sectionHtml(
+    const general = sectionHtml(
         'Notifications',
-        rowHtml('Banners', 'Notify when an agent needs you or finishes.', toggleHtml('banners', preferences.banners), { words: 'alerts' }) +
+        rowHtml('Banners', 'Off plays only the sound.', toggleHtml('banners', preferences.banners), { words: 'alerts notify' }) +
             rowHtml('Sound when done', 'A task finished, or a mail was caught.', soundControlHtml(view, 'sound'), { words: 'audio chime alert' }) +
             rowHtml('Sound when it needs you', 'A task asks for permission, has a plan, or failed.', soundControlHtml(view, 'needs_you_sound'), { words: 'audio chime alert' }) +
             rowHtml('New mail', 'Also notify when a mail is caught.', toggleHtml('mail_notifications', preferences.mail_notifications)) +
-            phoneRowsHtml(view),
+            quietHoursRowsHtml(preferences),
     );
+    const events = sectionHtml(
+        'Notify about',
+        Settings.notifyEvents.map((row) => eventRowHtml(preferences, row)).join(''),
+        '',
+        'The end of a snooze notifies you whatever you pick.',
+    );
+    return general + events + sectionHtml('Phone', phoneRowsHtml(view));
+}
+
+/** The switch for quiet hours, and once it's on, from when to when. */
+function quietHoursRowsHtml(preferences: Preferences): string {
+    const { quiet_hours: on, quiet_from: from, quiet_to: to } = preferences;
+    const row = rowHtml('Quiet hours', 'No banners, sounds or phone notifications.', toggleHtml('quiet_hours', on), {
+        words: 'do not disturb dnd night sleep silence mute focus time',
+    });
+    if (!on) return row;
+    return (
+        row +
+        rowHtml(
+            'Quiet from',
+            Settings.quietTimesHelp(from, to),
+            `<div class="control-group quiet-times">
+                 ${dropdownHtml('quiet_from', from, Settings.quietTimes)}
+                 <span>to</span>
+                 ${dropdownHtml('quiet_to', to, Settings.quietTimes)}
+             </div>`,
+            { words: 'quiet hours start end until' },
+        )
+    );
+}
+
+/** One thing tasks notify about, with a checkbox for each device that can. */
+function eventRowHtml(preferences: Preferences, { event, label, help, words }: (typeof Settings.notifyEvents)[number]): string {
+    const boxes = Settings.notifyDevices(preferences.phone).map(
+        (device) =>
+            `<label class="checkbox"><input type="checkbox" data-events="${device.key}" data-event="${event}" ${preferences[device.key][event] ? 'checked' : ''}> ${device.label}</label>`,
+    );
+    return rowHtml(label, help, `<div class="control-group event-devices">${boxes.join('')}</div>`, { words });
 }
 
 /** A test notification is on its way to the phone. */
@@ -857,13 +994,16 @@ function phoneRowsHtml(view: SettingsView): string {
     );
     const when = rowHtml(
         'When',
-        'Away means this Mac went unused for five minutes.',
+        escapeHtml(Settings.phoneAwayHelp(view.preferences.phone_away_after)),
         `<div class="control-group">
              ${saved ? `<button class="button button-ghost" type="button" data-test-phone ${phoneTesting ? 'disabled' : ''}>Send Test</button>` : ''}
              ${dropdownHtml('phone_when', view.preferences.phone_when, Settings.phoneWhen)}
          </div>`,
     );
-    return row.replace('<div class="settings-row ', '<div id="phone-row" class="settings-row ') + address + when;
+    const away = view.preferences.phone_when
+        ? ''
+        : rowHtml('Away after', '', dropdownHtml('phone_away_after', view.preferences.phone_away_after, Settings.phoneAwayAfter), { words: 'idle unused minutes phone' });
+    return row.replace('<div class="settings-row ', '<div id="phone-row" class="settings-row ') + address + when + away;
 }
 
 async function savePhoneAddress(service: string, address: string, token: string): Promise<void> {
@@ -889,6 +1029,64 @@ async function testPhone(): Promise<void> {
     renderSettings();
 }
 
+/** How many caught mails or webhooks to keep; also placed in Settings > Webhooks by webhooks.ts. */
+function keptRowHtml(what: Settings.Caught): string {
+    const preferences = settingsState.view?.preferences;
+    if (!preferences) return '';
+    const words = 'maximum limit history delete old clean up';
+    return what === 'mails'
+        ? rowHtml('Mails to keep', 'Older ones are deleted, sooner past 500 MB.', dropdownHtml('mails_kept', preferences.mails_kept ?? '1000', Settings.keptChoices), { words })
+        : rowHtml('Webhooks to keep', 'Older ones are deleted, sooner past 100 MB.', dropdownHtml('webhooks_kept', preferences.webhooks_kept ?? '1000', Settings.keptChoices), {
+              words,
+          });
+}
+
+/** Save how many caught mails or webhooks to keep, first asking when that deletes any. */
+async function pickKept(what: Settings.Caught, keep: string): Promise<void> {
+    const key = what === 'mails' ? 'mails_kept' : 'webhooks_kept';
+    if (settingsState.askingKept || loaded().preferences[key] === keep) return renderSettings();
+    settingsState.askingKept = true;
+    renderSettings();
+    try {
+        const count = await call<number>('caught_past_limit', { what, keep: Number(keep) });
+        if (count > 0) {
+            const { title, text, button } = Settings.keepFewerQuestion(what, count, keep);
+            const agreed = await showDialog({
+                title,
+                body: `<p class="dialog-text">${escapeHtml(text)}</p>`,
+                actions: [
+                    { label: 'Cancel', value: null },
+                    { label: button, value: 'delete', className: 'button-danger' },
+                ],
+            });
+            if (!agreed) return;
+        }
+        await savePreference(key, keep);
+    } catch {
+        // `call` said what went wrong, and without a count nothing changes.
+    } finally {
+        settingsState.askingKept = false;
+    }
+}
+
+/** Ask for a spending limit of the user's own until it's one Vixen can take. */
+async function pickCustomBudget(typed: string): Promise<void> {
+    const result = await showDialog({
+        title: 'Spending limit',
+        body: '<p class="dialog-text">In US dollars, for each agent.</p>',
+        input: { value: typed, placeholder: '7.50', inputMode: 'decimal', ariaLabel: 'Amount' },
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Save', value: 'save', className: 'button-primary' },
+        ],
+    });
+    if (!result) return;
+    const amount = Settings.parseBudget(result.value ?? '');
+    if (amount !== null) return savePreference('agent_budget', amount);
+    toast(Settings.BUDGET_PROBLEM, 'error');
+    await pickCustomBudget(result.value ?? '');
+}
+
 function mailSectionHtml(): string {
     const status = Settings.smtpStatus(state.smtp);
     const catcher = sectionHtml(
@@ -908,6 +1106,7 @@ function mailSectionHtml(): string {
                  </form>`,
                 { words: 'mailbox email server' },
             ) +
+            keptRowHtml('mails') +
             rowHtml(
                 'Test API',
                 'For tests: <span class="mono">/latest?to=…</span> or <span class="mono">/wait?to=…</span>.',
@@ -1527,14 +1726,16 @@ function renderSettings() {
     // Keep the caret in a field that survives the redraw (such as the model search).
     const focused = document.activeElement instanceof HTMLElement && root.contains(document.activeElement) ? document.activeElement : null;
     const search = focused?.dataset.modelSearch;
-    const { size, step } = focused?.dataset ?? {};
+    const { size, step, events, event } = focused?.dataset ?? {};
     const focusKey = search
         ? `[data-model-search="${CSS.escape(search)}"]`
         : focused?.id === 'code-font'
           ? '#code-font'
           : size && step
             ? `[data-size="${CSS.escape(size)}"][data-step="${CSS.escape(step)}"]`
-            : null;
+            : events && event
+              ? `[data-events="${CSS.escape(events)}"][data-event="${CSS.escape(event)}"]`
+              : null;
     const caret = focused instanceof HTMLInputElement ? focused.selectionStart : null;
 
     // The search field stays as it is, with its caret; only what's around it is drawn again.
@@ -1561,7 +1762,7 @@ function renderSettings() {
     if (focusKey) {
         const field = root.querySelector<HTMLElement>(focusKey);
         field?.focus();
-        if (field instanceof HTMLInputElement) field.setSelectionRange(caret, caret);
+        if (field instanceof HTMLInputElement && field.type !== 'checkbox') field.setSelectionRange(caret, caret);
     }
     settingsRedrawn();
 }
@@ -1610,6 +1811,10 @@ function showSection(id: string, provider = ''): void {
 function announceProviders() {
     // First, so what the others draw shows the shortcuts as they are now.
     takeShortcuts(loaded().preferences.shortcuts ?? {});
+    takeSendWith(loaded().preferences.send_with);
+    // Only once saved, as the store deletes older ones only then too.
+    takeMailsKept(Number(loaded().preferences.mails_kept ?? 1000));
+    takeWebhooksKept(Number(loaded().preferences.webhooks_kept ?? 1000));
     window.dispatchEvent(
         new CustomEvent('vixen:providers-changed', {
             detail: { providers: loaded().providers, kinds: loaded().provider_kinds, preferences: loaded().preferences, clis: loaded().clis ?? [] },
@@ -1703,6 +1908,18 @@ async function saveBranchPrefix(typed: string): Promise<void> {
     loaded().preferences = Settings.withPreference(loaded().preferences, 'branch_prefix', prefix);
     renderSettings();
     toast('Saved. Tasks you have keep their branches.');
+}
+
+/** Save a spending limit of the user's own. What isn't an amount stays in the field, to correct. */
+function saveLimit(key: Limits.LimitKey, typed: string): void {
+    const amount = Limits.parseAmount(typed);
+    if (amount === null) {
+        toast(Limits.AMOUNT_PROBLEM, 'error');
+        return;
+    }
+    settingsState.customLimit = null;
+    if (loaded().preferences[key] === amount) renderSettings();
+    else void savePreference(key, amount);
 }
 
 async function applySmtpPort(): Promise<void> {
@@ -1936,8 +2153,22 @@ function bindSettingsEvents() {
         if (data.addProvider) return addProvider(data.addProvider).catch(() => {});
         if (data.pref) {
             settingsState.openMenu = null;
-            if (data.pref === 'delete_archived_after') void pickDeleteArchivedAfter(data.value ?? '');
+            if (Limits.isLimitKey(data.pref) && data.value === Limits.CUSTOM) {
+                settingsState.customLimit = data.pref;
+                renderSettings();
+                $<HTMLInputElement>('#custom-limit')?.select();
+            } else if (data.pref === 'agent_budget' && data.value === Limits.CUSTOM) {
+                renderSettings();
+                void pickCustomBudget(loaded().preferences.agent_budget);
+            } else if (data.pref === 'delete_archived_after') void pickDeleteArchivedAfter(data.value ?? '');
+            else if (data.pref === 'mails_kept') void pickKept('mails', data.value ?? '');
+            else if (data.pref === 'webhooks_kept') void pickKept('webhooks', data.value ?? '');
             else void savePreference(data.pref, data.value ?? '');
+            return;
+        }
+        if (data.cancelLimit !== undefined) {
+            settingsState.customLimit = null;
+            renderSettings();
             return;
         }
         if (Look.isSizeKey(data.size)) {
@@ -2000,12 +2231,16 @@ function bindSettingsEvents() {
                 });
             return;
         }
+        if (data.newTemplate !== undefined) return void editTemplate(null, { name: '', text: '' });
+        if (data.editTemplate) {
+            const template = loaded().templates.find((saved) => saved.name === data.editTemplate);
+            if (template) void editTemplate(template.name, template);
+            return;
+        }
         if (data.deleteTemplate) {
-            void call<Template[]>('delete_template', { name: data.deleteTemplate }).then((templates) => {
-                loaded().templates = templates;
-                agentState.templates = templates;
-                renderSettings();
-            });
+            void call<Template[]>('delete_template', { name: data.deleteTemplate })
+                .then(takeTemplates)
+                .catch(() => {});
             return;
         }
         if (data.togglePref) {
@@ -2071,6 +2306,7 @@ function bindSettingsEvents() {
         const key = field('key').trim();
         if (form.id === 'smtp-port-form') applySmtpPort().catch(() => {});
         if (form.id === 'branch-prefix-form') saveBranchPrefix(field('prefix')).catch(() => {});
+        if (Limits.isLimitKey(form.dataset.limitForm)) saveLimit(form.dataset.limitForm, field('amount'));
         if (form.id === 'relay-form') saveRelay(form).catch(() => {});
         if (form.dataset.keyForm) saveProviderKey(form.dataset.keyForm, field('key')).catch(() => {});
         if (form.dataset.searchKeyForm && key) saveSearchKey(form.dataset.searchKeyForm, key).catch(() => {});
@@ -2106,6 +2342,10 @@ function bindSettingsEvents() {
                 return;
             }
             changeProvider(provider.id, field === 'name' ? { name: value } : { base_url: value });
+            return;
+        }
+        if (target.dataset.events) {
+            void savePreferences(Settings.withEvent(loaded().preferences, target.dataset.events, target.dataset.event, target.checked));
             return;
         }
         if (target.dataset.modelId) {
@@ -2251,4 +2491,4 @@ ContextMenu.register('.provider-card[data-provider]', (card) => {
     ];
 });
 
-export { initSettings, openSettingsSection, renderSettingsMail, saveShortcuts, showRowOf, takeProviders, wholeSectionHtml };
+export { initSettings, keptRowHtml, openSettingsSection, renderSettingsMail, saveShortcuts, showRowOf, takeProviders, takeTemplates, wholeSectionHtml };

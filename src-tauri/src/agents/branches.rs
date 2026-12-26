@@ -107,7 +107,7 @@ impl AgentManager {
     /// The prefix new branches get, and the names they can't have in `project`; those set aside
     /// for the agent `own` are still free for it. An error when no branch can have the prefix.
     fn taken_names(&self, project: &Project, own: Option<&str>) -> Result<(String, Taken), String> {
-        let prefix = self.options.lock().unwrap().branch_prefix.clone();
+        let prefix = self.options_for(&project.id).branch_prefix;
         let mut taken = Taken::default();
         for name in git::run(&project.path, &["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes", "refs/tags"])?.lines() {
             let name = name.trim().to_ascii_lowercase();
@@ -128,8 +128,11 @@ impl AgentManager {
             }
         }
         if let Some(parent) = parents(&prefix).find(|parent| taken.branches.contains(&parent.to_ascii_lowercase())) {
+            // As it's saved now, which is where the prefix came from.
+            let own = self.project(&project.id).is_ok_and(|project| project.settings.defaults.own_prefix().is_some());
+            let place = if own { "the project's settings" } else { "Settings, under Git" };
             return Err(format!(
-                "{} has a branch called “{parent}”, so git can't make branches that start with “{parent}/”. Choose another branch prefix in Settings, under Git.",
+                "{} has a branch called “{parent}”, so git can't make branches that start with “{parent}/”. Choose another branch prefix in {place}.",
                 project.name
             ));
         }

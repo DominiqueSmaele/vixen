@@ -3,7 +3,7 @@ use mail_parser::{AddressList, Message, MessageParser};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// What the inbox list shows. Stored next to the raw `.eml` as `<id>.json`.
@@ -52,8 +52,6 @@ pub struct MailDetail {
     pub issues: Vec<crate::mail_check::Issue>,
 }
 
-/// How many caught mails are kept; older ones are deleted as new ones arrive.
-const MAX_KEPT: usize = 1000;
 /// How many bytes of caught mail are kept in all; past it the oldest mails go. One mail may be
 /// up to 50 MB.
 const MAX_KEPT_BYTES: usize = 500 * 1024 * 1024;
@@ -105,8 +103,8 @@ pub struct MailStore {
     /// after `mails` or on its own, never before it.
     bodies: Mutex<HashMap<String, Arc<str>>>,
     namer: OnceLock<InboxNamer>,
-    /// How many mails are kept, at least one.
-    limit: usize,
+    /// How many mails are kept, as picked in Settings; older ones are deleted as new ones arrive.
+    limit: AtomicUsize,
     /// How many bytes of mail are kept; the newest mail stays whatever its size.
     max_bytes: usize,
 }
@@ -129,11 +127,17 @@ pub fn in_inbox(mail: &MailSummary, inbox: Option<&str>) -> bool {
 }
 
 impl MailStore {
+    #[cfg(test)]
     pub fn open(dir: PathBuf) -> Self {
-        Self::open_limited(dir, MAX_KEPT, MAX_KEPT_BYTES)
+        Self::open_keeping(dir, crate::config::DEFAULT_KEPT)
     }
 
-    /// `open`, keeping at most `limit` mails and `max_bytes` bytes of them.
+    /// The mails in `dir`, of which at most `limit` are kept.
+    pub fn open_keeping(dir: PathBuf, limit: usize) -> Self {
+        Self::open_limited(dir, limit, MAX_KEPT_BYTES)
+    }
+
+    /// `open_keeping`, with at most `max_bytes` bytes of them.
     fn open_limited(dir: PathBuf, limit: usize, max_bytes: usize) -> Self {
         let _ = std::fs::create_dir_all(&dir);
 
@@ -156,26 +160,42 @@ impl MailStore {
         // Newest first, by the moment it came: the text's offset changes with the clocks.
         mails.sort_by_key(|mail| std::cmp::Reverse(arrival(mail)));
 
-        let store = Self { dir, mails: Mutex::new(mails), counter: AtomicU64::new(0), bodies: Mutex::new(HashMap::new()), namer: OnceLock::new(), limit: limit.max(1), max_bytes };
+        let store = Self {
+            dir,
+            mails: Mutex::new(mails),
+            counter: AtomicU64::new(0),
+            bodies: Mutex::new(HashMap::new()),
+            namer: OnceLock::new(),
+            limit: AtomicUsize::new(limit),
+            max_bytes,
+        };
         // Mail caught before there was a limit, or under a higher one.
         store.prune();
         store
+    }
+
+    /// Keep `limit` mails from now on, deleting the oldest past it at once.
+    pub fn set_limit(&self, limit: usize) {
+        self.limit.store(limit, Ordering::Relaxed);
+        self.prune();
+    }
+
+    /// How many mails `set_limit` would delete now.
+    pub fn past_limit(&self, limit: usize) -> usize {
+        let mails = self.mails.lock().unwrap();
+        mails.len() - self.keeps(&mails, limit)
+    }
+
+    /// How many of `mails`, newest first, stay with at most `limit` of them.
+    fn keeps(&self, mails: &[MailSummary], limit: usize) -> usize {
+        crate::kept::newest(mails.iter().map(|mail| mail.size), limit, self.max_bytes)
     }
 
     /// Delete the oldest mails past the limits.
     fn prune(&self) {
         let doomed: Vec<String> = {
             let mut mails = self.mails.lock().unwrap();
-            let mut total = 0;
-            let keep = mails
-                .iter()
-                .take(self.limit)
-                .take_while(|mail| {
-                    let first = total == 0;
-                    total += mail.size.max(1);
-                    first || total <= self.max_bytes
-                })
-                .count();
+            let keep = self.keeps(&mails, self.limit.load(Ordering::Relaxed));
             mails.split_off(keep).into_iter().map(|mail| mail.id).collect()
         };
         for id in &doomed {
@@ -699,6 +719,43 @@ mod tests {
 
         let reopened = MailStore::open_limited(dir, 3, 1024);
         assert_eq!(subjects(&reopened), ["Big"]);
+    }
+
+    #[test]
+    fn a_lower_limit_deletes_as_many_of_the_oldest_as_it_said_and_a_higher_one_none() {
+        let dir = folder("limits-change");
+        let store = MailStore::open_limited(dir.clone(), 4, 1024);
+        for subject in ["1", "2", "3", "4"] {
+            store.add(raw(subject), vec![], None).unwrap();
+        }
+        let subjects = |store: &MailStore| store.list().into_iter().map(|mail| mail.subject).collect::<Vec<_>>();
+        assert_eq!((store.past_limit(4), store.past_limit(10), store.past_limit(1)), (0, 0, 3));
+        assert_eq!(subjects(&store).len(), 4, "asking deletes nothing");
+
+        let goes = store.past_limit(2);
+        store.set_limit(2);
+        assert_eq!((goes, subjects(&store)), (2, vec!["4".to_string(), "3".to_string()]));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4, "two files for each mail that stays");
+
+        store.set_limit(3);
+        for subject in ["5", "6"] {
+            store.add(raw(subject), vec![], None).unwrap();
+        }
+        assert_eq!(subjects(&store), ["6", "5", "4"], "the new limit holds for what comes");
+        let big = format!("Subject: Big\r\n\r\n{}", "x".repeat(1000)).into_bytes();
+        store.add(big, vec![], None).unwrap();
+        assert_eq!(subjects(&store), ["Big"], "and the bytes still count");
+    }
+
+    #[test]
+    fn a_store_opened_with_a_higher_limit_keeps_what_fits_it() {
+        let dir = folder("limits-open");
+        let store = MailStore::open_keeping(dir.clone(), 3);
+        for subject in ["1", "2", "3"] {
+            store.add(raw(subject), vec![], None).unwrap();
+        }
+        assert_eq!(MailStore::open_keeping(dir.clone(), 3).list().len(), 3);
+        assert_eq!(MailStore::open_keeping(dir, 1).list().len(), 1);
     }
 
     #[test]

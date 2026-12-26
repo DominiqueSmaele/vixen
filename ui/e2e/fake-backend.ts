@@ -52,6 +52,8 @@ export type Scenario = {
     agents?: AgentView[];
     /** Tasks in the archive. */
     archived?: ArchivedTask[];
+    /** How many older mails and webhooks were caught, besides the first ones. */
+    caught?: { mails: number; webhooks: number };
     /** Where the tasks' branches stand, by task; two files to commit by default. */
     branches?: Record<string, BranchState>;
     /** Why Vixen keeps old archived tasks when it cleans up by itself, by id. */
@@ -413,6 +415,8 @@ const preferences: Preferences = {
     instructions: '',
     max_agents: '',
     agent_budget: '',
+    daily_limit: '',
+    weekly_limit: '',
     compact_at: '400000',
     watch_pull_requests: true,
     archive_merged: true,
@@ -420,6 +424,11 @@ const preferences: Preferences = {
     delete_archived_after: '',
     keep_awake: true,
     continue_after_limit: true,
+    review_rounds: '3',
+    checks_at_once: '2',
+    script_timeout: '15',
+    mails_kept: '1000',
+    webhooks_kept: '1000',
     subagent_model: '',
     reviewer: null,
     clear_leftover_folders: true,
@@ -434,6 +443,7 @@ const preferences: Preferences = {
     terminal: 'Terminal',
     terminal_position: 'side',
     shortcuts: {},
+    send_with: 'enter',
     interface_size: 13,
     code_size: 12,
     terminal_size: 12.5,
@@ -459,6 +469,12 @@ const preferences: Preferences = {
     branch_prefix: 'vixen/',
     dictation: true,
     dictation_language: '',
+    mac_events: { finished: true, needs_permission: true, plan_ready: true, stopped: true },
+    phone_events: { finished: true, needs_permission: true, plan_ready: true, stopped: true },
+    quiet_hours: false,
+    quiet_from: '22:00',
+    quiet_to: '08:00',
+    phone_away_after: '5',
 };
 
 function settingsView(): SettingsView {
@@ -466,7 +482,7 @@ function settingsView(): SettingsView {
         preferences: state.preferences,
         open_at_login: false,
         editors: ['Visual Studio Code'],
-        terminals: ['Terminal'],
+        terminals: ['Terminal', 'kitty', 'WezTerm', 'Alacritty'],
         sounds: [{ value: 'Glass', label: 'Ding', group: 'macOS' }],
         providers: state.providers,
         provider_kinds: scenario.kinds ?? [],
@@ -477,7 +493,6 @@ function settingsView(): SettingsView {
         worktree_root: '/Users/me/.vixen/worktrees',
         data_dir: '/Users/me/Library/Application Support/be.vulpo.vixen',
         version: '0.0.0-test',
-        templates: [],
         schedules: state.schedules,
         triggers: state.triggers,
         linear_key_hint: '',
@@ -489,6 +504,7 @@ function settingsView(): SettingsView {
         relay_password: false,
         coding_agents: state.codingAgents,
         ...scenario.settings,
+        templates: state.templates,
     };
 }
 
@@ -510,6 +526,11 @@ const scenario: Scenario = (window as unknown as { vixenScenario?: Scenario }).v
 /** Changes as Rust sends them: each file's fingerprint follows from its contents. */
 const withFingerprints = (files: FileDiff[]): FileDiff[] => files.map((file) => ({ ...file, fingerprint: JSON.stringify({ ...file, fingerprint: '' }) }));
 
+/** The mails and webhooks caught, newest first, with as many older ones as the scenario asks for. */
+const older = <T extends { id: string }>(item: T, count = 0): T[] => Array.from({ length: count }, (_, index) => ({ ...item, id: `older-${index}` }));
+const allMails = [...mails, ...older(mails[0], scenario.caught?.mails)];
+const allWebhooks = [...webhooks, ...older(webhooks[0], scenario.caught?.webhooks)];
+
 const state = {
     agents: scenario.agents ?? [ready, looking],
     archived: scenario.archived ?? [],
@@ -527,6 +548,7 @@ const state = {
     accounts: [{ id: '', name: 'Default', usage: null, limited_until: null }, ...(scenario.accounts ?? [])] as ClaudeAccount[],
     signIns: scenario.signIns ?? [{ id: '', signed_in: true, plan: 'Claude Team plan', email: 'ann@example.com', same_as: null }],
     preferences: { ...preferences, ...scenario.preferences },
+    templates: scenario.settings?.templates ?? [],
     projects: [
         ...(scenario.noProjects ? [] : [shop]),
         ...(scenario.projects ?? []),
@@ -697,6 +719,7 @@ const quiet = new Set([
     'continue_agent',
     'redo_reply',
     'cancel_limit_wait',
+    'go_on_over_limit',
     'sign_in_to_claude_account',
     'take_snapshot',
     'set_service_port',
@@ -918,9 +941,22 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
         case 'open_pull_request':
             return 'https://github.com/acme/shop/pull/7';
         case 'list_templates':
-            return [];
+            return state.templates;
+        case 'edit_template': {
+            const template = { name: String(args.name).trim(), text: String(args.text).trim() };
+            const others = state.templates.filter((saved) => saved.name !== args.original);
+            const taken = others.find((saved) => saved.name.toLowerCase() === template.name.toLowerCase());
+            if (taken) throw `There is already a template called “${taken.name}”. Pick another name.`;
+            state.templates = [...others, template].toSorted((a, b) => a.name.localeCompare(b.name));
+            return state.templates;
+        }
+        case 'delete_template':
+            state.templates = state.templates.filter((saved) => saved.name !== args.name);
+            return state.templates;
+        case 'caught_past_limit':
+            return Math.max(0, (args.what === 'mails' ? allMails : allWebhooks).length - Number(args.keep));
         case 'list_mails':
-            return mails;
+            return allMails;
         case 'search_mail_bodies':
             // Only the first mail's text is known here.
             return mailDetail.text?.toLowerCase().includes(String(args.query).trim().toLowerCase()) ? ['m1'] : [];
@@ -1111,7 +1147,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
         case 'webhook_status':
             return webhookStatus();
         case 'list_webhooks':
-            return webhooks;
+            return allWebhooks;
         case 'get_webhook':
             return { ...webhookDetail, summary: webhooks.find((webhook) => webhook.id === args.id) ?? webhooks[0] };
         case 'switch_webhooks':

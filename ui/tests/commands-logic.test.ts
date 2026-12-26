@@ -4,7 +4,7 @@ import type { ChatCommand } from '../rust/ChatCommand.ts';
 
 const command = (name: string, fields: Partial<ChatCommand> = {}): ChatCommand => ({ name, description: '', argument_hint: '', kind: 'command', ...fields });
 const names = (commands: ChatCommand[]) => commands.map(({ name }) => name);
-const press = (key: string, held = {}) => ({ key, shiftKey: false, metaKey: false, ctrlKey: false, altKey: false, ...held });
+const press = (key: string, held = {}) => ({ key, shiftKey: false, metaKey: false, ctrlKey: false, altKey: false, isComposing: false, ...held });
 
 test('a command is being typed only while its name is, at the start of the message', () => {
     expect(commandQuery('/', 1)).toEqual({ text: '', skillsOnly: false });
@@ -76,4 +76,12 @@ test('the menu leaves Enter alone when nothing matches, and ⇧Tab to Plan', () 
     expect(menuKey(press('Escape'), 0)).toBe('close');
     expect(menuKey(press('Tab', { shiftKey: true }), 2)).toBeNull();
     expect(menuKey(press('a'), 2)).toBeNull();
+});
+
+test('when ⌘Enter sends, it runs the marked command and Enter only puts it in the message', () => {
+    expect(menuKey(press('Enter'), 2, 'command_enter')).toBe('complete');
+    expect(menuKey(press('Enter', { metaKey: true }), 2, 'command_enter')).toBe('run');
+    expect(menuKey(press('Enter', { metaKey: true }), 0, 'command_enter'), 'the message is sent as typed').toBeNull();
+    expect(menuKey(press('Enter', { shiftKey: true }), 2, 'command_enter')).toBeNull();
+    expect(menuKey(press('Tab'), 2, 'command_enter')).toBe('complete');
 });

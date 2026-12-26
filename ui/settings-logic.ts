@@ -4,12 +4,14 @@ import type { CleanUpPreview } from './rust/CleanUpPreview.ts';
 import type { ClientStatus } from './rust/ClientStatus.ts';
 import type { CliView } from './rust/CliView.ts';
 import type { CodingToolView } from './rust/CodingToolView.ts';
+import type { Events } from './rust/Events.ts';
 import type { Kind } from './rust/Kind.ts';
 import type { MailServerStatus } from './rust/MailServerStatus.ts';
 import type { Model } from './rust/Model.ts';
 import type { ModelChoice } from './rust/ModelChoice.ts';
 import type { PhoneService } from './rust/PhoneService.ts';
 import type { PhoneView } from './rust/PhoneView.ts';
+import type { Preferences } from './rust/Preferences.ts';
 import type { Provider } from './rust/Provider.ts';
 import type { Relay } from './rust/Relay.ts';
 import type { Runtime } from './rust/Runtime.ts';
@@ -19,6 +21,7 @@ import type { Project } from './rust/Project.ts';
 import type { Usage } from './rust/Usage.ts';
 import type { Spending } from './rust/Spending.ts';
 import { formatCost } from './agents-logic.ts';
+import { CUSTOM, parseAmount } from './spending-limit-logic.ts';
 import type { Window } from './rust/Window.ts';
 
 /** How worrying something is, for its colour. */
@@ -135,7 +138,61 @@ function templatePreview(text: string): string {
     return line.length > 90 ? `${line.slice(0, 89).trimEnd()}…` : line;
 }
 
-const agentBudgets = [{ value: '', label: 'No limit' }, ...['1', '5', '20', '50'].map((value) => ({ value, label: `$${value}` }))];
+/** The amounts offered beside one of the user's own. */
+const BUDGETS = ['1', '5', '20', '50'];
+
+/** The most one agent may be given, in US dollars: `MAX_BUDGET` in src-tauri/src/config.rs. */
+const MAX_BUDGET = 1000;
+
+/** The spending limits a project can pick: only the fixed ones. */
+const projectBudgets = [{ value: '', label: 'No limit' }, ...BUDGETS.map((value) => ({ value, label: `$${value}` }))];
+
+/** The spending limits to pick from: the fixed ones, the user's own if they have one, and Custom…. */
+function agentBudgets(current: string) {
+    const amounts = current && !BUDGETS.includes(current) ? [...BUDGETS, current].toSorted((a, b) => Number(a) - Number(b)) : BUDGETS;
+    return [{ value: '', label: 'No limit' }, ...amounts.map((value) => ({ value, label: `$${value}` })), { value: CUSTOM, label: 'Custom…' }];
+}
+
+/** The amount typed, as Vixen saves it, such as “7.50” for “$7,5”; null for one it can't take. */
+function parseBudget(typed: string): string | null {
+    const amount = parseAmount(typed);
+    return amount !== null && Number(amount) <= MAX_BUDGET ? amount : null;
+}
+
+/** Why an amount wasn't taken. */
+const BUDGET_PROBLEM = `Enter an amount from $0.01 to $${MAX_BUDGET}, such as 7.50.`;
+
+/** How many review rounds may ask for changes, as `REVIEW_ROUNDS` in src-tauri/src/config.rs. */
+const reviewRounds = ['1', '2', '3', '5', '10'].map((value) => ({ value, label: value }));
+
+/** How many checks run at once, as `CHECKS_AT_ONCE` in src-tauri/src/config.rs. */
+const checksAtOnce = ['1', '2', '3', '4', '6', '8'].map((value) => ({ value, label: value }));
+
+/** How long a setup script or check may run, in minutes, as `SCRIPT_TIMEOUTS` in src-tauri/src/config.rs. */
+const scriptTimeouts = [
+    { value: '5', label: '5 minutes' },
+    { value: '15', label: '15 minutes' },
+    { value: '30', label: '30 minutes' },
+    { value: '60', label: '1 hour' },
+    { value: '120', label: '2 hours' },
+];
+
+/** What Vixen catches and keeps. */
+export type Caught = 'mails' | 'webhooks';
+
+/** How many caught mails or webhooks to keep, as `KEPT` in src-tauri/src/config.rs. */
+const keptChoices = ['100', '250', '500', '1000', '2500'].map((value) => ({ value, label: Number(value).toLocaleString('en-US') }));
+
+/** The question before keeping fewer deletes `count` caught mails or webhooks. */
+function keepFewerQuestion(what: Caught, count: number, keep: string): { title: string; text: string; button: string } {
+    const noun = count === 1 ? what.slice(0, -1) : what;
+    const number = count.toLocaleString('en-US');
+    return {
+        title: `Delete ${number} ${noun}?`,
+        text: `Vixen keeps the newest ${Number(keep).toLocaleString('en-US')} and deletes ${count === 1 ? 'the oldest one' : `the ${number} oldest`} now. This can’t be undone.`,
+        button: `Delete ${number} ${noun[0].toUpperCase()}${noun.slice(1)}`,
+    };
+}
 
 function agentBudgetHelp(value: string): string {
     return value ? `Stops at $${value} and asks to go on.` : 'No limit.';
@@ -199,6 +256,51 @@ const phoneWhen = [
     { value: '', label: 'When you’re away' },
     { value: 'always', label: 'Always' },
 ];
+
+/** How long the Mac goes unused before the user counts as away, in minutes. */
+const phoneAwayAfter = ['1', '2', '5', '10', '15', '30'].map((minutes) => ({ value: minutes, label: minutes === '1' ? '1 minute' : `${minutes} minutes` }));
+
+/** What being away means, with the time picked for it. */
+function phoneAwayHelp(minutes: string): string {
+    const picked = phoneAwayAfter.find((option) => option.value === minutes);
+    return `Away means this Mac went unused for ${picked?.label ?? `${minutes} minutes`}.`;
+}
+
+/** What tasks notify about, each picked for the Mac and the phone apart. */
+const notifyEvents: { event: keyof Events; label: string; help: string; words: string }[] = [
+    { event: 'finished', label: 'Finished', help: 'Its turn ended, or it was merged.', words: 'done ready review notify' },
+    { event: 'needs_permission', label: 'Needs permission', help: 'An agent asks before it goes on.', words: 'allow approve ask notify' },
+    { event: 'plan_ready', label: 'Plan ready', help: 'A plan waits for your approval.', words: 'approve notify' },
+    { event: 'stopped', label: 'Failed or stopped', help: 'Also at a limit, or when a check or merge fails.', words: 'error stuck notify' },
+];
+
+/** The preferences that hold a device's events. */
+type EventsKey = 'mac_events' | 'phone_events';
+
+/** The devices to pick events for: the phone only once a service is chosen for it. */
+function notifyDevices(service: string): { key: EventsKey; label: string }[] {
+    const mac = { key: 'mac_events' as const, label: 'Mac' };
+    return service ? [mac, { key: 'phone_events', label: 'Phone' }] : [mac];
+}
+
+/** The preferences with one event switched on or off for one device; the same ones for an event or device there isn't. */
+function withEvent<T extends Pick<Preferences, EventsKey>>(preferences: T, device: string | undefined, event: string | undefined, on: boolean): T {
+    const key = notifyDevices('any').find((candidate) => candidate.key === device)?.key;
+    const known = notifyEvents.find((candidate) => candidate.event === event)?.event;
+    return key && known ? { ...preferences, [key]: { ...preferences[key], [known]: on } } : preferences;
+}
+
+/** The times quiet hours can start and end at: every half hour of the day. */
+const quietTimes = Array.from({ length: 48 }, (_, at) => {
+    const time = `${String(Math.floor(at / 2)).padStart(2, '0')}:${at % 2 ? '30' : '00'}`;
+    return { value: time, label: time };
+});
+
+/** What the two times don't say by themselves. Written alike, they compare as text. */
+function quietTimesHelp(from: string, to: string): string {
+    if (from === to) return 'All day long.';
+    return to < from ? 'Ends the next day.' : '';
+}
 
 /** Where the chosen service sends and why its last one failed; nothing for no service. */
 function phoneServiceOf(view: PhoneView, service: string): PhoneService {
@@ -522,6 +624,11 @@ function reviewerLabel(reviewer: ModelChoice | null | undefined, groups: ChoiceG
 /** The built-in provider whose CLI runs a conversation of each runtime but the engine's. */
 const runtimeProviders: Partial<Record<Runtime, string>> = { claude_code: CLAUDE_CODE, codex: 'codex', gemini: 'gemini_cli' };
 
+/** Whether a provider is a coding CLI, which runs without Vixen's engine. */
+function isCodingCli(provider: string): boolean {
+    return Object.values(runtimeProviders).includes(provider);
+}
+
 /**
  * The choices that can continue a conversation: a coding CLI's own models for one in that
  * CLI (such as 'claude_code' or 'codex'), every API provider's for one in Vixen's engine
@@ -740,6 +847,13 @@ export {
     webSearchHelp,
     phoneServices,
     phoneWhen,
+    phoneAwayAfter,
+    phoneAwayHelp,
+    notifyEvents,
+    notifyDevices,
+    withEvent,
+    quietTimes,
+    quietTimesHelp,
     phoneHelp,
     phoneServiceOf,
     browserHelp,
@@ -758,6 +872,14 @@ export {
     subagentModels,
     subagentModelHelp,
     agentBudgets,
+    projectBudgets,
+    parseBudget,
+    BUDGET_PROBLEM,
+    reviewRounds,
+    checksAtOnce,
+    scriptTimeouts,
+    keptChoices,
+    keepFewerQuestion,
     agentBudgetHelp,
     compactAt,
     templatePreview,
@@ -789,6 +911,7 @@ export {
     parseChoice,
     modelChoices,
     choicesForRuntime,
+    isCodingCli,
     choiceLabel,
     reviewerChoices,
     reviewerValue,

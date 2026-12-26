@@ -214,6 +214,8 @@ pub struct Setup {
     pub rules: rules::Source,
     /// What the agent may still spend before this turn; None is no limit.
     pub budget_left: Budget,
+    /// Whether the user's spending limit for all agents is reached, so no request is made.
+    pub over_limit: OverLimit,
     /// How many tokens the conversation may hold before it is summarized; a smaller model does
     /// so sooner.
     pub compact_at: u64,
@@ -228,6 +230,13 @@ pub type SetUp = Arc<dyn Fn() -> tools::BoxFuture<'static, Result<(PathBuf, Stri
 
 /// What an agent may still spend, in US dollars, read each time; None is no limit.
 pub type Budget = Arc<dyn Fn() -> Option<f64> + Send + Sync>;
+
+/// Whether all agents together reached the user's spending limit, looked at each time.
+pub type OverLimit = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// What ends a turn that reached that limit after the conversation was summarized for it. The
+/// user reads what `AgentManager` says instead.
+const OVER_LIMIT: &str = "The spending limit for all agents is reached.";
 
 pub type Emit = Arc<dyn Fn(Event) + Send + Sync>;
 
@@ -589,8 +598,12 @@ impl Engine {
                 // Its work stopped part-way, as Claude Code's does: not a turn that finished well.
                 return self.end(started, true, inbox, queued);
             }
+            if (self.setup.over_limit)() {
+                return self.stopped_over_limit(started, inbox, queued);
+            }
             let (mut reply, shown) = match self.ask(inbox, queued).await {
                 Some(Ok(answer)) => answer,
+                Some(Err(error)) if error == OVER_LIMIT => return self.stopped_over_limit(started, inbox, queued),
                 Some(Err(error)) => {
                     (self.emit)(Event::Notice { text: error, is_error: true });
                     return self.end(started, true, inbox, queued);
@@ -653,6 +666,10 @@ impl Engine {
             return Some(Err(error));
         }
         let mut compacted = false;
+        // The summary cost something too.
+        if (self.setup.over_limit)() {
+            return Some(Err(OVER_LIMIT.into()));
+        }
         loop {
             let text_tools = self.text_tools;
             let native = !text_tools && self.client.searches();
@@ -708,6 +725,9 @@ impl Engine {
                     compacted = true;
                     if let Err(error) = until_interrupted(self.make_room(), inbox, queued).await? {
                         return Some(Err(error));
+                    }
+                    if (self.setup.over_limit)() {
+                        return Some(Err(OVER_LIMIT.into()));
                     }
                 }
             }
@@ -793,6 +813,9 @@ impl Engine {
         if self.history.is_empty() {
             (self.emit)(Event::Notice { text: "There's no conversation to compact yet.".into(), is_error: false });
             return self.end(started, false, inbox, queued);
+        }
+        if (self.setup.over_limit)() {
+            return self.stopped_over_limit(started, inbox, queued);
         }
         match until_interrupted(self.compact(instructions, self.history.len()), inbox, queued).await {
             Some(Ok(())) => self.end(started, false, inbox, queued),
@@ -939,6 +962,9 @@ impl Engine {
         let (mut spent, mut cost) = (Tokens::default(), 0.0);
         for step in 0..TASK_STEPS {
             // The last round gets no tools, so it has to answer.
+            if (self.setup.over_limit)() {
+                return (tools::fail(OVER_LIMIT), spent, cost);
+            }
             let offered: &[tools::Spec] = if step + 1 == TASK_STEPS { &[] } else { &specs };
             let mut reply = match client.send(&system, &history, offered, native && !offered.is_empty(), None).await {
                 Ok(reply) => reply,
@@ -947,6 +973,7 @@ impl Engine {
             };
             spent += reply.usage;
             cost += reply.cost.unwrap_or(0.0);
+            (self.emit)(Event::Spent(reply.cost.unwrap_or(0.0)));
             make_ids_unique(self.setup.endpoint.api, &mut reply.raw, &mut reply.calls, &history);
             history.push(Item::Assistant { api: self.setup.endpoint.api, raw: reply.raw.clone(), text: reply.text.clone(), calls: reply.calls.clone() });
             match reply.stop {
@@ -1084,6 +1111,12 @@ impl Engine {
         self.end(started, true, inbox, queued);
     }
 
+    /// End a turn the spending limit for all agents stopped: it goes on once that allows it.
+    fn stopped_over_limit(&self, started: Instant, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Waiting>) {
+        (self.emit)(Event::OverLimit);
+        self.end(started, true, inbox, queued);
+    }
+
     /// End the turn. Messages sent during it start the next one right away, so the agent isn't done then.
     fn end(&self, started: Instant, is_error: bool, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Waiting>) {
         while let Ok(input) = inbox.try_recv() {
@@ -1108,6 +1141,7 @@ impl Engine {
     fn charge(&mut self, reply: &Reply) {
         self.spent += reply.usage;
         self.cost_usd += reply.cost.unwrap_or(0.0);
+        (self.emit)(Event::Spent(reply.cost.unwrap_or(0.0)));
         if reply.cost.is_none() && !self.told_unpriced && (self.setup.budget_left)().is_some() {
             self.told_unpriced = true;
             let text = format!(

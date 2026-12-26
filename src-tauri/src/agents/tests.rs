@@ -23,11 +23,13 @@ mod hold;
 mod limits;
 mod on_existing_branch;
 mod outside_agents;
+mod project_defaults;
 mod pull_request_status;
 mod races;
 mod redo;
 mod side;
 mod title;
+mod total_limit;
 mod viewed;
 
 /// How long a test waits for an agent to get somewhere. Some turns wait seconds on purpose,
@@ -182,7 +184,17 @@ while IFS= read -r line; do
       end_turn 1
       ;;
     *interrupt*)
+      total=$((total + ${working:-0}))
+      working=
       report error_during_execution true
+      ;;
+    *please-work-hard*)
+      # A request that says it used $2 of tokens and makes a call, which is answered; the next
+      # request goes on until it's stopped. In all it cost $1.50.
+      working=150
+      echo '{"type":"assistant","message":{"id":"m'$$'-'$replies'","model":"claude-opus-5-5","usage":{"input_tokens":0,"output_tokens":100000},"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]},"parent_tool_use_id":null}'
+      while [ -f "$FAKE_CLAUDE_LOG.hold-call" ]; do sleep 0.05; done
+      echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"made.txt"}]},"parent_tool_use_id":null}'
       ;;
     *'"please-hang'*)
       # Writing its reply until the test stops it. Only when the message starts with it, not when
@@ -2141,7 +2153,7 @@ async fn waits_for_permission_and_continues_after_allowing() {
     assert_eq!(fixture.manager.attention_count(), 1);
     // The notification follows the status change.
     fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == "Allow Bash?")).await;
-    assert!(fixture.host.alerts.lock().unwrap().contains(&(Alert::NeedsYou, "Allow Bash?".into())), "it plays the sound for needing you");
+    assert!(fixture.host.alerts.lock().unwrap().contains(&(Alert::NeedsPermission, "Allow Bash?".into())), "it plays the sound for needing you");
     assert!(fixture.manager.merge(&id, "Too early").await.unwrap_err().contains("still working"));
 
     let before = fixture.host.events.lock().unwrap().len();
@@ -2870,7 +2882,7 @@ async fn a_failed_check_goes_back_to_the_agent_until_it_has_failed_as_often_as_t
     with_check(&fixture, "echo '1 failing: cart adds items'; exit 1", 2);
     let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
     fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == "The check still fails.")).await;
-    assert!(fixture.host.alerts.lock().unwrap().contains(&(Alert::NeedsYou, "The check still fails.".into())), "a failing check needs you");
+    assert!(fixture.host.alerts.lock().unwrap().contains(&(Alert::Stopped, "The check still fails.".into())), "a failing check needs you");
     let view = fixture.wait_for(&id, AgentStatus::Idle).await;
     let transcript = fixture.manager.transcript(&id).unwrap();
     assert_eq!(checks(&transcript).len(), 2, "{transcript:?}");
@@ -2993,19 +3005,19 @@ async fn checks_take_turns_so_no_more_run_at_once_than_share_the_cores() {
     let fixture = Fixture::new("check-turns");
     let gate = fixture.test.root.join("gate");
     std::fs::create_dir_all(&gate).unwrap();
-    let ids = agents_with_changes(&fixture, test_runner::CHECKS_AT_ONCE + 1).await;
+    let ids = agents_with_changes(&fixture, test_runner::DEFAULT_CHECKS_AT_ONCE + 1).await;
     for id in &ids {
         fixture.manager.check_after_turn(id, gated_check(&gate));
     }
 
     fixture.wait_until(|| ids.iter().any(|id| check_waits(&fixture, id) == 1)).await;
-    fixture.wait_until(|| ids.iter().filter(|id| check_started(&fixture, id)).count() == test_runner::CHECKS_AT_ONCE).await;
+    fixture.wait_until(|| ids.iter().filter(|id| check_started(&fixture, id)).count() == test_runner::DEFAULT_CHECKS_AT_ONCE).await;
     let waiting: Vec<&String> = ids.iter().filter(|id| !check_started(&fixture, id)).collect();
     assert_eq!(waiting.len(), 1);
     assert_eq!(check_waits(&fixture, waiting[0]), 1, "the one that waits says so");
     assert!(!fixture.manager.transcript(waiting[0]).unwrap().iter().any(|entry| matches!(entry, Entry::Tool { name, .. } if name == check::TOOL)), "it hasn't started");
     assert_eq!(fixture.agent(waiting[0]).agent.status, AgentStatus::Working, "its turn isn't over");
-    let share = test_runner::processes_per_check(test_runner::cores()).to_string();
+    let share = test_runner::processes_per_check(test_runner::cores(), test_runner::DEFAULT_CHECKS_AT_ONCE).to_string();
     for id in ids.iter().filter(|id| check_started(&fixture, id)) {
         assert_eq!(std::fs::read_to_string(fixture.agent(id).agent.worktree.join("check.started")).unwrap().trim(), share, "each runs with its share of the cores");
     }
@@ -3022,11 +3034,13 @@ async fn a_check_waiting_its_turn_can_be_stopped_and_one_that_stops_or_fails_mak
     fixture.manager.save_project_settings(&fixture.project.id, settings).unwrap();
     let gate = fixture.test.root.join("gate");
     std::fs::create_dir_all(&gate).unwrap();
-    let ids = agents_with_changes(&fixture, test_runner::CHECKS_AT_ONCE + 1).await;
+    let ids = agents_with_changes(&fixture, test_runner::DEFAULT_CHECKS_AT_ONCE + 1).await;
     for id in &ids {
         fixture.manager.check_after_turn(id, gated_check(&gate));
     }
-    fixture.wait_until(|| ids.iter().filter(|id| check_started(&fixture, id)).count() == test_runner::CHECKS_AT_ONCE && ids.iter().any(|id| check_waits(&fixture, id) == 1)).await;
+    fixture
+        .wait_until(|| ids.iter().filter(|id| check_started(&fixture, id)).count() == test_runner::DEFAULT_CHECKS_AT_ONCE && ids.iter().any(|id| check_waits(&fixture, id) == 1))
+        .await;
     let waiting = ids.iter().find(|id| !check_started(&fixture, id)).unwrap().clone();
     let running: Vec<String> = ids.iter().filter(|id| **id != waiting).cloned().collect();
 
@@ -3142,6 +3156,94 @@ async fn a_reviewer_that_fails_leaves_the_merge_to_the_user_with_a_word() {
     fixture.manager.set_merge_when_ready(&id, true, true).unwrap();
     fixture.wait_until(|| !fixture.manager.agent(&id).unwrap().merge_when_ready.on).await;
     assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("The reviewer stopped with an error. Merging is over to you."));
+}
+
+/// A task that merges when ready after a review, whose reviewer asks for changes, with `asked`
+/// rounds behind it and at most `most`.
+async fn reviewed_after(name: &str, asked: u32, most: u32) -> (Fixture, String) {
+    let fixture = Fixture::new(name);
+    fixture.manager.set_options(AgentOptions { review_rounds: most, ..AgentOptions::default() });
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let wish = auto_merge::MergeWhenReady { on: true, review: true, rounds: asked, ..Default::default() };
+    fixture.manager.update(&id, |saved| saved.agent.merge_when_ready = wish).unwrap();
+    fixture.manager.advance(&id).await;
+    (fixture, id)
+}
+
+#[tokio::test]
+async fn merging_is_left_to_the_user_after_as_many_review_rounds_as_settings_allows() {
+    let said = |fixture: &Fixture, id: &str| entry_texts(&fixture.manager.transcript(id).unwrap());
+    for (name, asked, most, words) in [("rounds-one", 0, 1, "once"), ("rounds-default", 2, 3, "3 times"), ("rounds-lowered", 3, 2, "4 times")] {
+        let (fixture, id) = reviewed_after(name, asked, most).await;
+        fixture.wait_until(|| !fixture.manager.agent(&id).unwrap().merge_when_ready.on).await;
+        let said = said(&fixture, &id);
+        assert!(said.contains(&format!("The reviewer asked for changes {words}. Merging is over to you.")), "{name}: {said}");
+    }
+
+    // With rounds to spare it goes on: the agent answers the review, and the next one approves.
+    let (fixture, id) = reviewed_after("rounds-more", 3, 5).await;
+    fixture.wait_until(|| fixture.manager.agent(&id).is_err()).await;
+    assert!(fixture.test.repo.join("approve.txt").is_file(), "merged");
+}
+
+#[tokio::test]
+async fn more_checks_at_once_start_waiting_ones_and_fewer_hold_new_ones_back() {
+    let fixture = Fixture::new("check-turns-change");
+    let at_once = |checks_at_once: usize| fixture.manager.set_options(AgentOptions { checks_at_once, ..AgentOptions::default() });
+    let gate = |name: &str| {
+        let gate = fixture.test.root.join(name);
+        std::fs::create_dir_all(&gate).unwrap();
+        gate
+    };
+    let (first, rest) = (gate("gate-first"), gate("gate-rest"));
+    at_once(1);
+    let ids = agents_with_changes(&fixture, 4).await;
+    fixture.manager.check_after_turn(&ids[0], gated_check(&first));
+    fixture.wait_until(|| check_started(&fixture, &ids[0])).await;
+    for (position, id) in ids.iter().enumerate().skip(1) {
+        fixture.manager.check_after_turn(id, gated_check(if position == 1 { &first } else { &rest }));
+        fixture.wait_until(|| check_waits(&fixture, id) == 1).await;
+    }
+    assert!(!check_started(&fixture, &ids[1]), "one at a time");
+
+    // Room for one more: the one that came first starts, though nothing ended.
+    at_once(2);
+    fixture.wait_until(|| check_started(&fixture, &ids[1])).await;
+    let share = |id: &str| std::fs::read_to_string(fixture.agent(id).agent.worktree.join("check.started")).unwrap().trim().to_string();
+    fixture.wait_until(|| !share(&ids[1]).is_empty()).await;
+    let cores = test_runner::cores();
+    assert_eq!(share(&ids[0]), test_runner::processes_per_check(cores, 1).to_string());
+    assert_eq!(share(&ids[1]), test_runner::processes_per_check(cores, 2).to_string(), "its share is of the limit it started under");
+
+    // Room for one only: both that run go on, and once both ended one starts, not two.
+    at_once(1);
+    std::fs::write(first.join("go"), "").unwrap();
+    fixture.wait_until(|| times_told(&fixture, "Finished. The check passes.") == 2).await;
+    fixture.wait_until(|| check_started(&fixture, &ids[2])).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!check_started(&fixture, &ids[3]), "it waits for the one before it");
+    std::fs::write(rest.join("go"), "").unwrap();
+    fixture.wait_until(|| times_told(&fixture, "Finished. The check passes.") == ids.len()).await;
+}
+
+#[tokio::test]
+async fn checks_and_setup_scripts_stop_at_the_time_limit_picked_in_settings() {
+    let fixture = Fixture::new("script-limit");
+    fixture.manager.set_options(AgentOptions { script_timeout: Duration::from_millis(300), ..AgentOptions::default() });
+    let settings = setup::ProjectSettings { check_tries: 1, setup_script: "sleep 60".into(), ..setup::ProjectSettings::default() };
+    fixture.manager.save_project_settings(&fixture.project.id, settings).unwrap();
+    let ids = agents_with_changes(&fixture, 1).await;
+    let stopped =
+        |name: &str| {
+            fixture.manager.transcript(&ids[0]).unwrap().iter().any(
+                |entry| matches!(entry, Entry::Tool { name: tool, output: Some(output), is_error: true, .. } if tool == name && output.contains("The script was stopped after")),
+            )
+        };
+    assert!(stopped("Setup"), "and the agent started all the same");
+    fixture.manager.check_after_turn(&ids[0], "sleep 60".into());
+    fixture.wait_until(|| times_told(&fixture, "The check still fails.") == 1).await;
+    assert!(stopped(check::TOOL));
 }
 
 #[tokio::test]
@@ -3671,6 +3773,7 @@ async fn a_pull_request_that_needs_a_persons_approval_says_so_once_and_merges_on
     fixture.manager.check_pull_requests().await;
     let said = entry_texts(&fixture.manager.transcript(&id).unwrap());
     assert_eq!(said.matches("GitHub needs someone to approve the pull request").count(), 1, "said once: {said}");
+    assert!(fixture.host.alerts.lock().unwrap().iter().any(|(alert, why)| *alert == Alert::Stopped && why.contains("approve the pull request")), "a merge that waits for someone");
     assert!(!std::fs::read_to_string(root.join("gh.log")).unwrap().contains("pr merge"));
 
     std::fs::write(root.join("pr.json"), pr("APPROVED").to_string()).unwrap();
@@ -5776,6 +5879,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
             savings: super::savings::Savings::default(),
             claude_total: None,
             background: None,
+            held_back: crate::agents::total_limit::HeldBack::default(),
             viewed: BTreeMap::new(),
         };
         std::fs::write(data.join("agents").join(format!("{id}.json")), serde_json::to_string(&saved).unwrap()).unwrap();
@@ -8103,7 +8207,9 @@ async fn a_long_code_file_read_whole_comes_back_as_its_outline_and_any_part_of_i
     let printed = ask(&token, "Bash", json!({"command": "cat big.rs"})).await;
     assert!(printed.contains("One more line") && printed.contains("Those lines have step_0, step_1,"), "the output is all there, with a hint");
     let ranges = ask(&token, "Bash", json!({"command": "sed -n 1,190p big.rs; sed -n 200,390p big.rs"})).await;
-    assert!(ranges.len() > 12_000 && !ranges.contains("[Vixen:"), "nor does it nag about lines asked for precisely: {}", ranges.len());
+    assert!(ranges.contains("[Vixen: this printed 381 lines of big.rs"), "lines printed in pieces count together");
+    let few = ask(&token, "Bash", json!({"command": "sed -n 1,190p big.rs; sed -n 1,190p big.rs"})).await;
+    assert!(few.len() > 12_000 && !few.contains("[Vixen:"), "nor does it nag about lines asked for precisely: {}", few.len());
     assert!(!ask(&token, "Bash", json!({"command": "cat hidden.rs"})).await.contains("[Vixen:"));
     assert!(!ask(&token, "Bash", json!({"command": "head -5 big.rs"})).await.contains("[Vixen:"), "a few lines are fine");
 
@@ -9028,6 +9134,7 @@ async fn claude_code_plans_first_and_carries_out_the_approved_plan_in_the_mode_p
     let (request_id, plan) = pending_plan(&fixture, &id).expect("the plan waits for the user");
     assert_eq!(plan, "1. Add shout().");
     fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(title, _)| title.ends_with("has a plan"))).await;
+    assert_eq!(fixture.host.alerts.lock().unwrap().last().unwrap().0, Alert::PlanReady, "told apart from asking for permission");
     assert_eq!(fixture.manager.attention_count(), 1);
 
     assert!(fixture.manager.approve_plan(&id, &request_id, "plan", None).unwrap_err().contains("can't stay in Plan"));

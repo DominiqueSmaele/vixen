@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { expect, test } from 'vitest';
 import type { MenuItem } from '../context-menu.ts';
 import { ContextMenu as menu } from '../context-menu.ts';
@@ -7,6 +8,7 @@ import type { CliView } from '../rust/CliView.ts';
 import type { Provider } from '../rust/Provider.ts';
 import type { Runtime } from '../rust/Runtime.ts';
 import type { ChoiceGroup, Meter } from '../settings-logic.ts';
+import { sendKeys } from '../sending-logic.ts';
 import * as logic from '../settings-logic.ts';
 import { codingTool, kind, model, project, provider, searchService } from './fixtures.ts';
 
@@ -393,9 +395,44 @@ test('the usage ring shows the session, in the most worrying tone of either wind
 });
 
 test('the spending limit offers a few amounts and says what each does', () => {
-    expect(logic.agentBudgets.map((option) => option.label)).toStrictEqual(['No limit', '$1', '$5', '$20', '$50']);
+    expect(logic.agentBudgets('5').map((option) => option.label)).toStrictEqual(['No limit', '$1', '$5', '$20', '$50', 'Custom…']);
+    expect(
+        logic.agentBudgets('7.50').map((option) => option.label),
+        'the user’s own is in its place',
+    ).toStrictEqual(['No limit', '$1', '$5', '$7.50', '$20', '$50', 'Custom…']);
     expect(logic.agentBudgetHelp('5')).toBe('Stops at $5 and asks to go on.');
     expect(logic.agentBudgetHelp('')).toBe('No limit.');
+});
+
+test('a spending limit of the user’s own is read as people type it, and saved one way', () => {
+    const typed = { '7.5': '7.50', '7,50': '7.50', ' $12 ': '12', '$ 0.01': '0.01', '5.00': '5', '007': '7', '1000': '1000' };
+    for (const [text, amount] of Object.entries(typed)) expect(logic.parseBudget(text), text).toBe(amount);
+});
+
+test('no spending limit is taken that is zero, negative, not a number, finer than a cent or absurd', () => {
+    for (const text of ['', '0', '0.00', '-5', 'Infinity', 'NaN', '1e3', '0x10', '1,000', '0.001', '1000.01', '999999999', '5 dollars', '.', '5.', '٥']) {
+        expect(logic.parseBudget(text), text).toBeNull();
+    }
+});
+
+test('keeping fewer mails or webhooks says how many go', () => {
+    expect(logic.keepFewerQuestion('mails', 1200, '1000')).toStrictEqual({
+        title: 'Delete 1,200 mails?',
+        text: 'Vixen keeps the newest 1,000 and deletes the 1,200 oldest now. This can’t be undone.',
+        button: 'Delete 1,200 Mails',
+    });
+    expect(logic.keepFewerQuestion('webhooks', 1, '100')).toMatchObject({ title: 'Delete 1 webhook?', button: 'Delete 1 Webhook' });
+});
+
+test('Settings offers the numbers Rust takes', () => {
+    const rust = readFileSync(new URL('../../src-tauri/src/config.rs', import.meta.url), 'utf8');
+    const list = (name: string) => [...(new RegExp(`const ${name}: [^=]*= &?\\[([^\\]]*)\\]`).exec(rust)?.[1] ?? '').matchAll(/"([^"]*)"/g)].map((match) => match[1]);
+    const values = (options: { value: string }[]) => options.map((option) => option.value);
+    expect(values(logic.reviewRounds)).toStrictEqual(list('REVIEW_ROUNDS'));
+    expect(values(logic.checksAtOnce)).toStrictEqual(list('CHECKS_AT_ONCE'));
+    expect(values(logic.scriptTimeouts)).toStrictEqual(list('SCRIPT_TIMEOUTS'));
+    expect(values(logic.keptChoices)).toStrictEqual(list('KEPT'));
+    expect(values(sendKeys)).toStrictEqual(list('SEND_WITH'));
 });
 
 test('subagents run on the model their agent picks, or on its own, as the user chooses', () => {
@@ -531,6 +568,38 @@ test('the phone row shows the chosen service’s own address and error, not the 
     expect(logic.phoneServiceOf(view, 'pushover')).toEqual(view.pushover);
     expect(logic.phoneServiceOf(view, '')).toEqual({ hint: '', error: '' });
     expect(logic.phoneHelp('pushover', logic.phoneServiceOf(view, 'pushover'))).toContain('pushover.net');
+});
+
+test('what being away means follows the time picked for it', () => {
+    expect(logic.phoneAwayAfter.map((option) => option.value)).toEqual(['1', '2', '5', '10', '15', '30']);
+    expect(logic.phoneAwayHelp('5')).toBe('Away means this Mac went unused for 5 minutes.');
+    expect(logic.phoneAwayHelp('1')).toBe('Away means this Mac went unused for 1 minute.');
+});
+
+test('the phone is offered for events only once a service is chosen', () => {
+    expect(logic.notifyDevices('').map((device) => device.label)).toEqual(['Mac']);
+    expect(logic.notifyDevices('ntfy').map((device) => device.label)).toEqual(['Mac', 'Phone']);
+});
+
+test('an event is switched for one device, and leaves the others as they are', () => {
+    const all = { finished: true, needs_permission: true, plan_ready: true, stopped: true };
+    const before = { banners: true, mac_events: all, phone_events: all };
+    const after = logic.withEvent(before, 'phone_events', 'plan_ready', false);
+    expect(after).toStrictEqual({ ...before, phone_events: { ...all, plan_ready: false } });
+    expect(before.phone_events.plan_ready, 'the ones before stay, to go back to').toBe(true);
+    expect(logic.withEvent(after, 'phone_events', 'plan_ready', true)).toStrictEqual(before);
+    expect(logic.withEvent(before, 'watch_events', 'plan_ready', false)).toBe(before);
+    expect(logic.withEvent(before, 'mac_events', 'lunch', false)).toBe(before);
+});
+
+test('quiet hours start and end at any half hour, and say when they end the next day', () => {
+    expect(logic.quietTimes).toHaveLength(48);
+    expect(logic.quietTimes.slice(0, 3).map((time) => time.value)).toEqual(['00:00', '00:30', '01:00']);
+    expect(logic.quietTimes.at(-1)?.value).toBe('23:30');
+    expect(logic.quietTimesHelp('22:00', '08:00')).toBe('Ends the next day.');
+    expect(logic.quietTimesHelp('22:00', '00:00')).toBe('Ends the next day.');
+    expect(logic.quietTimesHelp('09:00', '12:30')).toBe('');
+    expect(logic.quietTimesHelp('08:00', '08:00')).toBe('All day long.');
 });
 
 test('an outgoing server’s port may be a mail port below 1024, and left empty is the usual one', () => {

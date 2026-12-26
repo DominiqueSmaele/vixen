@@ -57,7 +57,7 @@ async fn a_task_the_limit_stops_goes_on_once_after_the_reset_and_not_before() {
     assert!((3600..3700).contains(&ahead), "just after the reset: {ahead}");
     // The user hears of it a moment after.
     let told = "Stopped at the Claude limit. It goes on once that resets.";
-    fixture.wait_until(|| fixture.host.notifications.lock().unwrap().iter().any(|(_, body)| body == told)).await;
+    fixture.wait_until(|| fixture.host.alerts.lock().unwrap().contains(&(Alert::Stopped, told.into()))).await;
 
     fixture.manager.go_on_after_resets();
     assert_eq!((went_on(&fixture, &id), waits(&fixture, &id)), (0, true), "not before the reset");
@@ -189,6 +189,23 @@ async fn new_tasks_on_the_plan_wait_for_the_reset_and_those_on_a_provider_do_not
     fixture.manager.go_on_after_resets();
     fixture.wait_for(&held, AgentStatus::Idle).await;
     assert_eq!(turns(&fixture, &held), 1);
+}
+
+#[tokio::test]
+async fn a_task_held_by_the_limit_starts_once_its_project_picks_a_provider() {
+    let api = MockApi::start(vec![(200, text_reply("Done."))]).await;
+    let fixture = Fixture::new("limit-project-model");
+    fixture.manager.set_options(api.options());
+    use_up(&fixture, 3600);
+    stopped(&fixture, "Work all night").await;
+    let held = fixture.manager.create(&fixture.project.id, "Next task").unwrap().agent.id;
+    assert_eq!(fixture.agent(&held).agent.status, AgentStatus::Queued);
+
+    let mut settings = setup::ProjectSettings::default();
+    settings.defaults.model = Some(on_test("m"));
+    fixture.manager.save_project_settings(&fixture.project.id, settings).unwrap();
+    fixture.wait_for(&held, AgentStatus::Idle).await;
+    assert_eq!(fixture.agent(&held).runtime, Some(Runtime::Engine), "it ran on the provider, not in Claude Code");
 }
 
 #[tokio::test]

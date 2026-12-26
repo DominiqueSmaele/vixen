@@ -19,7 +19,7 @@ const REPORT_CHARS: usize = 4_000;
 const REVIEW_RUNNING: &str = "A review of these changes is still running. Wait for it to finish, or discard it, then review again.";
 
 /// Whether `agent` reviews `author` and isn't done yet: it's being set up, at work, waiting
-/// for room to start, for the user or for the Claude limit to reset. A finished, failed or archived reviewer doesn't count.
+/// for room to start, for the user, or for the Claude or spending limit to let it go on. A finished, failed or archived reviewer doesn't count.
 fn reviews_now(agent: &Agent, author: &str) -> bool {
     agent.role == Role::Reviewer
         && agent.parent_id.as_deref() == Some(author)
@@ -35,7 +35,7 @@ pub struct ChildView {
     pub role: Role,
     pub branch: String,
     pub status: AgentStatus,
-    /// The Claude limit stopped it part-way: it goes on by itself once that resets.
+    /// The Claude limit or the user's spending limit holds it: it goes on by itself after.
     pub waits_for_limit: bool,
     pub error: Option<String>,
     /// Its last message: for a finished turn, its report.
@@ -135,10 +135,10 @@ impl AgentManager {
     }
 
     /// The model and effort an agent started by `parent` runs on: `picked`, else its parent's.
-    /// An effort picked for one model may not suit another, which gets the Settings default, as a
-    /// new task does. A pick that can't run is refused, never swapped for another model.
+    /// An effort picked for one model may not suit another, which gets the default, as a new
+    /// task does. A pick that can't run is refused, never swapped for another model.
     fn child_model(&self, parent: &Agent, picked: Option<ModelChoice>) -> Result<(Option<ModelChoice>, Option<String>), String> {
-        let options = self.options.lock().unwrap();
+        let options = self.options_for(&parent.project_id);
         if let Some(picked) = &picked {
             options.check(picked)?;
         }
@@ -321,7 +321,7 @@ impl AgentManager {
             account_move: None,
             looking: false,
             // A reviewer spends too, on every round merging when ready starts: it keeps to the limit other agents get.
-            budget_usd: self.options.lock().unwrap().budget_usd,
+            budget_usd: self.options_for(&project.id).budget_usd,
             pull_request_watch: super::pull_request::Watch::default(),
             merged: false,
             closes: None,
@@ -336,7 +336,15 @@ impl AgentManager {
         let id = agent.id.clone();
         let mut transcript = Transcript::default();
         transcript.push(Entry::User { text: prompt.to_string(), images: Vec::new(), files: Vec::new(), typed_by_user: Some(false) });
-        let saved = Saved { agent, transcript, savings: super::savings::Savings::default(), claude_total: None, background: None, viewed: std::collections::BTreeMap::new() };
+        let saved = Saved {
+            agent,
+            transcript,
+            savings: super::savings::Savings::default(),
+            claude_total: None,
+            background: None,
+            held_back: super::total_limit::HeldBack::default(),
+            viewed: std::collections::BTreeMap::new(),
+        };
         let created = self.view(&saved, RunState::default());
         {
             // Checked and added under one lock, so two quick requests can't both start a reviewer.
@@ -353,12 +361,14 @@ impl AgentManager {
             agents.insert(id.clone(), saved);
         }
         self.host.emit("agent-changed", json!(created));
-        let (reviewer, prompt) = (id.clone(), prompt.to_string());
+        let (reviewer, first) = (id.clone(), prompt.to_string());
         let give = move |manager: &Arc<Self>| {
             manager.emit_agent(&reviewer);
-            manager.write(&reviewer, Input::User(prompt.into()));
+            manager.write(&reviewer, Input::User(first.into()));
         };
-        if let Err(error) = self.start_then(&id, Box::new(give)) {
+        if !self.hold_first(&id, prompt)
+            && let Err(error) = self.start_then(&id, Box::new(give))
+        {
             self.fail(&id, error);
         }
         self.agent(&id).map(|agent| AgentView { agent, ..created })

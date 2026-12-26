@@ -13,7 +13,7 @@ import type { WebhookDetail } from './rust/WebhookDetail.ts';
 import type { WebhookStatus } from './rust/WebhookStatus.ts';
 import type { WebhookSummary } from './rust/WebhookSummary.ts';
 import { settingsRedrawn } from './settings-search.ts';
-import { openSettingsSection } from './settings.ts';
+import { keptRowHtml, openSettingsSection } from './settings.ts';
 import { listKeyFor } from './shortcuts-logic.ts';
 import { currentShortcuts } from './shortcuts.ts';
 import * as Logic from './webhooks-logic.ts';
@@ -371,6 +371,7 @@ function webhooksSectionHtml(mailApi?: string): string {
                 <div class="settings-row settings-row-stack" data-row="tunnel-form" data-label="${escapeHtml(provider?.name ?? 'Tunnel')} settings">
                     <form class="relay-form tunnel-form" id="tunnel-form">${fields}${saveButtons}</form>
                 </div>
+                ${keptRowHtml('webhooks')}
                 <div class="settings-row" data-words="latest wait automated">
                     <div class="settings-text">
                         <div class="settings-label">Test API</div>
@@ -501,9 +502,21 @@ function bindEvents(): void {
     setInterval(renderList, 60_000);
 }
 
+/** How many webhooks Settings keeps. */
+let webhooksKept = Number.POSITIVE_INFINITY;
+
+/** Take how many webhooks Settings keeps, and drop the older ones the store deleted. */
+function takeWebhooksKept(limit: number): void {
+    webhooksKept = limit;
+    if (hooks.webhooks.length <= limit) return;
+    hooks.webhooks = hooks.webhooks.slice(0, limit);
+    if (hooks.selectedId && !hooks.webhooks.some((webhook) => webhook.id === hooks.selectedId)) void selectWebhook(null);
+    else renderList();
+}
+
 async function listenToBackend(): Promise<void> {
     await listen<WebhookSummary>('webhook-received', ({ payload }) => {
-        hooks.webhooks = Logic.withArrival(hooks.webhooks, payload);
+        hooks.webhooks = Logic.withArrival(hooks.webhooks, payload, webhooksKept);
         hooks.newIds.add(payload.id);
         renderList();
         if (state.view !== 'webhooks')
@@ -563,4 +576,4 @@ ContextMenu.register('.webhook-target', (item) => {
     ];
 });
 
-export { initWebhooks, openWebhooks, webhooksSectionHtml };
+export { initWebhooks, openWebhooks, takeWebhooksKept, webhooksSectionHtml };

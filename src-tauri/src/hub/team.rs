@@ -191,7 +191,7 @@ pub async fn call(agents: &Arc<AgentManager>, lead: &str, name: &str, input: &Va
                 return Err("Only a worker's changes can be merged. A reviewer changes nothing.".into());
             }
             if view.waits_for_limit {
-                return Err("It isn't done: the Claude limit stopped it part-way. It goes on by itself once that resets, and you'll be told when it finishes.".into());
+                return Err("It isn't done: a limit of the user's stopped it part-way. It goes on by itself after that, and you'll be told when it finishes.".into());
             }
             let message = text("message").ok_or("message is required: the commit message.")?;
             agents.merge(&view.id, &message).await
@@ -207,7 +207,7 @@ pub async fn call(agents: &Arc<AgentManager>, lead: &str, name: &str, input: &Va
     }
 }
 
-/// Not done yet: at work, waiting to start, or stopped at the Claude limit until it resets.
+/// Not done yet: at work, waiting to start, or stopped at the Claude or spending limit until that lets it go on.
 fn busy(status: AgentStatus, waits_for_limit: bool) -> bool {
     waits_for_limit || matches!(status, AgentStatus::Queued | AgentStatus::Preparing | AgentStatus::Working)
 }
@@ -223,7 +223,7 @@ fn line(view: &ChildView, max: usize) -> String {
         AgentStatus::Preparing => "preparing",
         AgentStatus::Working => "working",
         AgentStatus::NeedsYou => "needs_you (waiting for the user to allow something)",
-        AgentStatus::Idle if view.waits_for_limit => "stopped part-way at the user's Claude limit (goes on by itself once that resets)",
+        AgentStatus::Idle if view.waits_for_limit => "stopped part-way at a limit of the user's (goes on by itself after that)",
         AgentStatus::Idle => "idle (turn finished)",
         AgentStatus::Failed => "failed",
     };

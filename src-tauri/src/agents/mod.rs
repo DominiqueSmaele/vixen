@@ -12,6 +12,7 @@ pub mod auto_merge;
 pub mod awake;
 pub mod branches;
 pub mod check;
+mod check_slots;
 mod checkpoint;
 mod claude_costs;
 pub mod clean_up;
@@ -39,6 +40,7 @@ mod limits;
 mod mcp_file;
 mod plan;
 mod plan_usage;
+mod project_defaults;
 mod projects;
 pub mod pull_request;
 pub mod pull_request_status;
@@ -60,6 +62,7 @@ pub mod terminal;
 pub mod test_runner;
 pub mod tickets;
 mod title;
+mod total_limit;
 mod viewed;
 pub mod writing;
 
@@ -84,7 +87,7 @@ use setup::ProjectSettings;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use stream::{Context, Entry, Event, Tokens, Transcript};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -609,6 +612,15 @@ fn model_of(agent: &Agent) -> String {
     agent.model.clone().or_else(|| agent.choice.as_ref().map(|choice| choice.model.clone())).unwrap_or_default()
 }
 
+/// The images and files of the conversation's first message.
+fn first_attached(transcript: &Transcript) -> (Vec<PathBuf>, Vec<AttachedFile>) {
+    let first = transcript.entries.iter().find_map(|entry| match entry {
+        Entry::User { images, files, .. } => Some((images.clone(), files.clone())),
+        _ => None,
+    });
+    first.unwrap_or_default()
+}
+
 #[derive(Serialize, Deserialize)]
 struct Saved {
     agent: Agent,
@@ -625,6 +637,10 @@ struct Saved {
     /// answered once. None for other agents, and in those saved before there were any.
     #[serde(default)]
     background: Option<String>,
+    /// What it's still to hear once the daily or weekly spending limit lets it go on. Nothing in
+    /// agents saved before there were such limits.
+    #[serde(default)]
+    held_back: total_limit::HeldBack,
     /// The files the user marked as viewed: by path, the fingerprint of the changes they saw
     /// (`diff::FileDiff::fingerprint`). Empty in agents saved before files could be marked.
     #[serde(default)]
@@ -733,6 +749,8 @@ enum Sender {
     Continue,
     /// The same for all such tasks at once: only while its turn is claimed, and not to one on hold.
     ContinueAll,
+    /// Vixen, having a task the daily or weekly spending limit held go on: only while it still waits.
+    WithinTotal,
     /// Vixen, having a task the Claude limit stopped go on on the account the user picked.
     Moved,
     /// The user, asking again what the reply at `reply` answered: only while it is the last.
@@ -782,6 +800,13 @@ pub struct AgentManager {
     /// Held while `spending.json` is written, so the last write holds the latest totals. Taken
     /// before `spending`, never after it.
     spending_file: Mutex<()>,
+    /// The last save of `spending.json` failed: it's tried again.
+    spending_unsaved: AtomicBool,
+    /// The day and the limit reached that the screen last heard of.
+    told_spending: Mutex<Option<(String, Option<spending::Reached>)>>,
+    /// Who had an agent's turn stop, until it ends: the daily or weekly limit, or else the user.
+    /// Never held while another lock is taken.
+    stopping: Mutex<HashMap<String, total_limit::StoppedBy>>,
     /// Agents' apps running for a preview. Never locked while `agents` is wanted.
     dev: Mutex<HashMap<String, DevServer>>,
     /// Tasks whose app the user stopped: auto-start leaves them alone until it's started again.
@@ -802,9 +827,9 @@ pub struct AgentManager {
     /// Checks running after agents' turns, each stopped by sending whether it was superseded,
     /// with its generation, so a finished check never takes a newer one's stop.
     checks: Mutex<HashMap<String, check::RunningCheck>>,
-    /// Room for `test_runner::CHECKS_AT_ONCE` checks at a time across every project, so checks
+    /// Room for as many checks at a time as Settings allows, across every project, so checks
     /// that end together share the cores instead of fighting over them.
-    check_slots: Arc<tokio::sync::Semaphore>,
+    check_slots: Arc<check_slots::CheckSlots>,
     /// How many times Continue all is under way: meanwhile only it has tasks go on (`continue_all.rs`).
     continuing_all: AtomicUsize,
     /// Tasks that merging when ready is moving on now: one step at a time each. True when it was
@@ -872,8 +897,16 @@ pub struct AgentOptions {
     pub worktree_when_needed: bool,
     /// What a new agent may spend, in US dollars; None is no limit.
     pub budget_usd: Option<f64>,
+    /// What all agents together may spend in a day and in a week.
+    pub total: spending::Limits,
     /// How many tokens a chat may hold before it is summarized.
     pub compact_at: u64,
+    /// How many reviews may ask for changes before merging when ready is left to the user.
+    pub review_rounds: u32,
+    /// How many checks run at the same time, across every project.
+    pub checks_at_once: usize,
+    /// How long a setup script or a check may run before it's stopped.
+    pub script_timeout: std::time::Duration,
     /// Tell agents about failed checks and comments on their pull requests.
     pub watch_pull_requests: bool,
     /// A merged task goes into the archive with its conversation, rather than away for good.
@@ -923,6 +956,9 @@ pub struct AgentOptions {
     pub merge_method: String,
     /// What new tasks' branches start with.
     pub branch_prefix: String,
+    /// The model picked in the project's settings can't run, as its provider is gone or switched
+    /// off, so its agents get the Settings default.
+    pub project_model_gone: bool,
 }
 
 impl Default for AgentOptions {
@@ -940,7 +976,11 @@ impl Default for AgentOptions {
             sandbox: false,
             worktree_when_needed: false,
             budget_usd: None,
+            total: spending::Limits::default(),
             compact_at: DEFAULT_COMPACT_AT,
+            review_rounds: auto_merge::DEFAULT_ROUNDS,
+            checks_at_once: test_runner::DEFAULT_CHECKS_AT_ONCE,
+            script_timeout: setup::DEFAULT_SCRIPT_TIMEOUT,
             watch_pull_requests: false,
             archive_merged: false,
             archive_merged_on_github: false,
@@ -963,20 +1003,21 @@ impl Default for AgentOptions {
             writing: writing::Writing::default(),
             merge_method: "automatic".into(),
             branch_prefix: branches::DEFAULT_PREFIX.into(),
+            project_model_gone: false,
         }
     }
 }
 
 impl AgentOptions {
     /// The provider and model an agent starts with: its own pick if it made one and that
-    /// provider is still there, else the Settings default. No endpoint means a coding CLI
+    /// provider is still there, else the default. No endpoint means a coding CLI
     /// (`cli` says which). The bool says it fell back.
     fn resolve(&self, choice: Option<&ModelChoice>) -> (Option<&Endpoint>, Option<String>, bool) {
         let default = || (self.provider.as_ref().and_then(|id| self.endpoints.get(id)), self.model.clone());
         match choice {
             None => {
                 let (route, model) = default();
-                (route, model, false)
+                (route, model, self.project_model_gone)
             }
             Some(choice) if crate::providers::is_builtin(&choice.provider) => (None, (!choice.model.is_empty()).then(|| choice.model.clone()), false),
             Some(choice) => {
@@ -1091,7 +1132,8 @@ impl AgentManager {
 
         let usage = plan_usage::PlanUsage::load(data_dir.join(plan_usage::CLAUDE_FILE));
         let codex_usage = plan_usage::PlanUsage::load(data_dir.join(plan_usage::CODEX_FILE));
-        let ledger = crate::config::read_or_set_aside(&data_dir.join(SPENDING_FILE)).unwrap_or_default();
+        let mut ledger: spending::Ledger = crate::config::read_or_set_aside(&data_dir.join(SPENDING_FILE)).unwrap_or_default();
+        ledger.settle_after_closing(|id| agents.contains_key(id));
         let code_maps = crate::code_map::CodeMaps::new(data_dir.join("code_maps"));
         let accounts = accounts::Accounts::load(&data_dir);
         let launch_slot = Arc::new(OnceLock::new());
@@ -1120,6 +1162,9 @@ impl AgentManager {
             codex_usage,
             spending: Mutex::new(ledger),
             spending_file: Mutex::new(()),
+            spending_unsaved: AtomicBool::new(false),
+            told_spending: Mutex::default(),
+            stopping: Mutex::default(),
             dev: Mutex::new(HashMap::new()),
             dev_stopped: Mutex::new(std::collections::HashSet::new()),
             waiting_files: Mutex::default(),
@@ -1128,7 +1173,7 @@ impl AgentManager {
             setup_gates: Mutex::new(HashMap::new()),
             checkouts: Mutex::new(HashMap::new()),
             checks: Mutex::new(HashMap::new()),
-            check_slots: Arc::new(tokio::sync::Semaphore::new(test_runner::CHECKS_AT_ONCE)),
+            check_slots: check_slots::CheckSlots::new(test_runner::DEFAULT_CHECKS_AT_ONCE),
             continuing_all: AtomicUsize::new(0),
             advancing: Mutex::new(HashMap::new()),
             settling: Mutex::new(std::collections::HashSet::new()),
@@ -1150,7 +1195,12 @@ impl AgentManager {
     pub fn set_options(&self, options: AgentOptions) {
         let (turned_off, runtime_off) = (!options.code_map, !options.runtime_context);
         let continues = options.continue_after_limit;
+        self.check_slots.set_limit(options.checks_at_once);
+        let total = options.total;
         let was = std::mem::replace(&mut *self.options.lock().unwrap(), options);
+        if was.total != total {
+            self.tell_spending();
+        }
         // Turned off, the code map keeps nothing about the projects' code.
         if was.code_map && turned_off {
             self.code_maps.forget_all();
@@ -1171,7 +1221,7 @@ impl AgentManager {
 
     /// The last seven days' spending, by project and by provider.
     pub fn spending(&self) -> spending::Spending {
-        self.spending.lock().unwrap().week(&crate::clock::today())
+        spending::Spending { reached: self.total_reached(), ..self.spending.lock().unwrap().week(&crate::clock::today()) }
     }
 
     /// Take a report of how full an agent's conversation is: one that leaves out the limit
@@ -1192,21 +1242,21 @@ impl AgentManager {
 
     /// Date what an agent just spent: on its task, its project and the provider and model it ran on.
     fn record_spending(&self, id: &str, project_id: &str, choice: Option<&ModelChoice>, cost_usd: f64) {
-        if cost_usd <= 0.0 {
-            return;
+        if cost_usd > 0.0 {
+            self.record_as(id, project_id, choice, cost_usd, spending::Ledger::add);
         }
-        let provider = self.options.lock().unwrap().provider_of(choice);
+    }
+
+    /// Change the ledger by a cost of agent `id`, as `record` does, and save and show it.
+    fn record_as(&self, id: &str, project_id: &str, choice: Option<&ModelChoice>, cost_usd: f64, record: impl FnOnce(&mut spending::Ledger, &str, &spending::Turn)) {
+        let provider = self.options_for(project_id).provider_of(choice);
         let model = choice.map(|choice| choice.model.clone()).unwrap_or_default();
         // A worker's or reviewer's spending is its task's.
         let (task_id, title) = self.task_of(id);
-        let today = crate::clock::today();
-        let week = {
-            let mut ledger = self.spending.lock().unwrap();
-            ledger.add(&today, &spending::Turn { project_id, provider: &provider, model: &model, task_id: &task_id, title: &title, cost_usd });
-            ledger.week(&today)
-        };
+        let turn = spending::Turn { project_id, provider: &provider, model: &model, task_id: &task_id, title: &title, cost_usd };
+        record(&mut self.spending.lock().unwrap(), &crate::clock::today(), &turn);
         self.save_spending();
-        self.host.emit("spending-changed", json!(week));
+        self.tell_spending();
     }
 
     /// The task an agent works for: its own, or the one at the top of the agents that started
@@ -1252,14 +1302,9 @@ impl AgentManager {
 
     /// Date what the code map saved an agent in `project_id`, and tell the usage card.
     fn record_saving(&self, project_id: &str, tokens: i64, cost_usd: f64) {
-        let today = crate::clock::today();
-        let week = {
-            let mut ledger = self.spending.lock().unwrap();
-            ledger.add_saved(&today, project_id, tokens, cost_usd);
-            ledger.week(&today)
-        };
+        self.spending.lock().unwrap().add_saved(&crate::clock::today(), project_id, tokens, cost_usd);
         self.save_spending();
-        self.host.emit("spending-changed", json!(week));
+        self.tell_spending();
     }
 
     fn save_spending(&self) {
@@ -1268,7 +1313,12 @@ impl AgentManager {
         let _writing = self.spending_file.lock().unwrap();
         let json = serde_json::to_string(&*self.spending.lock().unwrap());
         if let Ok(json) = json {
-            write_atomically_or_log(&self.data_dir.join(SPENDING_FILE), &json);
+            let saved = write_atomically(&self.data_dir.join(SPENDING_FILE), &json);
+            // Kept in memory meanwhile, so the spending limits hold as well.
+            self.spending_unsaved.store(saved.is_err(), Ordering::SeqCst);
+            if let Err(error) = saved {
+                eprintln!("{error}");
+            }
         }
     }
 
@@ -1366,11 +1416,23 @@ impl AgentManager {
     /// Change how a project's worktrees are set up and its app is run, for agents started from now on.
     pub fn save_project_settings(&self, id: &str, settings: ProjectSettings) -> Result<Project, String> {
         settings.validate()?;
-        let mut projects = self.projects.lock().unwrap();
-        let project = projects.iter_mut().find(|project| project.id == id).ok_or("That project no longer exists.")?;
-        project.settings = settings;
-        let saved = project.clone();
-        self.save_projects(&projects);
+        let known = self.projects.lock().unwrap().iter().find(|project| project.id == id).map(|project| project.settings.defaults.clone());
+        // One picked before its provider went away mustn't keep the rest from being saved.
+        if let Some(model) = &settings.defaults.model
+            && known.is_none_or(|known| known.model.as_ref() != Some(model))
+        {
+            self.options.lock().unwrap().check(model)?;
+        }
+        let saved = {
+            let mut projects = self.projects.lock().unwrap();
+            let project = projects.iter_mut().find(|project| project.id == id).ok_or("That project no longer exists.")?;
+            project.settings = settings;
+            let saved = project.clone();
+            self.save_projects(&projects);
+            saved
+        };
+        // On another model, a waiting task may no longer wait for the Claude limit.
+        self.start_queued();
         Ok(saved)
     }
 
@@ -1531,7 +1593,7 @@ impl AgentManager {
         let stacked_on = below.map(|below| below.id);
         let title = title_from(prompt);
         let (branch, worktree) = self.free_branch(&project, &git::slugify(&title), None)?;
-        let starts_now = after.is_none() && self.may_start(choice.as_ref(), parent.and_then(|parent| parent.claude_account.as_deref()));
+        let starts_now = after.is_none() && self.may_start(project_id, choice.as_ref(), parent.and_then(|parent| parent.claude_account.as_deref()));
         let now = Stamp::now();
         let existing_branch = existing.is_some();
         let (branch, pull_request) = existing.map_or((branch, None), |existing| (existing.branch, existing.pull_request));
@@ -1593,7 +1655,7 @@ impl AgentManager {
             claude_account: parent.and_then(|parent| parent.claude_account.clone()),
             account_move: None,
             looking: false,
-            budget_usd: self.options.lock().unwrap().budget_usd,
+            budget_usd: self.options_for(project_id).budget_usd,
             pull_request_watch: pull_request::Watch::default(),
             merged: false,
             closes: None,
@@ -1616,7 +1678,15 @@ impl AgentManager {
         }
         let mut transcript = Transcript::default();
         transcript.push(Entry::User { text: prompt.to_string(), images: stored.images, files: stored.files, typed_by_user: Some(parent.is_none()) });
-        let saved = Saved { agent, transcript, savings: savings::Savings::default(), claude_total: None, background: None, viewed: BTreeMap::new() };
+        let saved = Saved {
+            agent,
+            transcript,
+            savings: savings::Savings::default(),
+            claude_total: None,
+            background: None,
+            held_back: total_limit::HeldBack::default(),
+            viewed: BTreeMap::new(),
+        };
         self.persist(&saved);
         let created = self.view(&saved, RunState::default());
         agents.insert(id.clone(), saved);
@@ -1686,17 +1756,14 @@ impl AgentManager {
     /// plan is approved. A lead's work, and its workers', start in worktrees, and so do agents
     /// in Codex and Gemini, which keep their conversation by the folder they start in.
     fn can_wait_for_worktree(&self, id: &str) -> bool {
-        let (when_needed, settings_mode, options) = {
-            let options = self.options.lock().unwrap();
-            (options.worktree_when_needed, options.permission_mode.clone(), options.clone())
-        };
+        let options = self.options_of(id);
         self.with_agent(id, |saved| {
             let agent = &saved.agent;
-            let planning = agent.permission_mode.as_deref().unwrap_or(&settings_mode) == engine::plan::PLAN;
+            let planning = agent.permission_mode.as_deref().unwrap_or(&options.permission_mode) == engine::plan::PLAN;
             // On an existing branch, the project's own folder doesn't have what it's about.
             agent.role == Role::Solo
                 && !agent.existing_branch
-                && (when_needed || planning)
+                && (options.worktree_when_needed || planning)
                 && matches!(options.runtime(agent.choice.as_ref()), Runtime::ClaudeCode | Runtime::Engine)
         })
         .unwrap_or(false)
@@ -1749,6 +1816,10 @@ impl AgentManager {
 
     /// Start a prepared agent on its first message.
     fn start_launched(self: &Arc<Self>, id: &str, prompt: String) {
+        // The limit may have been reached while it was being set up.
+        if self.hold_first(id, &prompt) {
+            return;
+        }
         let agent = id.to_string();
         if let Err(error) = self.start_then(id, Box::new(move |manager| manager.give_first_message(&agent, prompt))) {
             self.fail(id, error);
@@ -1766,16 +1837,7 @@ impl AgentManager {
         }
         // Set up and running: the screen still shows "Setting up" until it hears so.
         self.emit_agent(id);
-        let (images, files) = self
-            .with_agent(id, |saved| {
-                saved.transcript.entries.iter().find_map(|entry| match entry {
-                    Entry::User { images, files, .. } => Some((images.clone(), files.clone())),
-                    _ => None,
-                })
-            })
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let (images, files) = self.with_agent(id, |saved| first_attached(&saved.transcript)).unwrap_or_default();
         let prompt = self.told_for(id, &prompt);
         self.write(id, Input::User(attachments::message(&prompt, &images, &files)));
     }
@@ -1816,7 +1878,7 @@ impl AgentManager {
         // Only what the user wrote is read as a command.
         let compact = commands::compact_instructions(text).filter(|_| by_user && along.is_empty());
         let choice = self.with_agent(id, |saved| saved.agent.choice.clone())?;
-        let runtime = self.options.lock().unwrap().runtime(choice.as_ref());
+        let runtime = self.options_of(id).runtime(choice.as_ref());
         if let Some(refusal) = compact.and_then(|instructions| commands::compact_refusal(runtime, instructions)) {
             return Err(refusal.into());
         }
@@ -1850,6 +1912,10 @@ impl AgentManager {
             }
             return Err(format!("This agent has spent its ${budget:.2} limit. Allow it more to keep going."));
         }
+        if self.total_reached().is_some() && sender == Sender::ByItself {
+            return self.hold_back(id, text);
+        }
+        self.within_total()?;
         // A message while the check runs takes the turn over: the check runs again after it.
         if self.stop_check(id, true) {
             let _ = self.change(id, false, |saved| saved.agent.status = AgentStatus::Idle);
@@ -1873,7 +1939,13 @@ impl AgentManager {
 
         // A message that starts a turn gets a snapshot of the files from before it; one sent
         // while the agent works joins that turn.
-        let snapshot = if matches!(status, AgentStatus::Idle | AgentStatus::Failed) { self.snapshot(id) } else { None };
+        let snapshot = if matches!(status, AgentStatus::Idle | AgentStatus::Failed) {
+            // A Stop that found nothing to stop isn't about this turn.
+            self.stopping.lock().unwrap().remove(id);
+            self.snapshot(id)
+        } else {
+            None
+        };
         let stored = self.store(id, &along)?;
         let images = [along.kept_images, &stored.images].concat();
         let files = [along.kept_files, &stored.files].concat();
@@ -1891,7 +1963,7 @@ impl AgentManager {
                 return Err(account_switch::MOVING);
             }
             // Only the user, or news for them, brings a task back from hold: the start below does.
-            if held && matches!(sender, Sender::AfterLimit | Sender::ByItself | Sender::ContinueAll) {
+            if held && matches!(sender, Sender::AfterLimit | Sender::WithinTotal | Sender::ByItself | Sender::ContinueAll) {
                 return Err(hold::HELD);
             }
             if sender == Sender::Moved && !account_switch::take_off(&mut saved.agent) {
@@ -1904,6 +1976,9 @@ impl AgentManager {
             // The same for a task that goes on after the limit: a message sent meanwhile, or
             // the user cancelling it, ended the wait.
             if sender == Sender::AfterLimit && saved.agent.limit_wait.is_none() {
+                return Err(limits::NOT_WAITING);
+            }
+            if sender == Sender::WithinTotal && !saved.agent.limit_wait.is_some_and(|wait| wait.spending) {
                 return Err(limits::NOT_WAITING);
             }
             // And for one that Vixen closed on: another click or message had it go on, or a hold
@@ -1931,17 +2006,28 @@ impl AgentManager {
             if by_user {
                 saved.agent.check.failures = 0;
             }
+            let held_back = std::mem::take(&mut saved.held_back);
+            let first = held_back.first.map(|first| (first, first_attached(&saved.transcript)));
+            // Its own words have them already when that's what it goes on with.
+            let missed = if sender == Sender::WithinTotal { Vec::new() } else { held_back.messages };
+            let shown: Vec<usize> =
+                missed.iter().map(|text| saved.transcript.push(Entry::User { text: text.clone(), images: Vec::new(), files: Vec::new(), typed_by_user: Some(false) })).collect();
             Ok((
                 saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone(), files: files.clone(), typed_by_user: Some(typed_by_user) }),
                 saved.agent.last_message.clone(),
+                first,
+                (missed, shown),
             ))
         });
         // Refused after all: nothing in the conversation would lead to what was saved for it.
-        let (index, after) = started.and_then(|started| started.map_err(String::from)).inspect_err(|_| stored.discard())?;
+        let (index, after, first, (missed, shown)) = started.and_then(|started| started.map_err(String::from)).inspect_err(|_| stored.discard())?;
         self.keep_checkpoint(id, index, snapshot, after);
         // One sent while the agent works joins a turn whose model is noted already.
         if matches!(status, AgentStatus::Idle | AgentStatus::Failed) {
             self.note_writer(id, index);
+        }
+        for shown in shown {
+            self.emit_entry(id, shown);
         }
         self.emit_entry(id, index);
         // From idle, failed or asking: later events of the turn don't change the status
@@ -1952,7 +2038,18 @@ impl AgentManager {
         }
 
         let agent = id.to_string();
-        let text = if by_user { self.told_for(id, text) } else { text.to_string() };
+        let mut text = if by_user { self.told_for(id, text) } else { text.to_string() };
+        for missed in missed.iter().rev() {
+            text = format!("{missed}\n\n---\n\n{text}");
+        }
+        let (mut images, mut files) = (images, files);
+        // Held back by the spending limit, its first message goes along now.
+        if let Some((first, attached)) = first {
+            let first = if self.started_by_agent(id) { first } else { self.told_for(id, &first) };
+            text = format!("{first}\n\n{text}");
+            images.splice(0..0, attached.0);
+            files.splice(0..0, attached.1);
+        }
         // Claude Code compacts when it's sent the command, as it runs its other ones.
         let by_request = compact.filter(|_| runtime != Runtime::ClaudeCode).map(str::to_string);
         // Once started: starting may leave a note for the agent, such as a fork's summary.
@@ -1988,7 +2085,11 @@ impl AgentManager {
     pub fn continue_agent(self: &Arc<Self>, id: &str) -> Result<(), String> {
         if self.with_agent(id, |saved| saved.agent.limit_wait.is_some())? {
             // Asked by the user, so also when it's on hold.
+            self.within_total()?;
             self.take_off_hold(id)?;
+            if self.with_agent(id, |saved| saved.agent.limit_wait.is_some_and(|wait| wait.spending))? {
+                return self.go_on_within_total(id);
+            }
             return self.go_on_after_limit(id);
         }
         let (status, interrupted) = self.with_agent(id, |saved| (saved.agent.status, saved.agent.interrupted))?;
@@ -2005,7 +2106,7 @@ impl AgentManager {
             if !allow {
                 return Err("Approve the plan, or say what should change in it.".into());
             }
-            return self.approve_plan(id, request_id, &self.default_mode_after_plan(), None);
+            return self.approve_plan(id, request_id, &self.default_mode_after_plan(id), None);
         }
         let ((index, input), back_to_work) = self
             .update(id, |saved| {
@@ -2144,7 +2245,7 @@ impl AgentManager {
     /// in the same runtime only: Claude Code's session can't move into the engine, nor back.
     pub fn set_model(&self, id: &str, choice: Option<ModelChoice>) -> Result<(), String> {
         let target = {
-            let options = self.options.lock().unwrap();
+            let options = self.options_of(id);
             if let Some(choice) = &choice {
                 options.check(choice)?;
             }
@@ -2204,6 +2305,8 @@ impl AgentManager {
         if !self.running.lock().unwrap().contains_key(id) {
             return Err("The agent isn't running.".into());
         }
+        // Stopped by the user, it doesn't go on by itself: also when the limit is reached as it stops.
+        self.stopping.lock().unwrap().insert(id.to_string(), total_limit::StoppedBy::User);
         self.write(id, Input::Interrupt);
         Ok(())
     }
@@ -2828,7 +2931,7 @@ impl AgentManager {
     async fn ask_small_model(&self, id: &str, system: &str, question: &str) -> Option<String> {
         let choice = self.with_agent(id, |saved| saved.agent.choice.clone()).ok()?;
         let picked = {
-            let options = self.options.lock().unwrap();
+            let options = self.options_of(id);
             let (endpoint, model, _) = options.resolve(choice.as_ref());
             endpoint.cloned().zip(model)
         };
@@ -2849,7 +2952,7 @@ impl AgentManager {
     async fn ask_own_model(&self, id: &str, system: &str, question: &str, room: engine::Room) -> Option<String> {
         let choice = self.with_agent(id, |saved| saved.agent.choice.clone()).ok()?;
         let (endpoint, model, runtime) = {
-            let options = self.options.lock().unwrap();
+            let options = self.options_of(id);
             let (endpoint, model, _) = options.resolve(choice.as_ref());
             (endpoint.cloned(), model, options.runtime(choice.as_ref()))
         };
@@ -2869,7 +2972,7 @@ impl AgentManager {
     /// asking the small model after its own one failed would only ask the same model again.
     fn small_model_is_own(&self, id: &str) -> bool {
         let Ok(choice) = self.with_agent(id, |saved| saved.agent.choice.clone()) else { return false };
-        let options = self.options.lock().unwrap();
+        let options = self.options_of(id);
         let (endpoint, model, _) = options.resolve(choice.as_ref());
         endpoint.is_some() && model.is_some()
     }
@@ -3132,9 +3235,10 @@ impl AgentManager {
         }
         let variables = self.script_env(id)?;
         for (n, (name, script, file)) in scripts.into_iter().enumerate() {
+            let timeout = self.options.lock().unwrap().script_timeout;
             let call = format!("setup-{n}");
             self.handle_event(id, Event::ToolUse { id: call.clone(), name: "Setup".into(), input: json!({ "name": name, "command": script }) });
-            let run = setup::run_script(&script, file, worktree, &variables, setup::SCRIPT_TIMEOUT).await;
+            let run = setup::run_script(&script, file, worktree, &variables, timeout).await;
             self.handle_event(id, Event::ToolResult { tool_use_id: call, output: run.output, is_error: !run.ok });
             if !run.ok {
                 let index = self
@@ -3234,7 +3338,7 @@ impl AgentManager {
             )
         })?;
 
-        let options = self.options.lock().unwrap().clone();
+        let options = self.options_for(&agent_now.project_id);
         // Its approval may merge the task, so it only counts from the model picked for it.
         if role == Role::Reviewer && options.resolve(choice.as_ref()).2 {
             return Err("The provider this reviewer was started on is gone or switched off. Check it on the Settings page, then review again.".into());
@@ -3250,11 +3354,12 @@ impl AgentManager {
         };
         let (endpoint, model, fell_back) = options.resolve(choice.as_ref());
         if fell_back {
-            let index = self.update(id, |saved| {
-                saved
-                    .transcript
-                    .push(Entry::Notice { text: "The provider this agent was started on is gone or switched off, so it continues on your default model.".into(), is_error: false })
-            })?;
+            let text = if options.project_model_gone {
+                "The model picked in this project's settings is gone or switched off, so the agent runs on your default model from Settings."
+            } else {
+                "The provider this agent was started on is gone or switched off, so it continues on your default model."
+            };
+            let index = self.update(id, |saved| saved.transcript.push(Entry::Notice { text: text.into(), is_error: false }))?;
             self.emit_entry(id, index);
         }
         let effort = match own_effort {
@@ -3375,6 +3480,7 @@ impl AgentManager {
                 sandbox: options.sandbox,
                 rules: self.rules_source(id),
                 budget_left: self.budget_source(id),
+                over_limit: self.total_source(),
                 compact_at: options.compact_at,
                 set_up: looking.then(|| self.set_up_source(id)),
             };
@@ -3537,9 +3643,11 @@ impl AgentManager {
         let manager = self.clone();
         let id = id.to_string();
         let mut spent = claude_costs::ProcessTotal::new(token, session_id.is_some());
+        let mut meter = claude_costs::Meter::default();
         tauri::async_runtime::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                manager.charge(&id, meter.read(&line), true);
                 let mut turn_cost = 0.0;
                 for mut event in stream::parse_line(&line) {
                     match &mut event {
@@ -3608,6 +3716,15 @@ impl AgentManager {
         }
         if let Event::CodexUsage(usage) = event {
             self.take_codex_usage(usage);
+            return;
+        }
+        // Also of an agent that's archived or on hold by now: it's spent.
+        if let Event::Spent(cost_usd) = event {
+            self.charge(id, cost_usd, false);
+            return;
+        }
+        if event == Event::OverLimit {
+            self.stopping.lock().unwrap().entry(id.to_string()).or_insert(total_limit::StoppedBy::Limit);
             return;
         }
         // What an agent still says while it's stopped for the archive, or for being on hold, is left out.
@@ -3694,7 +3811,12 @@ impl AgentManager {
         let save = !matches!(event, Event::TextDelta(_) | Event::TextRestart | Event::ThinkingDelta(_) | Event::Message { .. });
         // A turn that ends well is checked first, if the project has a check: it isn't done till then.
         // One the Claude limit stopped isn't done: it goes on once the limit resets.
-        let limit_wait = matches!(event, Event::TurnEnded { .. }).then(|| self.take_limit_stop(id)).flatten();
+        let limit_wait = if let Event::TurnEnded { is_error, .. } = event {
+            let over_total = self.take_total_stop(id, is_error);
+            self.take_limit_stop(id).or(over_total)
+        } else {
+            None
+        };
         let mut held = false;
         let side = self.with_agent(id, |saved| saved.agent.side_of.is_some()).unwrap_or(false);
         // Nor is one that messages sent during it follow: that turn has started already.
@@ -3735,9 +3857,9 @@ impl AgentManager {
                     saved.agent.status = AgentStatus::NeedsYou;
                     saved.agent.unseen = true;
                     notification = Some(if tool_name == engine::plan::EXIT_PLAN {
-                        (Alert::NeedsYou, format!("{} has a plan", saved.agent.title), "Approve it, or say what should change.".to_string())
+                        (Alert::PlanReady, format!("{} has a plan", saved.agent.title), "Approve it, or say what should change.".to_string())
                     } else {
-                        (Alert::NeedsYou, format!("{} needs you", saved.agent.title), format!("Allow {tool_name}?"))
+                        (Alert::NeedsPermission, format!("{} needs you", saved.agent.title), format!("Allow {tool_name}?"))
                     });
                 }
                 Event::TurnEnded { is_error, cost_usd, tokens, .. } => {
@@ -3757,11 +3879,13 @@ impl AgentManager {
                     }
                     if let Some(wait) = limit_wait.filter(|_| saved.transcript.pending_permissions() == 0) {
                         held = true;
+                        saved.held_back.stopped |= wait.spending;
                         saved.agent.limit_wait = Some(wait);
                         saved.agent.status = AgentStatus::Idle;
                         // Its lead hears once it's really done.
                         saved.agent.unreported = false;
-                        notification = Some((Alert::NeedsYou, saved.agent.title.clone(), "Stopped at the Claude limit. It goes on once that resets.".to_string()));
+                        let body = if wait.spending { "Stopped at the spending limit." } else { "Stopped at the Claude limit. It goes on once that resets." };
+                        notification = Some((Alert::Stopped, saved.agent.title.clone(), body.to_string()));
                         return Some((index, settled, before != saved.agent.status));
                     }
                     if check.is_some() {
@@ -3772,8 +3896,7 @@ impl AgentManager {
                     saved.agent.unseen = true;
                     saved.agent.status = if saved.transcript.pending_permissions() > 0 { AgentStatus::NeedsYou } else { AgentStatus::Idle };
                     let body = if *is_error { "Stopped with an error." } else { "Finished. Ready for review." };
-                    // Done, unless it stopped on an error or still waits for an answer.
-                    let alert = if *is_error || saved.agent.status == AgentStatus::NeedsYou { Alert::NeedsYou } else { Alert::Finished };
+                    let alert = Alert::for_ended_turn(*is_error, saved.agent.status == AgentStatus::NeedsYou);
                     notification = Some((alert, saved.agent.title.clone(), body.to_string()));
                 }
                 Event::Compacted => saved.savings.start_over(),
@@ -3785,6 +3908,8 @@ impl AgentManager {
                 | Event::Context(_)
                 | Event::Compacting(_)
                 | Event::Requested
+                | Event::Spent(_)
+                | Event::OverLimit
                 | Event::Notice { .. }
                 | Event::RunningTotal { .. } => {}
                 Event::Text(_) | Event::TextDelta(_) | Event::TextRestart | Event::ToolUse { .. } | Event::ToolResult { .. } | Event::ThinkingDelta(_) | Event::Thinking(_) => {
@@ -3819,10 +3944,13 @@ impl AgentManager {
             self.host.notify(alert, &title, &body);
         }
         if let Some((project_id, choice, cost)) = spent {
-            self.record_spending(id, &project_id, choice.as_ref(), cost);
+            self.settle_turn(id, &project_id, choice.as_ref(), cost);
         }
         if let Some((project_id, settled)) = turn {
             self.count_savings(id, &project_id, settled);
+        }
+        if matches!(event, Event::ToolResult { .. }) {
+            self.stop_over_limit(id);
         }
         if let Some(command) = check {
             self.refresh_standing(id);
@@ -3831,6 +3959,9 @@ impl AgentManager {
             self.refresh_standing(id);
         } else if held {
             self.refresh_standing(id);
+            if limit_wait.is_some_and(|wait| wait.spending) {
+                let _ = self.note(id, "Stopped: the spending limit for all agents is reached.".into(), false);
+            }
             self.start_queued();
         } else if matches!(event, Event::TurnEnded { .. }) {
             self.report_after_turn(id);
@@ -3866,6 +3997,8 @@ impl AgentManager {
             self.emit_agent(id);
             return;
         }
+        self.spending.lock().unwrap().run_ended(id);
+        self.stopping.lock().unwrap().remove(id);
         let busy = self
             .update(id, |saved| {
                 saved.transcript.expire_permissions();
@@ -3899,7 +4032,7 @@ impl AgentManager {
             self.emit_agent(id);
             self.host.attention_changed();
             if let Ok(Some(title)) = self.with_agent(id, |saved| saved.agent.side_of.is_none().then(|| saved.agent.title.clone())) {
-                self.host.notify(Alert::NeedsYou, &title, "The agent failed.");
+                self.host.notify(Alert::Stopped, &title, "The agent failed.");
             }
             self.review_failed(id);
             self.report_after_turn(id);
@@ -4040,7 +4173,7 @@ impl AgentManager {
     /// Whether an agent only looked so far and isn't planning, so running its app sets up its
     /// worktree.
     pub fn may_set_up(&self, id: &str) -> bool {
-        let settings_mode = self.options.lock().unwrap().permission_mode.clone();
+        let settings_mode = self.options_of(id).permission_mode;
         self.with_agent(id, |saved| saved.agent.looking && saved.agent.side_of.is_none() && saved.agent.permission_mode.as_deref().unwrap_or(&settings_mode) != engine::plan::PLAN)
             .unwrap_or(false)
     }
@@ -4139,7 +4272,7 @@ impl AgentManager {
 
     /// Let the agent spend `more` dollars on top of its limit.
     pub fn raise_budget(&self, id: &str, more: f64) -> Result<(), String> {
-        if !(more > 0.0 && more <= 1000.0) {
+        if !(more > 0.0 && more <= crate::config::MAX_BUDGET) {
             return Err("Allow between $0.01 and $1,000 more.".into());
         }
         // A running Claude Code was told what was left when it started: it starts again.
@@ -4171,6 +4304,7 @@ impl AgentManager {
     /// in its worktree with only the tools `mcp_config` reaches, all of them allowed. What it
     /// costs is added to the agent's.
     pub async fn research(&self, id: &str, mcp_config: &str, allowed: &[String], model: Option<&str>, prompt: &str) -> Result<String, String> {
+        self.within_total()?;
         let launch = self.launch_for(id).await?;
         let worktree = self.workplace(id)?;
         let _lease = self.coding_tools.wait_to_use(cli::CLAUDE.program).await;
@@ -4186,6 +4320,9 @@ impl AgentManager {
         }
         if let Some(model) = model {
             command.args(["--model", model]);
+        }
+        if let Some(left) = self.total_left() {
+            command.args(["--max-budget-usd", &format!("{:.2}", left.max(0.01))]);
         }
         let mut child = command
             .args(["--system-prompt", &system])
@@ -4245,6 +4382,8 @@ impl AgentManager {
         let process = self.running.lock().unwrap().remove(id);
         if let Some(process) = process {
             self.killed.lock().unwrap().insert(process.token);
+            self.spending.lock().unwrap().run_ended(id);
+            self.stopping.lock().unwrap().remove(id);
             if let Some(abort) = process.abort {
                 abort.abort();
             }
@@ -4272,11 +4411,11 @@ impl AgentManager {
     }
 
     /// Where the agent's conversation lives. Should both a CLI's session and the engine's
-    /// history exist (the Settings default moved it once), the one it runs on now wins.
+    /// history exist (the default moved it once), the one it runs on now wins.
     fn runtime(&self, agent: &Agent) -> Option<Runtime> {
         let session = agent.session_id.as_ref().map(|_| agent.session_runtime.unwrap_or(Runtime::ClaudeCode));
         let engine = self.history_file(&agent.id).exists();
-        let current = self.options.lock().unwrap().runtime(agent.choice.as_ref());
+        let current = self.options_for(&agent.project_id).runtime(agent.choice.as_ref());
         match (session, engine) {
             (Some(_), true) => Some(current),
             (Some(session), false) => Some(session),
@@ -4295,6 +4434,7 @@ impl AgentManager {
         self.setup_gates.lock().unwrap().remove(id);
         self.dev_stopped.lock().unwrap().remove(id);
         self.limits.lock().unwrap().remove(id);
+        self.spending.lock().unwrap().open.remove(id);
         self.pull_request_looks.lock().unwrap().forget(id);
         self.agents.lock().unwrap().remove(id);
         // After it's gone: a question asked until then is found here, and none can come after.

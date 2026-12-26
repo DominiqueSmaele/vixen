@@ -1,5 +1,6 @@
 use crate::agents::{ModelChoice, branches, pull_request::MERGE_METHODS, writing};
 use crate::dictation;
+use crate::notify_rules::{self, Events};
 use crate::providers::{self, Provider};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -101,9 +102,9 @@ pub struct Template {
     pub text: String,
 }
 
-impl Config {
-    /// Save `text` as the template `name`, replacing one of the same name.
-    pub fn save_template(&mut self, name: &str, text: &str) -> Result<(), String> {
+impl Template {
+    /// A template with a name and a prompt Vixen can keep.
+    fn new(name: &str, text: &str) -> Result<Self, String> {
         let (name, text) = (name.trim(), text.trim());
         if name.is_empty() || name.chars().count() > 60 {
             return Err("Give the template a name of up to 60 characters.".into());
@@ -111,13 +112,48 @@ impl Config {
         if text.is_empty() || text.len() > 20_000 {
             return Err("A template needs a prompt, of up to 20,000 characters.".into());
         }
-        let template = Template { name: name.to_string(), text: text.to_string() };
-        match self.templates.iter_mut().find(|saved| saved.name.eq_ignore_ascii_case(name)) {
-            Some(saved) => *saved = template,
+        Ok(Self { name: name.to_string(), text: text.to_string() })
+    }
+
+    /// Whether `name` is its name, whatever the capitals.
+    fn is_named(&self, name: &str) -> bool {
+        self.name.to_lowercase() == name.to_lowercase()
+    }
+}
+
+impl Config {
+    /// Save `text` as the template `name`, replacing one of the same name.
+    pub fn save_template(&mut self, name: &str, text: &str) -> Result<(), String> {
+        let template = Template::new(name, text)?;
+        let at = self.templates.iter().position(|saved| saved.is_named(&template.name));
+        self.put_template(at, template);
+        Ok(())
+    }
+
+    /// Change the template `original`, its name too, or add one with None. Unlike
+    /// `save_template` it never replaces another template: a name that's taken is refused.
+    pub fn edit_template(&mut self, original: Option<&str>, name: &str, text: &str) -> Result<(), String> {
+        let template = Template::new(name, text)?;
+        let at = match original {
+            Some(original) => {
+                Some(self.templates.iter().position(|saved| saved.name == original).ok_or_else(|| format!("“{original}” was removed meanwhile. Add it as a new template."))?)
+            }
+            None => None,
+        };
+        if let Some((_, taken)) = self.templates.iter().enumerate().find(|(index, saved)| Some(*index) != at && saved.is_named(&template.name)) {
+            return Err(format!("There is already a template called “{}”. Pick another name.", taken.name));
+        }
+        self.put_template(at, template);
+        Ok(())
+    }
+
+    /// Put `template` in place of the one at `at`, or beside the others, and keep them in order.
+    fn put_template(&mut self, at: Option<usize>, template: Template) {
+        match at {
+            Some(at) => self.templates[at] = template,
             None => self.templates.push(template),
         }
         self.templates.sort_by_key(|template| template.name.to_lowercase());
-        Ok(())
     }
 
     pub fn delete_template(&mut self, name: &str) {
@@ -212,6 +248,17 @@ impl Config {
         crate::agents::write_atomically(&self.path, &json)
     }
 
+    /// Make a change the user asked for and save it. When either fails nothing changes, here or
+    /// on disk, so what isn't saved, such as a lower number of mails to keep, never takes effect.
+    pub fn change_and_save(&mut self, change: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        let before = self.clone();
+        let saved = change(self).and_then(|()| self.try_save());
+        if saved.is_err() {
+            *self = before;
+        }
+        saved
+    }
+
     /// Save the settings for a change Vixen made by itself, logging a failure.
     pub fn save(&self) {
         if let Err(error) = self.try_save() {
@@ -248,8 +295,46 @@ pub const CLAUDE_CODE_TOOLS: &[&str] = &["own", "vixen"];
 pub const MAX_AGENTS: &[&str] = &["", "1", "2", "3", "4", "5", "6", "8", "10"];
 /// After how many days in the archive a task is deleted by itself; empty is never.
 pub const DELETE_ARCHIVED_AFTER: &[&str] = &["", "7", "14", "30", "60", "90"];
-/// What one agent may spend, in US dollars, before it stops and asks. Empty is no limit.
+/// The most one agent may be allowed to spend in one go, in US dollars.
+pub const MAX_BUDGET: f64 = 1000.0;
+/// How many reviews may ask for changes before Vixen leaves the merge to the user.
+pub const REVIEW_ROUNDS: &[&str] = &["1", "2", "3", "5", "10"];
+/// How many projects' checks run at the same time.
+pub const CHECKS_AT_ONCE: &[&str] = &["1", "2", "3", "4", "6", "8"];
+/// After how many minutes a setup script or a check is stopped.
+pub const SCRIPT_TIMEOUTS: &[&str] = &["5", "15", "30", "60", "120"];
+/// How many caught mails, and how many caught webhooks, are kept.
+pub const KEPT: &[&str] = &["100", "250", "500", "1000", "2500"];
+/// How many of each are kept unless the user picks another number.
+pub const DEFAULT_KEPT: usize = 1000;
+/// Which key sends a message: Enter, or ⌘Enter with Enter for a new line.
+pub const SEND_WITH: &[&str] = &["enter", "command_enter"];
+/// What a project can let each of its agents spend, in US dollars, before it stops and asks.
+/// Empty is no limit. The Settings page also takes other amounts (`is_budget`).
 pub const BUDGETS: &[&str] = &["", "1", "5", "20", "50"];
+/// The highest daily or weekly spending limit, in US dollars.
+const MAX_AMOUNT: f64 = 1_000_000.0;
+
+/// Whether `value` is an amount of US dollars above zero and at most `highest`, with at most two
+/// decimals, such as `25` or `7.50`, or empty for no limit. Only digits and a point, so no
+/// `inf`, `NaN` or `1e3`, which Rust would read as a number too.
+fn is_dollars(value: &str, highest: f64) -> bool {
+    let (dollars, cents) = value.split_once('.').unwrap_or((value, "0"));
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let plain = digits(dollars) && digits(cents) && cents.len() <= 2;
+    value.is_empty() || (plain && value.parse().is_ok_and(|amount: f64| amount > 0.0 && amount <= highest))
+}
+
+/// Whether `value` is a daily or weekly spending limit.
+fn is_amount(value: &str) -> bool {
+    is_dollars(value, MAX_AMOUNT)
+}
+
+/// Whether `value` can be what one agent may spend before it stops and asks.
+fn is_budget(value: &str) -> bool {
+    is_dollars(value, MAX_BUDGET)
+}
+
 /// How many tokens a chat may hold before it is summarized; a smaller model does so sooner.
 pub const COMPACT_AT: &[&str] = &["100000", "150000", "200000", "300000", "400000", "600000", "800000"];
 /// Which model a Task subagent runs on: picked by the agent for each, or the agent's own.
@@ -278,7 +363,7 @@ pub fn is_shortcut(keys: &str) -> bool {
 }
 
 /// The longest instructions for every agent, in bytes.
-const MAX_INSTRUCTIONS: usize = 10_000;
+pub const MAX_INSTRUCTIONS: usize = 10_000;
 
 /// Claude Code's `--effort` levels; empty leaves it to Claude Code.
 pub const EFFORTS: &[&str] = &["", "low", "medium", "high", "xhigh", "max"];
@@ -304,7 +389,7 @@ pub const EDITORS: &[&str] = &[
     "CLion",
     "Android Studio",
 ];
-pub const TERMINALS: &[&str] = &["Terminal", "iTerm", "Warp", "Ghostty"];
+pub const TERMINALS: &[&str] = &["Terminal", "iTerm", "Warp", "Ghostty", "kitty", "WezTerm", "Alacritty"];
 /// Vixen's own sounds, with the names Settings shows: the ones that rise suit a finished task,
 /// the ones that repeat or fall a task that needs you. All but Ding ding are made by
 /// `scripts/make-sounds.py` and shipped in `src-tauri/sounds`; Ding ding is macOS's Glass twice.
@@ -345,18 +430,41 @@ fn is_font_name(name: &str) -> bool {
     name.chars().count() <= MAX_FONT_NAME && !name.chars().any(char::is_control)
 }
 
-/// What a notification is for, which picks its sound.
+/// What a notification is for, which picks its sound and whether the user wants it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Alert {
-    /// A task finished its turn, or mail was caught.
+    /// A task finished its turn, or was merged on its own.
     Finished,
-    /// A task asks for permission, has a plan to approve, stopped with an error or failed, or its snooze ended.
-    NeedsYou,
+    /// Mail was caught.
+    Mail,
+    /// A task asks for permission.
+    NeedsPermission,
+    /// A task has a plan to approve.
+    PlanReady,
+    /// A task failed or stopped before it was done: on an error, at a Claude or spending limit, or because
+    /// its check, its merge or bringing it back didn't work out.
+    Stopped,
+    /// A task's snooze ended.
+    SnoozeOver,
     /// A task's pull request was found merged on GitHub: shown without a sound, as no task
     /// just finished or needs the user.
     MergedOnGitHub,
     /// Vixen deleted old archived tasks by itself: shown without a sound.
     CleanedUp,
+}
+
+impl Alert {
+    /// What the end of a turn is: done, unless it stopped on an error or `waits` for an answer.
+    /// Only a plan still waits for one then, as other questions expire with their turn.
+    pub fn for_ended_turn(failed: bool, waits: bool) -> Self {
+        if failed {
+            Self::Stopped
+        } else if waits {
+            Self::PlanReady
+        } else {
+            Self::Finished
+        }
+    }
 }
 
 /// The choices on the Settings page.
@@ -389,9 +497,17 @@ pub struct Preferences {
     /// How many agents may work at once; more wait in the queue. Empty is no limit. One of `MAX_AGENTS`.
     #[serde(default)]
     pub max_agents: String,
-    /// What one agent may spend before it stops: one of `BUDGETS`.
+    /// What one agent may spend before it stops, in US dollars such as `7.50` (`is_budget`).
+    /// Empty is no limit.
     #[serde(default)]
     pub agent_budget: String,
+    /// What all agents together may spend in a day, in US dollars: a preset or the user's own
+    /// amount (`is_amount`). Empty, as in settings from before there was one, is no limit.
+    #[serde(default)]
+    pub daily_limit: String,
+    /// The same for the last seven days.
+    #[serde(default)]
+    pub weekly_limit: String,
     /// How many tokens a chat may hold before it is summarized: one of `COMPACT_AT`. Settings
     /// from before it could be picked get the default.
     #[serde(default = "default_compact_at")]
@@ -416,6 +532,16 @@ pub struct Preferences {
     /// Tasks the Claude limit stopped go on by themselves once it resets.
     #[serde(default = "yes")]
     pub continue_after_limit: bool,
+    /// How many reviews may ask for changes before merging is left to the user: one of `REVIEW_ROUNDS`.
+    pub review_rounds: String,
+    /// How many checks run at once, across every project: one of `CHECKS_AT_ONCE`.
+    pub checks_at_once: String,
+    /// How many minutes a setup script or a check may take: one of `SCRIPT_TIMEOUTS`.
+    pub script_timeout: String,
+    /// How many caught mails are kept: one of `KEPT`. Older settings keep 1000, as Vixen always did.
+    pub mails_kept: String,
+    /// How many caught webhooks are kept: one of `KEPT`, as for mail.
+    pub webhooks_kept: String,
     /// Which model Task subagents run on: one of `SUBAGENT_MODELS`, empty for the agent's pick.
     #[serde(default)]
     pub subagent_model: String,
@@ -457,6 +583,8 @@ pub struct Preferences {
     /// they cleared. Only what differs from the defaults, which `ui/shortcuts-logic.ts` holds with
     /// the rules for them. Older settings have none.
     pub shortcuts: BTreeMap<String, String>,
+    /// Which key sends a message: one of `SEND_WITH`. Older settings keep Enter.
+    pub send_with: String,
     /// The interface's text size in pixels, within `INTERFACE_SIZES`. Settings from before sizes
     /// and the font could be picked get the ones Vixen always had.
     pub interface_size: f64,
@@ -521,6 +649,19 @@ pub struct Preferences {
     pub dictation: bool,
     /// The language dictated in, such as `nl-BE`; empty, also in older settings, is the Mac's.
     pub dictation_language: String,
+    /// The events the Mac notifies about, with a banner and a sound.
+    pub mac_events: Events,
+    /// The events the phone notifies about.
+    pub phone_events: Events,
+    /// Notify about nothing from `quiet_from` to `quiet_to`. Off in older settings.
+    pub quiet_hours: bool,
+    /// When quiet hours start, such as `22:00`.
+    pub quiet_from: String,
+    /// When quiet hours are over, on the next day when it's earlier than `quiet_from`.
+    pub quiet_to: String,
+    /// How many minutes this Mac goes unused before the user counts as away: one of
+    /// `phone::AWAY_AFTER`. Older settings get five, as it always was.
+    pub phone_away_after: String,
 }
 
 fn default_compact_at() -> String {
@@ -542,6 +683,8 @@ impl Default for Preferences {
             instructions: String::new(),
             max_agents: String::new(),
             agent_budget: String::new(),
+            daily_limit: String::new(),
+            weekly_limit: String::new(),
             compact_at: default_compact_at(),
             watch_pull_requests: true,
             archive_merged: true,
@@ -549,6 +692,11 @@ impl Default for Preferences {
             delete_archived_after: String::new(),
             keep_awake: true,
             continue_after_limit: true,
+            review_rounds: crate::agents::auto_merge::DEFAULT_ROUNDS.to_string(),
+            checks_at_once: crate::agents::test_runner::DEFAULT_CHECKS_AT_ONCE.to_string(),
+            script_timeout: (crate::agents::setup::DEFAULT_SCRIPT_TIMEOUT.as_secs() / 60).to_string(),
+            mails_kept: DEFAULT_KEPT.to_string(),
+            webhooks_kept: DEFAULT_KEPT.to_string(),
             subagent_model: String::new(),
             reviewer: None,
             clear_leftover_folders: true,
@@ -563,6 +711,7 @@ impl Default for Preferences {
             terminal: "Terminal".into(),
             terminal_position: "side".into(),
             shortcuts: BTreeMap::new(),
+            send_with: "enter".into(),
             interface_size: 13.0,
             code_size: 12.0,
             terminal_size: 12.5,
@@ -588,6 +737,12 @@ impl Default for Preferences {
             branch_prefix: branches::DEFAULT_PREFIX.into(),
             dictation: true,
             dictation_language: String::new(),
+            mac_events: Events::default(),
+            phone_events: Events::default(),
+            quiet_hours: false,
+            quiet_from: "22:00".into(),
+            quiet_to: "08:00".into(),
+            phone_away_after: "5".into(),
         }
     }
 }
@@ -631,7 +786,18 @@ impl Preferences {
         check(&self.web_search, WEB_SEARCH, "web search")?;
         check(&self.max_agents, MAX_AGENTS, "number of agents")?;
         check(&self.delete_archived_after, DELETE_ARCHIVED_AFTER, "age for deleting archived tasks")?;
-        check(&self.agent_budget, BUDGETS, "spending limit")?;
+        if !is_budget(&self.agent_budget) {
+            return Err("Pick a spending limit from $0.01 to $1,000.".into());
+        }
+        check(&self.review_rounds, REVIEW_ROUNDS, "number of review rounds")?;
+        check(&self.checks_at_once, CHECKS_AT_ONCE, "number of checks at once")?;
+        check(&self.script_timeout, SCRIPT_TIMEOUTS, "time limit for scripts")?;
+        check(&self.mails_kept, KEPT, "number of mails to keep")?;
+        check(&self.webhooks_kept, KEPT, "number of webhooks to keep")?;
+        check(&self.send_with, SEND_WITH, "key to send with")?;
+        if !is_amount(&self.daily_limit) || !is_amount(&self.weekly_limit) {
+            return Err("Choose a limit from $0.01 to $1,000,000, such as 25 or 7.50.".into());
+        }
         check(&self.compact_at, COMPACT_AT, "chat length")?;
         check(&self.subagent_model, SUBAGENT_MODELS, "subagent model")?;
         check(&self.editor, EDITORS, "editor")?;
@@ -650,6 +816,12 @@ impl Preferences {
         }
         check(&self.phone, crate::phone::SERVICES, "phone notification service")?;
         check(&self.phone_when, crate::phone::WHEN, "time to notify the phone")?;
+        check(&self.phone_away_after, crate::phone::AWAY_AFTER, "time until you count as away")?;
+        for time in [&self.quiet_from, &self.quiet_to] {
+            if !notify_rules::is_offered_time(time) {
+                return Err(format!("Unknown time for quiet hours: {time}"));
+            }
+        }
         for sound in [&self.sound, &self.needs_you_sound] {
             if !is_sound(sound) {
                 return Err(format!("Unknown sound: {sound}"));
@@ -694,7 +866,15 @@ impl Preferences {
         keep_offered(&mut self.web_search, &listed(WEB_SEARCH), defaults.web_search);
         keep_offered(&mut self.max_agents, &listed(MAX_AGENTS), defaults.max_agents);
         keep_offered(&mut self.delete_archived_after, &listed(DELETE_ARCHIVED_AFTER), defaults.delete_archived_after);
-        keep_offered(&mut self.agent_budget, &listed(BUDGETS), defaults.agent_budget);
+        keep_offered(&mut self.agent_budget, &is_budget, defaults.agent_budget);
+        keep_offered(&mut self.review_rounds, &listed(REVIEW_ROUNDS), defaults.review_rounds);
+        keep_offered(&mut self.checks_at_once, &listed(CHECKS_AT_ONCE), defaults.checks_at_once);
+        keep_offered(&mut self.script_timeout, &listed(SCRIPT_TIMEOUTS), defaults.script_timeout);
+        keep_offered(&mut self.mails_kept, &listed(KEPT), defaults.mails_kept);
+        keep_offered(&mut self.webhooks_kept, &listed(KEPT), defaults.webhooks_kept);
+        keep_offered(&mut self.send_with, &listed(SEND_WITH), defaults.send_with);
+        keep_offered(&mut self.daily_limit, &is_amount, defaults.daily_limit);
+        keep_offered(&mut self.weekly_limit, &is_amount, defaults.weekly_limit);
         keep_offered(&mut self.compact_at, &listed(COMPACT_AT), defaults.compact_at);
         keep_offered(&mut self.subagent_model, &listed(SUBAGENT_MODELS), defaults.subagent_model);
         keep_offered(&mut self.editor, &listed(EDITORS), defaults.editor);
@@ -702,6 +882,9 @@ impl Preferences {
         keep_offered(&mut self.terminal_position, &listed(TERMINAL_POSITIONS), defaults.terminal_position);
         keep_offered(&mut self.phone, &listed(crate::phone::SERVICES), defaults.phone);
         keep_offered(&mut self.phone_when, &listed(crate::phone::WHEN), defaults.phone_when);
+        keep_offered(&mut self.phone_away_after, &listed(crate::phone::AWAY_AFTER), defaults.phone_away_after);
+        keep_offered(&mut self.quiet_from, &notify_rules::is_offered_time, defaults.quiet_from);
+        keep_offered(&mut self.quiet_to, &notify_rules::is_offered_time, defaults.quiet_to);
         keep_offered(&mut self.sound, &is_sound, defaults.sound);
         keep_offered(&mut self.needs_you_sound, &is_sound, defaults.needs_you_sound);
         keep_offered(&mut self.writing_style, &listed(writing::STYLES), defaults.writing_style);
@@ -746,11 +929,21 @@ impl Preferences {
         changed
     }
 
+    /// How many caught mails to keep.
+    pub fn mails_to_keep(&self) -> usize {
+        self.mails_kept.parse().unwrap_or(DEFAULT_KEPT)
+    }
+
+    /// How many caught webhooks to keep.
+    pub fn webhooks_to_keep(&self) -> usize {
+        self.webhooks_kept.parse().unwrap_or(DEFAULT_KEPT)
+    }
+
     /// The sound to play for this kind of notification; empty is silence.
     pub fn sound_for(&self, alert: Alert) -> &str {
         match alert {
-            Alert::Finished => &self.sound,
-            Alert::NeedsYou => &self.needs_you_sound,
+            Alert::Finished | Alert::Mail => &self.sound,
+            Alert::NeedsPermission | Alert::PlanReady | Alert::Stopped | Alert::SnoozeOver => &self.needs_you_sound,
             Alert::MergedOnGitHub | Alert::CleanedUp => "",
         }
     }
@@ -843,6 +1036,80 @@ mod tests {
         assert_eq!(config.templates.len(), 1);
     }
 
+    #[test]
+    fn editing_a_template_renames_it_in_place_and_never_replaces_another() {
+        let mut config: Config = serde_json::from_str("{}").unwrap();
+        config.edit_template(None, "Tests", "Add tests.").unwrap();
+        config.edit_template(None, "Écrire", "Write.").unwrap();
+        let pairs = |config: &Config| config.templates.iter().map(|template| (template.name.clone(), template.text.clone())).collect::<Vec<_>>();
+
+        let before = pairs(&config);
+        assert_eq!(config.edit_template(None, " tests ", "Other.").unwrap_err(), "There is already a template called “Tests”. Pick another name.");
+        assert!(config.edit_template(Some("Tests"), "écrire", "Other.").unwrap_err().contains("“Écrire”"), "nor by renaming, whatever the capitals");
+        assert!(config.edit_template(Some("Tests"), " ", "Other.").unwrap_err().contains("name"));
+        assert!(config.edit_template(Some("Gone"), "Gone", "Other.").unwrap_err().contains("removed meanwhile"));
+        assert_eq!(pairs(&config), before, "a refusal changes nothing");
+
+        config.edit_template(Some("Tests"), "Tests", "Add two tests.").unwrap();
+        config.edit_template(Some("Tests"), "tests", "Add two tests.").unwrap();
+        config.edit_template(Some("tests"), "Unit tests", "Add two tests.").unwrap();
+        assert_eq!(pairs(&config), [("Unit tests".to_string(), "Add two tests.".to_string()), ("Écrire".to_string(), "Write.".to_string())], "the old name is gone");
+    }
+
+    #[test]
+    fn settings_from_before_these_options_behave_as_they_did() {
+        let mut saved: Preferences = serde_json::from_str(r#"{"agent_budget": "20", "terminal": "Ghostty", "compact_at": "200000", "archive_merged": false}"#).unwrap();
+        assert_eq!((saved.review_rounds.as_str(), saved.checks_at_once.as_str(), saved.script_timeout.as_str()), ("3", "2", "15"));
+        assert_eq!((saved.mails_to_keep(), saved.webhooks_to_keep(), saved.send_with.as_str()), (1000, 1000, "enter"));
+        assert_eq!((saved.agent_budget.as_str(), saved.terminal.as_str()), ("20", "Ghostty"));
+        assert!(saved.validate(&[]).is_ok() && !saved.repair(&[]));
+    }
+
+    #[test]
+    fn a_change_that_cant_be_saved_isnt_made() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("unsaved");
+        let folder = path.parent().unwrap();
+        let mut config = Config::load(&path);
+        config.change_and_save(|config| config.edit_template(None, "Tests", "Add tests.")).unwrap();
+
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = config.change_and_save(|config| {
+            config.preferences.mails_kept = "100".into();
+            config.edit_template(Some("Tests"), "Other", "Add tests.")
+        });
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(failed.is_err());
+        assert_eq!((config.preferences.mails_to_keep(), config.templates[0].name.as_str()), (1000, "Tests"), "so no mail is deleted later either");
+        let on_disk = Config::load(&path);
+        assert_eq!((on_disk.preferences.mails_to_keep(), on_disk.templates[0].name.as_str()), (1000, "Tests"));
+    }
+
+    #[test]
+    fn a_spending_limit_can_be_any_amount_to_the_cent_up_to_a_thousand_dollars() {
+        let with = |amount: &str| Preferences { agent_budget: amount.into(), ..Preferences::default() };
+        for amount in ["", "1", "5", "20", "50", "0.01", "7.5", "7.50", "1000", "1000.00"] {
+            assert_eq!(with(amount).validate(&[]), Ok(()), "{amount}");
+            assert!(!with(amount).repair(&[]), "{amount}");
+        }
+        for amount in ["0", "0.00", "-5", "+5", "inf", "NaN", "1e2", "1000.01", "99999999999", "7.505", "7,5", ".5", "5.", " 5", "$5", "five", "٣"] {
+            assert!(with(amount).validate(&[]).unwrap_err().contains("spending limit"), "{amount}");
+            let mut repaired = with(amount);
+            assert!(repaired.repair(&[]), "{amount}");
+            assert_eq!(repaired.agent_budget, "", "{amount}");
+        }
+    }
+
+    #[test]
+    fn choices_these_options_dont_offer_go_back_to_the_defaults_one_by_one() {
+        let saved = r#"{"review_rounds": "0", "checks_at_once": "64", "script_timeout": "soon", "mails_kept": "0", "webhooks_kept": "250", "send_with": "tab"}"#;
+        let mut preferences: Preferences = serde_json::from_str(saved).unwrap();
+        assert!(preferences.repair(&[]));
+        assert_eq!(preferences, Preferences { webhooks_kept: "250".into(), ..Preferences::default() });
+        assert_eq!(preferences.validate(&[]), Ok(()));
+    }
+
     fn temp_path(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("vixen-config-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -907,6 +1174,32 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_for_all_agents_is_off_until_its_picked_and_only_takes_an_amount() {
+        let old: Preferences = serde_json::from_str(r#"{"agent_budget": "20"}"#).unwrap();
+        assert_eq!((old.agent_budget.as_str(), old.daily_limit.as_str(), old.weekly_limit.as_str()), ("20", "", ""));
+        assert_eq!(crate::settings::agent_options(&old, &[], |_| None).total, crate::agents::spending::Limits::default());
+
+        for amount in ["", "20", "7.50", "0.01", "1000000"] {
+            let saved = Preferences { daily_limit: amount.into(), weekly_limit: amount.into(), ..Preferences::default() };
+            assert_eq!(saved.validate(&[]), Ok(()), "{amount}");
+            assert!(!saved.clone().repair(&[]), "{amount}");
+        }
+        for amount in ["0", "0.00", "-5", "NaN", "inf", "infinity", "1e3", "+5", " 5", "5.", ".5", "1.234", "1000000.01", "ten"] {
+            for daily in [true, false] {
+                let (day, week) = if daily { (amount, "50") } else { ("50", amount) };
+                let mut saved = Preferences { daily_limit: day.into(), weekly_limit: week.into(), ..Preferences::default() };
+                assert!(saved.validate(&[]).unwrap_err().contains("from $0.01"), "{amount}");
+                assert!(saved.repair(&[]), "{amount}");
+                assert_eq!((saved.daily_limit.as_str(), saved.weekly_limit.as_str()), if daily { ("", "50") } else { ("50", "") });
+                assert_eq!(saved.validate(&[]), Ok(()));
+            }
+        }
+        let set = Preferences { daily_limit: "7.50".into(), weekly_limit: "100".into(), ..Preferences::default() };
+        let total = crate::settings::agent_options(&set, &[], |_| None).total;
+        assert_eq!(total, crate::agents::spending::Limits { day: Some(7.5), week: Some(100.0) });
+    }
+
+    #[test]
     fn settings_from_before_the_coding_tools_switch_keep_them_up_to_date_even_with_vixen_updates_off() {
         let saved: Preferences = serde_json::from_str(r#"{"check_for_updates": false}"#).unwrap();
         assert!(!saved.check_for_updates);
@@ -958,9 +1251,18 @@ mod tests {
             ("interface text", Box::new(|p| p.interface_size = 40.0)),
             ("code text", Box::new(|p| p.code_size = f64::NAN)),
             ("terminal text", Box::new(|p| p.terminal_size = -1.0)),
+            ("review rounds", Box::new(|p| p.review_rounds = "0".into())),
+            ("checks at once", Box::new(|p| p.checks_at_once = "0".into())),
+            ("time limit", Box::new(|p| p.script_timeout = "0".into())),
+            ("mails to keep", Box::new(|p| p.mails_kept = "0".into())),
+            ("webhooks to keep", Box::new(|p| p.webhooks_kept = "1".into())),
+            ("key to send with", Box::new(|p| p.send_with = "tab".into())),
             ("font name", Box::new(|p| p.code_font = "Menlo\n".into())),
             ("sound", Box::new(|p| p.sound = "../../etc/passwd".into())),
             ("sound", Box::new(|p| p.needs_you_sound = "../../etc/passwd".into())),
+            ("count as away", Box::new(|p| p.phone_away_after = "7".into())),
+            ("quiet hours", Box::new(|p| p.quiet_from = "22:15".into())),
+            ("quiet hours", Box::new(|p| p.quiet_to = "25:00".into())),
         ];
         for (what, change) in cases {
             let mut preferences = Preferences::default();
@@ -1074,9 +1376,46 @@ mod tests {
     fn vixens_own_sounds_are_accepted_for_either_kind_of_notification() {
         let preferences = Preferences { sound: "marimba".into(), needs_you_sound: "knock".into(), ..Preferences::default() };
         assert!(preferences.validate(&[]).is_ok());
-        assert_eq!((preferences.sound_for(Alert::Finished), preferences.sound_for(Alert::NeedsYou)), ("marimba", "knock"));
+        for done in [Alert::Finished, Alert::Mail] {
+            assert_eq!(preferences.sound_for(done), "marimba", "{done:?}");
+        }
+        for needs_you in [Alert::NeedsPermission, Alert::PlanReady, Alert::Stopped, Alert::SnoozeOver] {
+            assert_eq!(preferences.sound_for(needs_you), "knock", "{needs_you:?}");
+        }
         let silent = Preferences { needs_you_sound: String::new(), ..Preferences::default() };
         assert!(silent.validate(&[]).is_ok());
+    }
+
+    #[test]
+    fn settings_from_before_notifications_could_be_picked_hear_everything_and_count_as_away_after_five_minutes() {
+        let path = temp_path("before-notification-choices");
+        std::fs::write(&path, r#"{"preferences": {"banners": false, "sound": "Hero", "phone": "ntfy", "phone_when": "always"}}"#).unwrap();
+        let saved = Config::load(&path).preferences;
+        let as_before = Preferences { banners: false, sound: "Hero".into(), phone: "ntfy".into(), phone_when: "always".into(), ..Preferences::default() };
+        assert_eq!(saved, as_before);
+        assert_eq!((saved.mac_events, saved.phone_events), (Events::default(), Events::default()));
+        assert_eq!((saved.quiet_hours, saved.phone_away_after.as_str()), (false, "5"));
+        let partly: Preferences = serde_json::from_str(r#"{"phone_events": {"finished": false}}"#).unwrap();
+        assert_eq!(partly.phone_events, Events { finished: false, ..Events::default() }, "an event it doesn't name stays on");
+    }
+
+    #[test]
+    fn a_turn_ends_done_stopped_or_with_a_plan_to_approve() {
+        assert_eq!(Alert::for_ended_turn(false, false), Alert::Finished);
+        assert_eq!(Alert::for_ended_turn(false, true), Alert::PlanReady);
+        assert_eq!(Alert::for_ended_turn(true, false), Alert::Stopped);
+        assert_eq!(Alert::for_ended_turn(true, true), Alert::Stopped, "the error is the news: its plan was told before");
+    }
+
+    #[test]
+    fn quiet_times_and_an_away_time_this_vixen_doesnt_offer_go_back_and_the_switches_stay() {
+        let saved = r#"{"quiet_hours": true, "quiet_from": "25:00", "quiet_to": "06:30", "phone_away_after": "0", "mac_events": {"plan_ready": false}}"#;
+        let mut preferences: Preferences = serde_json::from_str(saved).unwrap();
+        assert!(preferences.repair(&[]));
+        assert_eq!((preferences.quiet_from.as_str(), preferences.quiet_to.as_str(), preferences.phone_away_after.as_str()), ("22:00", "06:30", "5"));
+        assert!(preferences.quiet_hours && !preferences.mac_events.plan_ready);
+        assert_eq!(preferences.validate(&[]), Ok(()));
+        assert!(!preferences.repair(&[]));
     }
 
     #[test]

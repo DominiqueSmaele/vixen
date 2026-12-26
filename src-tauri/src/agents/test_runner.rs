@@ -1,14 +1,15 @@
 //! Which test runner a project uses, so its settings can offer a check that runs the tests in
 //! parallel, and how many processes each check may use. Several agents can finish their turns
-//! together: checks take turns (`CHECKS_AT_ONCE`) and each gets its share of the cores, so
-//! together they never ask for more processes than the Mac has.
+//! together: checks take turns (`check_slots`) and each gets its share of the cores, so
+//! together they don't ask for more processes than the Mac has.
 
 use std::path::Path;
 
 use serde_json::Value;
 
-/// How many checks run at the same time, across every project; the rest wait their turn.
-pub const CHECKS_AT_ONCE: usize = 2;
+/// How many checks run at the same time, across every project, unless Settings says otherwise;
+/// the rest wait their turn.
+pub const DEFAULT_CHECKS_AT_ONCE: usize = 2;
 /// The variable a check's command reads for how many processes it may use.
 pub const PROCESSES_VARIABLE: &str = "VIXEN_TEST_PROCESSES";
 /// How a suggested command spells its share of the cores.
@@ -25,16 +26,16 @@ pub fn cores() -> usize {
     std::thread::available_parallelism().map_or(FALLBACK_CORES, std::num::NonZero::get)
 }
 
-/// How many processes one check may use: its share of the cores when as many checks as may
-/// run at once do.
-pub fn processes_per_check(cores: usize) -> usize {
-    (cores / CHECKS_AT_ONCE).max(1)
+/// How many processes one check may use: its share of the cores when all `at_once` checks that
+/// may run together do.
+pub fn processes_per_check(cores: usize, at_once: usize) -> usize {
+    (cores / at_once.max(1)).max(1)
 }
 
 /// Give a check's environment its share of the cores, for its command and for runners that
 /// read a variable of their own.
-pub fn limit_processes(env: &mut Vec<(String, String)>, cores: usize) {
-    let processes = processes_per_check(cores).to_string();
+pub fn limit_processes(env: &mut Vec<(String, String)>, cores: usize, at_once: usize) {
+    let processes = processes_per_check(cores, at_once).to_string();
     env.retain(|(key, _)| key != PROCESSES_VARIABLE);
     env.push((PROCESSES_VARIABLE.to_string(), processes.clone()));
     for variable in RUNNER_VARIABLES {
@@ -203,18 +204,21 @@ mod tests {
 
     #[test]
     fn each_check_gets_an_equal_share_of_the_cores_and_at_least_one() {
-        assert_eq!(processes_per_check(10), 10 / CHECKS_AT_ONCE);
-        assert!(processes_per_check(10) * CHECKS_AT_ONCE <= 10, "checks running together never ask for more than every core");
-        assert_eq!(processes_per_check(1), 1);
-        assert_eq!(processes_per_check(0), 1);
+        for at_once in 1..=8 {
+            assert_eq!(processes_per_check(10, at_once), 10 / at_once);
+            assert!(processes_per_check(10, at_once) * at_once <= 10, "checks running together never ask for more than every core");
+        }
+        assert_eq!(processes_per_check(1, 2), 1);
+        assert_eq!(processes_per_check(4, 8), 1);
+        assert_eq!(processes_per_check(0, 0), 1);
     }
 
     #[test]
     fn a_check_hears_its_share_of_the_cores_but_keeps_runner_settings_the_user_chose() {
         let mut env = vec![("VIXEN_TEST_PROCESSES".to_string(), "99".to_string()), ("RUST_TEST_THREADS".to_string(), "1".to_string())];
-        limit_processes(&mut env, 8);
+        limit_processes(&mut env, 8, 2);
         let value = |key: &str| env.iter().filter(|(name, _)| name == key).map(|(_, value)| value.as_str()).collect::<Vec<_>>();
-        let share = processes_per_check(8).to_string();
+        let share = processes_per_check(8, 2).to_string();
         assert_eq!(value("VIXEN_TEST_PROCESSES"), [share.as_str()], "Vixen's own is always its share");
         assert_eq!(value("RUST_TEST_THREADS"), ["1"], "the user's own number stays");
         assert_eq!(value("PYTEST_XDIST_AUTO_NUM_WORKERS"), [share.as_str()]);

@@ -333,7 +333,7 @@ impl AgentManager {
                 self.write_saved(pending);
             }
             self.came_back(&id, &hold);
-            self.host.notify(Alert::NeedsYou, &title, "Its snooze is over.");
+            self.host.notify(Alert::SnoozeOver, &title, "Its snooze is over.");
         }
     }
 
