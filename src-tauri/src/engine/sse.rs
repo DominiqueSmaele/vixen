@@ -124,6 +124,12 @@ impl Assembler {
                 if self.body.get("candidates").is_none() && self.body.get("promptFeedback").is_none() {
                     return Err(Broken::new("The reply broke off before it started.", true));
                 }
+                // Neither an answer nor a call Vixen could run: asked again, it mostly goes right.
+                let reason = self.body["candidates"][0]["finishReason"].as_str().unwrap_or_default();
+                let calls = self.body["candidates"][0]["content"]["parts"].as_array().is_some_and(|parts| parts.iter().any(|part| part["functionCall"].is_object()));
+                if !calls && matches!(reason, "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "TOO_MANY_TOOL_CALLS" | "MALFORMED_RESPONSE" | "OTHER") {
+                    return Err(Broken::new(format!("Gemini stopped part-way ({reason})."), true));
+                }
                 Ok(self.body)
             }
             Api::OpenAi | Api::ClaudeCode | Api::Codex | Api::GeminiCli => {
@@ -546,6 +552,20 @@ mod tests {
         let event = Event { name: String::new(), data: r#"{"error":{"message":"Provider returned error","code":502}}"#.into() };
         assert_eq!(assembler.take(&event).unwrap_err().message, "Provider returned error");
         assert!(Assembler::new(Api::OpenAi).finish().unwrap_err().retry, "nothing arrived");
+    }
+
+    #[test]
+    fn a_gemini_reply_cut_off_by_a_call_it_got_wrong_is_asked_again() {
+        let finish = |reason: &str, parts: &str| {
+            let mut assembler = Assembler::new(Api::Google);
+            let data = format!(r#"{{"candidates":[{{"content":{{"role":"model","parts":[{parts}]}},"finishReason":"{reason}"}}]}}"#);
+            assembler.take(&Event { name: String::new(), data }).unwrap();
+            assembler.finish()
+        };
+        let broken = finish("MALFORMED_FUNCTION_CALL", "").unwrap_err();
+        assert!(broken.retry && broken.message.contains("MALFORMED_FUNCTION_CALL"));
+        assert!(finish("STOP", r#"{"text":"Done."}"#).is_ok());
+        assert!(finish("OTHER", r#"{"functionCall":{"name":"Read","args":{}}}"#).is_ok(), "a call that came through still runs");
     }
 
     #[test]

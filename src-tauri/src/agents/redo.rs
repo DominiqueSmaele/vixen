@@ -90,7 +90,7 @@ impl AgentManager {
         }
         let asked = asked.ok_or("This reply answers Vixen, not you, so it can't be redone.")?;
         // `send_message` refuses this too, but only once the files went back.
-        if let Some(budget) = agent.budget_usd.filter(|budget| agent.cost_usd >= *budget) {
+        if let Some(budget) = self.allowance(id).filter(|(budget, spent)| spent >= budget).map(|(budget, _)| budget) {
             return Err(format!("This agent has spent its ${budget:.2} limit. Allow it more to keep going."));
         }
         self.within_total()?;

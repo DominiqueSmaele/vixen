@@ -3,7 +3,8 @@
 //! (`~/.cursor/mcp.json`), and takes it out again.
 //!
 //! Those files belong to the user and to the coding agents themselves, so Vixen changes only its
-//! own entry, as text: everything around it stays byte for byte as it was. Each change is checked
+//! own entry, as text: everything around it stays byte for byte as it was, and what the user added
+//! to the entry, such as a tool switched off, stays when Vixen updates it. Each change is checked
 //! by parsing the file before and after, and a file Vixen can't read is left alone. Turning the
 //! switch off removes exactly what Vixen added, using the `Record` it keeps of what it made.
 //! The token in the entries lives in the Keychain, and the hub accepts it as a caller of its own
@@ -443,6 +444,7 @@ fn parse_json(text: &str, file: &str) -> Result<Value, String> {
 /// whether `mcpServers` had to be made.
 fn json_with(text: &str, entry: &JsonEntry, file: &str) -> Result<(String, bool), String> {
     let before = parse_json(text, file)?;
+    let owned = serde_json::to_value(entry).unwrap_or_default();
     let top = json_text::top(text).map_err(|()| unreadable(file))?;
     let servers = json_text::only(&top, "mcpServers").map_err(|()| unreadable(file))?;
     let (after, made_list) = match servers {
@@ -453,6 +455,8 @@ fn json_with(text: &str, entry: &JsonEntry, file: &str) -> Result<(String, bool)
             }
             let list = json_text::object_at(text, servers.value.start).map_err(|()| unreadable(file))?;
             match json_text::only(&list, SERVER_KEY).map_err(|()| unreadable(file))? {
+                // What the user added to it stays.
+                Some(ours) if before["mcpServers"][SERVER_KEY].is_object() => (json_put(text, ours.value.start, &owned).map_err(|()| unreadable(file))?, false),
                 Some(ours) => (json_text::replace(text, ours, entry), false),
                 None => (json_text::insert(text, &list, SERVER_KEY, entry), false),
             }
@@ -461,10 +465,40 @@ fn json_with(text: &str, entry: &JsonEntry, file: &str) -> Result<(String, bool)
     let mut expected = before;
     let list = expected.as_object_mut().map(|top| top.entry("mcpServers").or_insert_with(|| json!({})));
     if let Some(Value::Object(list)) = list {
-        list.insert(SERVER_KEY.into(), serde_json::to_value(entry).unwrap_or_default());
+        merge_json(list.entry(SERVER_KEY).or_insert(Value::Null), &owned);
     }
     same_apart_from_ours(&after, &expected, file)?;
     Ok((after, made_list))
+}
+
+/// Set `ours` in `value`, keeping the members of its objects that `ours` doesn't have.
+fn merge_json(value: &mut Value, ours: &Value) {
+    match (value, ours) {
+        (Value::Object(members), Value::Object(ours)) => {
+            for (key, ours) in ours {
+                merge_json(members.entry(key).or_insert(Value::Null), ours);
+            }
+        }
+        (value, ours) => *value = ours.clone(),
+    }
+}
+
+/// `merge_json` on the text of the object at `open`: members that are right already, and the
+/// ones `ours` doesn't have, stay as they're written.
+fn json_put(text: &str, open: usize, ours: &Value) -> Result<String, ()> {
+    let mut text = text.to_string();
+    for (key, value) in ours.as_object().into_iter().flatten() {
+        let object = json_text::object_at(&text, open)?;
+        text = match json_text::only(&object, key)? {
+            None => json_text::insert(&text, &object, key, value),
+            Some(member) => match serde_json::from_str::<Value>(&text[member.value.clone()]).map_err(|_| ())? {
+                there if there == *value => continue,
+                Value::Object(_) if value.is_object() => json_put(&text, member.value.start, value)?,
+                _ => json_text::replace(&text, member, value),
+            },
+        };
+    }
+    Ok(text)
 }
 
 /// The text without Vixen's entry, and without `mcpServers` when Vixen made it and it's empty
@@ -703,11 +737,15 @@ fn parse_toml(text: &str, file: &str) -> Result<toml::Table, String> {
     toml::from_str(text).map_err(|_| format!("Vixen left {file} alone because it isn't valid TOML. Fix it, then switch this off and on again."))
 }
 
+/// The settings of Codex's entry that are Vixen's; any other in its table is the user's.
+const TOML_OWNED: [&str; 3] = ["url", "http_headers", "env_http_headers"];
+const TOML_COMMENT: &str = "# Codex fills the header from PWD, the folder it was started in.";
+
 /// Codex's entry: a table of its own, so it can be found and taken out again whole.
 fn toml_entry(url: &str, token: &str) -> String {
     let quote = |text: &str| toml::Value::String(text.to_string()).to_string();
     format!(
-        "[mcp_servers.{SERVER_KEY}]\nurl = {}\nhttp_headers = {{ Authorization = {} }}\n# Codex fills the header from PWD, the folder it was started in.\nenv_http_headers = {{ {} = \"PWD\" }}\n",
+        "[mcp_servers.{SERVER_KEY}]\nurl = {}\nhttp_headers = {{ Authorization = {} }}\n{TOML_COMMENT}\nenv_http_headers = {{ {} = \"PWD\" }}\n",
         quote(url),
         quote(&format!("Bearer {token}")),
         quote(DIRECTORY_HEADER)
@@ -767,26 +805,88 @@ fn toml_block(text: &str) -> Result<Option<std::ops::Range<usize>>, ()> {
     Ok(start.zip(end).map(|(start, end)| start..end))
 }
 
-/// The text with Vixen's table put in place of the one there, or added at the end.
+/// What the user added to Vixen's table in `block`: other settings, comments and sub-tables, as
+/// they're written there.
+fn toml_added(block: &str) -> String {
+    let mut added = String::new();
+    // In Vixen's own table, rather than in a table below it; and whether that one is the user's.
+    let mut own_table = true;
+    let mut users = true;
+    let mut lines = block.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        if let Some(path) = header_path(line) {
+            own_table = path.len() <= 2;
+            users = path.get(2).is_some_and(|name| !TOML_OWNED.contains(&name.as_str()));
+            if users {
+                added.push_str(line);
+            }
+        } else if !own_table {
+            if users {
+                added.push_str(line);
+            }
+        } else if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            if line.trim() != TOML_COMMENT {
+                added.push_str(line);
+            }
+        } else {
+            // A setting, over as many lines as it takes.
+            let mut setting = line.to_string();
+            let read = loop {
+                match toml::from_str::<toml::Table>(&setting) {
+                    Ok(read) => break Some(read),
+                    Err(_) => match lines.next() {
+                        Some(line) => setting.push_str(line),
+                        None => break None,
+                    },
+                }
+            };
+            if !read.is_some_and(|read| read.keys().any(|key| TOML_OWNED.contains(&key.as_str()))) {
+                added.push_str(&setting);
+            }
+        }
+    }
+    added
+}
+
+/// Vixen's `entry` with the headers the user added to those of `there`, the entry there is now.
+fn toml_with_headers(entry: &str, ours: &toml::Table, there: &toml::Table) -> String {
+    let line = |line: &str| {
+        let key = line.split(' ').next().unwrap_or_default();
+        let (Some(toml::Value::Table(ours)), Some(toml::Value::Table(there))) = (ours.get(key), there.get(key)) else { return line.to_string() };
+        let extra: String = there.iter().filter(|(name, _)| !ours.contains_key(*name)).map(|(name, value)| format!(", {} = {value}", toml::Value::String(name.clone()))).collect();
+        line.strip_suffix(" }\n").map_or_else(|| line.to_string(), |start| format!("{start}{extra} }}\n"))
+    };
+    entry.split_inclusive('\n').map(line).collect()
+}
+
+/// The text with Vixen's table updated, keeping what the user added to it, or added at the end.
 fn toml_with(text: &str, entry: &str, file: &str) -> Result<String, String> {
     let before = parse_toml(text, file)?;
+    let entry_table = parse_toml(entry, file)?;
+    let ours = entry_table.get("mcp_servers").and_then(|servers| servers.get(SERVER_KEY)).and_then(toml::Value::as_table).cloned().unwrap_or_default();
+    let there = before.get("mcp_servers").and_then(|servers| servers.get(SERVER_KEY)).and_then(toml::Value::as_table).cloned().unwrap_or_default();
     let after = match toml_block(text).map_err(|()| toml_unclear(file))? {
         Some(block) => {
+            let written = format!("{}{}", toml_with_headers(entry, &ours, &there), toml_added(&text[block.clone()]));
             // Without its last newline when the file ended without one, as Vixen wrote it then.
-            let entry = if text[block.clone()].ends_with('\n') { entry } else { entry.trim_end_matches('\n') };
-            format!("{}{entry}{}", &text[..block.start], &text[block.end..])
+            let written = if text[block.clone()].ends_with('\n') { written.as_str() } else { written.trim_end_matches('\n') };
+            format!("{}{written}{}", &text[..block.start], &text[block.end..])
         }
         None if text.is_empty() => entry.to_string(),
         None if text.ends_with('\n') => format!("{text}\n{entry}"),
         None => format!("{text}\n\n{}", entry.trim_end_matches('\n')),
     };
     let mut expected = before;
-    let entry_table = parse_toml(entry, file)?;
-    if let Some(ours) = entry_table.get("mcp_servers").and_then(|servers| servers.get(SERVER_KEY)) {
-        let servers = expected.entry("mcp_servers").or_insert_with(|| toml::Value::Table(toml::Table::new()));
-        if let toml::Value::Table(servers) = servers {
-            servers.insert(SERVER_KEY.into(), ours.clone());
+    let servers = expected.entry("mcp_servers").or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if let toml::Value::Table(servers) = servers {
+        let mut merged = there;
+        for (key, value) in ours {
+            match (merged.get_mut(&key), value) {
+                (Some(toml::Value::Table(there)), toml::Value::Table(headers)) => there.extend(headers),
+                (_, value) => drop(merged.insert(key, value)),
+            }
         }
+        servers.insert(SERVER_KEY.into(), toml::Value::Table(merged));
     }
     toml_same(&after, &expected, file)?;
     Ok(after)

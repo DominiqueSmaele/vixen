@@ -140,7 +140,7 @@ impl AgentManager {
     /// Give the agent's app a port, its own database and mail username, in the worktree's `.env`.
     /// Returns what it was given, and what went wrong on the way (the agent starts anyway).
     pub(super) async fn give_environment(&self, id: &str, worktree: &Path, settings: &ProjectSettings) -> (AgentEnv, Vec<String>) {
-        let slug = self.with_agent(id, |saved| branches::slug(&saved.agent.branch).to_string()).unwrap_or_default();
+        let slug = self.with_agent(id, |saved| branches::own_name(&saved.agent)).unwrap_or_default();
         // Chosen and held on the agent under one lock, before anything waits: agents set up at
         // the same time would otherwise all find the same port and Redis database free.
         let (port, redis_db) = {

@@ -2426,6 +2426,41 @@ test('what is typed in Settings stays while the mail catcher or the tunnel repor
     expect(await page.eval<string>(`document.querySelector('#tunnel-form input[name="ngrok_key"]').value`), 'the key typed').toBe('2abcSECRET');
 });
 
+test('a key typed for ngrok stays while ngrok installs, and leaves its field once saved', async () => {
+    const page = await open();
+    const key = () => page.eval<string>(`document.querySelector('#tunnel-form input[name="ngrok_key"]').value`);
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="webhooks"]');
+    await page.click('[data-tunnel-provider="ngrok"]');
+    await page.waitFor(`document.querySelector('[data-install-tunnel="ngrok"]')`, 'ngrok’s Install button');
+    await page.click('#tunnel-form input[name="ngrok_key"]');
+    await page.type('2abcSECRET');
+    await page.eval(`window.vixenFake.hold('install_tunnel')`);
+    await page.click('[data-install-tunnel="ngrok"]');
+    await page.waitFor(`window.vixenFake.callsOf('install_tunnel').length === 1`, 'the install');
+    expect(await key(), 'while it installs').toBe('2abcSECRET');
+    await page.eval(`window.vixenFake.release('install_tunnel')`);
+    await page.waitFor(`document.querySelector('.toast')`, 'the install to end');
+    expect(await key(), 'once installed').toBe('2abcSECRET');
+    await page.click('#tunnel-form button[type="submit"]');
+    await page.waitFor(`document.querySelector('#tunnel-form input[name="ngrok_key"]').value === ''`, 'the saved key to leave its field');
+});
+
+test('a webhook opened while another is sent again stays open', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="webhooks"]');
+    await page.click('[data-webhook-id="w1"]');
+    await page.waitFor(`document.querySelector('[data-webhook-replay="w1"]')`, 'the webhook');
+    await page.eval(`window.vixenFake.hold('replay_webhook')`);
+    await page.click('[data-webhook-replay="w1"]');
+    await page.waitFor(`window.vixenFake.callsOf('replay_webhook').length === 1`, 'the replay');
+    await page.click('[data-webhook-id="w0"]');
+    await page.eval(`window.vixenFake.release('replay_webhook')`);
+    await page.waitFor(`document.querySelector('.toast')`, 'the answer');
+    expect(await page.visible('[data-webhook-id="w0"].selected')).toBe(true);
+    expect((await page.calls('get_webhook')).map((call) => call.id)).not.toContain('w2');
+});
+
 test('what is typed in Settings stays when a provider’s models arrive', async () => {
     const page = await open({ providers: [provider({ id: 'router', name: 'OpenRouter' })] });
     await page.click('.nav-item[data-view="settings"]');
@@ -4378,7 +4413,8 @@ test('a task is put on hold and snoozed from its menus, ⌘K and the keyboard, a
     await page.press('Enter');
     await page.waitFor(`!document.querySelector('.task-group-held')`, '⌘K to bring it back');
     await page.press('k', { meta: true });
-    await page.type('snooze monday');
+    // Offered every day, as Next Monday isn't on a Sunday.
+    await page.type('snooze tomorrow');
     await page.press('Enter');
 
     const calls = await page.calls('hold_agent');
@@ -5411,6 +5447,54 @@ test('a task the Claude limit stopped goes on on another account the user picks'
     await page.waitFor(`document.querySelector('#panel-account')?.innerText.includes('Work <b>')`, 'the account the task runs on');
     expect(await page.calls('continue_on_account')).toEqual([{ id: 'stopped', account: 'work' }]);
     await page.waitFor(`!document.querySelector('[data-action="other-account"]')`, 'the wait to be over');
+});
+
+test('a message being typed goes on when Claude’s accounts change, and after coming back to it', async () => {
+    const page = await open({ agents: [agent({ id: 'one', title: 'First task' }), agent({ id: 'two', title: 'Second task' })] });
+    const typing = () => page.eval<unknown>(`[document.activeElement?.id, document.activeElement?.value, document.activeElement?.selectionStart]`);
+    await openTask(page, 'one');
+    await page.waitFor(`document.activeElement?.id === 'agent-input'`, 'the message box');
+    await page.type('Fix the footer');
+    await page.eval(`document.activeElement.setSelectionRange(3, 3)`);
+    await page.emit('claude-accounts-changed', []);
+    expect(await typing(), 'still being typed in, at the same place').toEqual(['agent-input', 'Fix the footer', 3]);
+
+    await openTask(page, 'two');
+    await page.waitFor(`document.activeElement?.id === 'agent-input' && document.activeElement.value === ''`, 'the other task');
+    await openTask(page, 'one');
+    await page.waitFor(`document.activeElement?.id === 'agent-input' && document.activeElement.value !== ''`, 'the first task');
+    expect(await typing(), 'after what was typed').toEqual(['agent-input', 'Fix the footer', 14]);
+
+    await page.eval(`window.vixenFake.hold('agent_transcript')`);
+    await openTask(page, 'two');
+    await openTask(page, 'one');
+    await page.click('#agent-input');
+    await page.eval(`document.activeElement.setSelectionRange(3, 7)`);
+    await page.eval(`window.vixenFake.release('agent_transcript')`);
+    await page.waitFor(`document.activeElement?.id === 'agent-input' && !document.querySelector('.spinner')`, 'the conversation');
+    expect(await page.eval(`[document.activeElement.selectionStart, document.activeElement.selectionEnd]`), 'the words selected while it loaded').toEqual([3, 7]);
+});
+
+test('editing a message as a new one asks before it replaces what is being typed', async () => {
+    const page = await open({ agents: [agent({ id: 'one' })], transcripts: { one: [{ kind: 'user', text: 'Fix the header' }] } });
+    const typed = () => page.eval<string>(`document.querySelector('#agent-input').value`);
+    const edit = async () => {
+        await page.rightClick('.message-user[data-entry]');
+        await page.clickText('.context-menu button', 'Edit as New Message');
+    };
+    await openTask(page, 'one');
+    await page.waitFor(`document.activeElement?.id === 'agent-input' && document.querySelector('.message-user')`, 'the conversation');
+    await edit();
+    expect(await typed(), 'nothing was typed, so nothing is asked').toBe('Fix the header');
+    await page.type(' and the footer');
+    await edit();
+    await page.waitFor(`document.querySelector('.dialog')`, 'the question');
+    await page.clickText('.dialog button', 'Cancel');
+    expect(await typed()).toBe('Fix the header and the footer');
+    await edit();
+    await page.waitFor(`document.querySelector('.dialog')`, 'the question again');
+    await page.clickText('.dialog button', 'Replace');
+    await page.waitFor(`document.querySelector('#agent-input').value === 'Fix the header'`, 'the message');
 });
 
 test('Claude accounts are added, renamed and removed on the Claude Code card', async () => {

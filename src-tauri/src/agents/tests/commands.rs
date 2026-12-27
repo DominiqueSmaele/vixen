@@ -183,3 +183,37 @@ async fn stopping_a_compaction_leaves_the_engines_conversation_whole() {
     let after = api.request(2)["messages"].to_string();
     assert!(after.contains("Say hi") && !after.contains("SUMMARY"), "{after}");
 }
+
+/// What a provider answers to a conversation that doesn't fit its model.
+fn too_long() -> (u16, Value) {
+    (400, json!({ "error": { "message": "This model's maximum context length is 8192 tokens." } }))
+}
+
+#[tokio::test]
+async fn a_message_too_long_for_the_model_leaves_the_summary_before_it_whole() {
+    // Right after a summary the user asked for, and after one made to fit the message itself.
+    for asked in [true, false] {
+        let mut replies = vec![(200, text_reply("Hi.")), (200, text_reply("SUMMARY: said hi.")), too_long(), (200, text_reply("Going on."))];
+        if !asked {
+            replies.insert(1, too_long());
+        }
+        let count = replies.len();
+        let api = MockApi::start(replies).await;
+        let fixture = Fixture::new(&format!("commands-too-long-{asked}"));
+        fixture.manager.set_options(api.options());
+        let id = fixture.manager.create_with(&fixture.project.id, "Say hi", Some(on_test("m")), None).unwrap().agent.id;
+        fixture.wait_for(&id, AgentStatus::Idle).await;
+        if asked {
+            fixture.manager.send_from_user(&id, "/compact", &[]).unwrap();
+            fixture.wait_until(|| api.count() == 2 && fixture.agent(&id).agent.status == AgentStatus::Idle).await;
+        }
+        fixture.manager.send_from_user(&id, &"x".repeat(9_000), &[]).unwrap();
+        fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("too long for this model, so it wasn't sent")).await;
+        fixture.wait_for(&id, AgentStatus::Idle).await;
+
+        fixture.manager.send_from_user(&id, "Go on", &[]).unwrap();
+        fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Going on.")).await;
+        let last = api.request(count - 1)["messages"].to_string();
+        assert!(last.contains("SUMMARY: said hi.") && last.contains("Go on") && !last.contains("xxx"), "{last}");
+    }
+}

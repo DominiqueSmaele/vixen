@@ -10,6 +10,7 @@ mod fonts;
 mod hub;
 mod instance;
 mod kept;
+mod lines;
 mod mail;
 mod mail_check;
 mod mail_relay;
@@ -1719,9 +1720,11 @@ impl coding_agents::Settings for ConfigSettings {
     }
     fn save(&self, on: bool, record: &coding_agents::Record) -> Result<(), String> {
         let mut config = self.0.lock().unwrap();
-        config.preferences.coding_agents_mcp = on;
-        config.coding_agents = record.clone();
-        config.try_save()
+        config.change_and_save(|config| {
+            config.preferences.coding_agents_mcp = on;
+            config.coding_agents = record.clone();
+            Ok(())
+        })
     }
 }
 
@@ -2325,18 +2328,18 @@ fn main() {
             agents.continue_after_limits();
             agents.end_snoozes_in_time();
             agents.keep_coding_tools_updated();
-            let starter = agents.clone();
-            let told = app.handle().clone();
-            schedules::watch(
-                config.clone(),
-                move |schedule| starter.start_scheduled(schedule),
-                move || {
-                    let _ = told.emit("schedules-changed", ());
-                },
-            );
-            let told = app.handle().clone();
             // Not on a copy of the data: the Vixen in use starts these tasks already.
             if custom_data_dir.is_none() {
+                let starter = agents.clone();
+                let told = app.handle().clone();
+                schedules::watch(
+                    config.clone(),
+                    move |schedule| starter.start_scheduled(schedule),
+                    move || {
+                        let _ = told.emit("schedules-changed", ());
+                    },
+                );
+                let told = app.handle().clone();
                 triggers::watch(config.clone(), agents::events::Events(agents.clone()), app.state::<AppState>().look_for_triggers.clone(), move || {
                     let _ = told.emit("triggers-changed", ());
                 });

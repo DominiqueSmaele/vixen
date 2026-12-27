@@ -146,12 +146,14 @@ function moveSelection(step: number): void {
 }
 
 async function replay(id: string): Promise<void> {
+    const open = hooks.selectedId;
     const replayed = await call<WebhookSummary>('replay_webhook', { id });
     toast(
         replayed.status == null ? `Not delivered: ${replayed.error ?? 'the app didn’t answer.'}` : `The app answered ${replayed.status}`,
         replayed.status != null && replayed.status < 400 ? 'success' : 'error',
     );
-    await selectWebhook(replayed.id);
+    // Another webhook opened while the app answered stays open.
+    if (hooks.selectedId === open) await selectWebhook(replayed.id);
 }
 
 async function deleteWebhook(id: string): Promise<void> {
@@ -282,7 +284,7 @@ function renderAll(): void {
     renderTunnel();
     renderList();
     renderDetail();
-    renderSettingsWebhooks();
+    renderSettingsWebhooks(true);
 }
 
 /** Give an app a new address, after asking: the old one stops working at once. */
@@ -387,7 +389,7 @@ function webhooksSectionHtml(mailApi?: string): string {
         </section>`;
 }
 
-/** Draw the Webhooks section of Settings again; with `keepTyped`, as the tunnel's status changes, without losing what is being typed in its form. */
+/** Draw the Webhooks section of Settings again; with `keepTyped`, without losing what is being typed in its form. */
 function renderSettingsWebhooks(keepTyped = false): void {
     const section = $('#settings-webhooks');
     if (section && keepTyped) redrawKeepingTyped(section, webhooksSectionHtml());
@@ -419,12 +421,14 @@ async function submitTunnelForm(form: HTMLFormElement): Promise<void> {
     const input = form.elements.namedItem('ngrok_key');
     const key = input instanceof HTMLInputElement ? input.value.trim() : '';
     await saveTunnelSettings(settingsFromForm(form, provider), key || null);
+    // Saved, so nothing typed is left to keep: the key leaves its field.
+    renderSettingsWebhooks();
     toast('Saved');
 }
 
 async function installTunnel(provider: TunnelProvider): Promise<void> {
     hooks.busy = 'install';
-    renderSettingsWebhooks();
+    renderSettingsWebhooks(true);
     try {
         hooks.status = await call<WebhookStatus>('install_tunnel', { provider });
         toast(`${providerName(provider)} is installed`);

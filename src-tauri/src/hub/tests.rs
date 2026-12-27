@@ -244,6 +244,10 @@ async fn a_test_suite_lists_reads_waits_for_and_deletes_mail_over_http() {
 
     let deleted: Value = client.delete(api(&format!("/{id}"))).send().await.unwrap().json().await.unwrap();
     assert_eq!(deleted["deleted"], 1);
+    for unusable in ["?user=", "?usr=agent-1"] {
+        assert_eq!(client.delete(api(unusable)).send().await.unwrap().status(), 400, "{unusable} would delete everything");
+    }
+    assert_eq!(hub.mail.list().len(), 3);
     let cleared: Value = client.delete(api("?to=example.com")).send().await.unwrap().json().await.unwrap();
     assert_eq!(cleared["deleted"], 3);
     assert!(hub.mail.list().is_empty());

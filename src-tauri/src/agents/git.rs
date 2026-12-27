@@ -93,10 +93,24 @@ pub fn has_submodules(worktree: &Path) -> Result<bool, String> {
     submodules(worktree, &[]).map(|paths| !paths.is_empty())
 }
 
-/// Refuse to go on when a submodule in `worktree` holds work that would go with the worktree:
-/// files changed in it, or commits its remote doesn't have. `base` is the commit the task started
-/// from, whose own submodule commits are no work of the task's.
+/// The repositories in `worktree` that git doesn't track or ignore, as paths in it: ones an agent
+/// cloned or started there. Git would only keep which commit each is at.
+fn new_repositories(worktree: &Path) -> Result<Vec<String>, String> {
+    let others = run(worktree, &["--no-optional-locks", "ls-files", "--others", "--exclude-standard", "-z"])?;
+    // Git lists a folder only when it doesn't look inside: it's a repository of its own.
+    Ok(others.split('\0').filter_map(|path| path.strip_suffix('/')).map(str::to_string).collect())
+}
+
+/// Refuse to go on when a submodule in `worktree`, or a repository an agent made there, holds work
+/// that would go with the worktree: files changed in it, or commits its remote doesn't have. `base`
+/// is the commit the task started from, whose own submodule commits are no work of the task's.
 pub fn check_submodules(worktree: &Path, base: &str) -> Result<(), String> {
+    let new: Vec<String> = new_repositories(worktree)?.into_iter().filter(|path| holds_work(&worktree.join(path), None).unwrap_or(true)).collect();
+    if let Some(path) = new.first() {
+        return Err(format!(
+            "“{path}” is a git repository of its own with work that isn't pushed, which would be lost with this worktree. Commit and push it, or move it out of the worktree, then try again."
+        ));
+    }
     let at_work: Vec<String> = submodules(worktree, &[])?
         .into_iter()
         .filter(|path| {
@@ -139,23 +153,28 @@ fn holds_work_through(lens: &Path, folder: &Path, pinned: Option<&str>) -> Resul
         folder.join(named.trim().strip_prefix("gitdir:").unwrap_or_default().trim())
     };
     let git = std::fs::canonicalize(git).map_err(couldnt)?;
+    // A worktree of another repository, whose objects and branches are there.
+    let common = std::fs::read_to_string(git.join("commondir")).ok().and_then(|named| std::fs::canonicalize(git.join(named.trim())).ok());
+    let (is_worktree, shared) = (common.is_some(), common.unwrap_or_else(|| git.clone()));
     run(&std::env::temp_dir(), &["init", "--quiet", "--bare", "--template=", &lens.to_string_lossy()])?;
     std::fs::create_dir_all(lens.join("objects/info")).map_err(couldnt)?;
-    std::fs::write(lens.join("objects/info/alternates"), format!("{}\n", git.join("objects").display())).map_err(couldnt)?;
+    std::fs::write(lens.join("objects/info/alternates"), format!("{}\n", shared.join("objects").display())).map_err(couldnt)?;
     std::fs::copy(git.join("HEAD"), lens.join("HEAD")).map_err(couldnt)?;
     for file in ["packed-refs", "shallow"] {
-        if git.join(file).is_file() {
-            std::fs::copy(git.join(file), lens.join(file)).map_err(couldnt)?;
+        if shared.join(file).is_file() {
+            std::fs::copy(shared.join(file), lens.join(file)).map_err(couldnt)?;
         }
     }
-    copy_refs(&git.join("refs"), &lens.join("refs")).map_err(couldnt)?;
+    copy_refs(&shared.join("refs"), &lens.join("refs")).map_err(couldnt)?;
 
     let env = [("GIT_DIR", lens), ("GIT_WORK_TREE", folder)];
     let look = |args: &[&str]| run_with(folder, args, &env);
-    if look(&["rev-parse", "--verify", "--quiet", "refs/stash"]).is_ok() {
+    if !is_worktree && look(&["rev-parse", "--verify", "--quiet", "refs/stash"]).is_ok() {
         return Ok(true);
     }
-    let mut args = vec!["rev-list", "--count", "HEAD", "--branches", "--not", "--remotes"];
+    // A worktree's branches and stashes stay behind in its repository: only commits on none count.
+    let mut args =
+        if is_worktree { vec!["rev-list", "--count", "HEAD", "--not", "--branches", "--remotes"] } else { vec!["rev-list", "--count", "HEAD", "--branches", "--not", "--remotes"] };
     args.extend(pinned.filter(|commit| look(&["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_ok()));
     if look(&args)?.trim() != "0" {
         return Ok(true);
@@ -876,12 +895,41 @@ pub fn commits_ahead(repo: &Path, base: &str, branch: &str) -> Result<u32, Strin
 /// push from somewhere else is never lost. Returns the remote's name.
 pub fn push_branch_over(repo: &Path, branch: &str, replacing: Option<&str>) -> Result<String, String> {
     let remote = push_remote_or_error(repo, branch)?;
-    let lease = replacing.map(|old| format!("--force-with-lease={branch}:{old}"));
+    // With what the remote has taken in since, there's nothing left to replace.
+    let took_it_in = || tip_on(repo, &remote, branch).is_some_and(|tip| is_ancestor(repo, &tip, &format!("refs/heads/{branch}")));
+    let lease = replacing.filter(|_| !took_it_in()).map(|old| format!("--force-with-lease={branch}:{old}"));
     let mut args = vec!["push", "--set-upstream"];
     args.extend(lease.as_deref());
     args.extend_from_slice(&[&remote, branch]);
     run(repo, &args)?;
     Ok(remote)
+}
+
+/// The remote's copy of `branch`, such as origin/main, whether it was fetched yet or not.
+pub fn copy_on_remote(repo: &Path, branch: &str) -> String {
+    format!("{}/{branch}", push_remote(repo, branch).unwrap_or_else(|| "origin".into()))
+}
+
+/// Whether commit `earlier` is in the history of `later`.
+pub fn is_ancestor(dir: &Path, earlier: &str, later: &str) -> bool {
+    run(dir, &["merge-base", "--is-ancestor", earlier, later]).is_ok()
+}
+
+/// What the remote has of the work on `branch`, asked before Vixen rewrites it: its copy, when
+/// that was on the branch here at some point. With commits someone else pushed on top, only what
+/// comes before those, so a push that replaces it (`push_branch_over`) is refused.
+pub fn pushed_work(worktree: &Path, branch: &str) -> Option<String> {
+    let tip = remote_tip(worktree, branch)?;
+    let was_here = || run(worktree, &["log", "--walk-reflogs", "--format=%H", &format!("refs/heads/{branch}")]).is_ok_and(|log| log.lines().any(|commit| commit == tip));
+    if is_ancestor(worktree, &tip, "HEAD") || was_here() {
+        return Some(tip);
+    }
+    run(worktree, &["merge-base", "HEAD", &tip]).ok().map(|commit| commit.trim().to_string())
+}
+
+/// `pushed`, from `pushed_work`, once the branch was rewritten without it: the next push replaces that.
+pub fn left_behind(worktree: &Path, pushed: Option<String>) -> Option<String> {
+    pushed.filter(|commit| !is_ancestor(worktree, commit, "HEAD"))
 }
 
 /// The commit the remote's copy of `branch` was at when last fetched or pushed, if it has one.
@@ -973,9 +1021,10 @@ pub fn remove_worktree_folder(repo: &Path, worktree: &Path) -> Result<(), String
             std::fs::remove_dir_all(worktree).map_err(|e| format!("Couldn't remove the worktree {}: {e}", worktree.display()))?;
         }
     }
-    // Git killed while it made the worktree leaves it locked, and pruning skips those: its branch would stay taken.
-    let _ = run(repo, &["worktree", "unlock", &worktree.to_string_lossy()]);
-    let _ = run(repo, &["worktree", "prune"]);
+    // What git still knows of it, or its branch would stay taken. Twice `--force`, as git killed
+    // while it made the worktree leaves it locked. Not `prune`: that also forgets the user's own
+    // worktrees on a drive that isn't connected now.
+    let _ = run(repo, &["worktree", "remove", "--force", "--force", &worktree.to_string_lossy()]);
     Ok(())
 }
 
@@ -1678,6 +1727,40 @@ pub mod tests {
         assert_eq!(check_submodules(&worktree, "HEAD"), Ok(()));
         std::fs::write(inner.join("new.txt"), "work\n").unwrap();
         assert!(check_submodules(&worktree, "HEAD").is_err());
+    }
+
+    #[test]
+    fn a_worktree_an_agent_made_inside_its_own_only_counts_as_work_while_no_branch_has_it() {
+        let test = TestRepo::new("nested-worktree");
+        let worktree = test.worktree("one");
+        create_worktree(&test.repo, &worktree, "vixen/one", "main").unwrap();
+        let nested = worktree.join("nested");
+        run(&worktree, &["worktree", "add", "--quiet", "-b", "helper", "nested"]).unwrap();
+        std::fs::write(nested.join("a.txt"), "a\n").unwrap();
+        assert!(check_submodules(&worktree, "main").unwrap_err().contains("“nested”"), "a new file");
+        commit_all(&nested, "On its branch").unwrap();
+        assert_eq!(check_submodules(&worktree, "main"), Ok(()), "its branch stays behind");
+        run(&nested, &["checkout", "--quiet", "--detach"]).unwrap();
+        std::fs::write(nested.join("b.txt"), "b\n").unwrap();
+        commit_all(&nested, "On no branch").unwrap();
+        assert!(check_submodules(&worktree, "main").is_err());
+    }
+
+    #[test]
+    fn removing_a_worktree_forgets_only_that_one_even_when_its_folder_is_gone_or_locked() {
+        let test = TestRepo::new("prune");
+        let (mine, users, away) = (test.worktree("mine"), test.worktree("users"), test.root.join("away"));
+        create_worktree(&test.repo, &mine, "vixen/mine", "main").unwrap();
+        create_worktree(&test.repo, &users, "users", "main").unwrap();
+        // The user's is on a drive that isn't connected; the task's was deleted by hand.
+        std::fs::rename(&users, &away).unwrap();
+        std::fs::remove_dir_all(&mine).unwrap();
+        run(&test.repo, &["worktree", "lock", mine.to_str().unwrap()]).unwrap();
+        remove_worktree(&test.repo, &mine, "vixen/mine").unwrap();
+        assert!(!has_branch(&test.repo, "vixen/mine"));
+        assert!(!run(&test.repo, &["worktree", "list"]).unwrap().contains("mine"));
+        std::fs::rename(&away, &users).unwrap();
+        assert!(run(&users, &["status"]).is_ok(), "the user's works again once it's back");
     }
 
     #[test]

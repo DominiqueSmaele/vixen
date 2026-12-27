@@ -319,3 +319,15 @@ async fn tasks_saved_before_they_could_work_on_an_existing_branch_made_their_own
     let old: Agent = serde_json::from_value(saved).unwrap();
     assert!(!old.existing_branch && branches::made_its_branch(&old));
 }
+
+#[test]
+fn tasks_on_branches_that_end_in_the_same_name_have_their_own_mail_and_cache() {
+    let fixture = Fixture::new("existing-own-name");
+    let mut agent = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent;
+    agent.branch = "feature/login".into();
+    assert_eq!(branches::own_name(&agent), "login", "a branch Vixen names is never like another task's");
+    agent.existing_branch = true;
+    let other = Agent { id: format!("{}x", agent.id), branch: "bugfix/login".into(), ..agent.clone() };
+    assert!(branches::own_name(&agent).starts_with("login-"));
+    assert_ne!(branches::own_name(&agent), branches::own_name(&other));
+}

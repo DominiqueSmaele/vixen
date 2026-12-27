@@ -178,7 +178,8 @@ fn anthropic_reply(body: &Value) -> Result<Reply, String> {
     let stop = match body["stop_reason"].as_str() {
         Some("refusal") => Stop::Refused(body["stop_details"]["explanation"].as_str().unwrap_or("The model declined to continue.").to_string()),
         Some("pause_turn") if calls.is_empty() => Stop::Pause,
-        Some("max_tokens") if calls.is_empty() => Stop::Length,
+        // The second when the reply filled up the model's context window.
+        Some("max_tokens" | "model_context_window_exceeded") if calls.is_empty() => Stop::Length,
         _ if !calls.is_empty() => Stop::Tools,
         _ => Stop::Done,
     };

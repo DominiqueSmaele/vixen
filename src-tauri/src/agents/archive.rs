@@ -352,6 +352,7 @@ impl AgentManager {
         self.stop_dev_server(id);
         self.close_terminal(id);
         self.stop_actions(id).await;
+        self.dev_server_gone(id).await;
         if agent.role == Role::Reviewer {
             self.emit_archived(id, with_its_task);
             return Ok(None);
@@ -392,9 +393,12 @@ impl AgentManager {
     /// Snapshot what `agent` hasn't committed, from before teardown touches anything, and save
     /// which snapshot that is. Only once this went through may its worktree go.
     async fn save_work(&self, agent: &Agent) -> Result<(), String> {
-        let (worktree, agent_id, base) = (agent.worktree.clone(), agent.id.clone(), agent.base_commit.clone());
+        let (worktree, agent_id, base, branch) = (agent.worktree.clone(), agent.id.clone(), agent.base_commit.clone(), agent.branch.clone());
         let work = tokio::task::spawn_blocking(move || {
-            let changed = git::has_uncommitted_changes(&worktree)?;
+            // Commits made off its branch, as on a detached HEAD, would go with the worktree too.
+            let head = git::run(&worktree, &["rev-parse", "HEAD"])?;
+            let off_branch = !git::run(&worktree, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok_and(|tip| tip == head);
+            let changed = git::has_uncommitted_changes(&worktree)? || off_branch;
             // A snapshot has only which commit a submodule is at, not what's in it.
             git::check_submodules(&worktree, &base)?;
             if changed { git::checkpoint(&worktree, &agent_id).map(Some) } else { Ok(None) }
@@ -649,7 +653,7 @@ fn put_back_work(worktree: &Path, snapshot: &str) -> Result<Entry, String> {
         return Ok(Entry::Notice { text, is_error: true });
     };
     if git::run(worktree, &["rev-parse", "HEAD"])?.trim() != parent.trim() {
-        let text = format!("Its branch moved on while it was archived, so the changes it hadn't committed weren't put back. They're in commit {snapshot}.");
+        let text = format!("Its branch isn't where the worktree was when it was archived, so that work wasn't put back. It's in commit {snapshot}.");
         return Ok(Entry::Notice { text, is_error: true });
     }
     git::restore(worktree, snapshot)?;

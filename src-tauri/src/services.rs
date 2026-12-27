@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::AsyncRead;
 use tokio::process::Command;
 
 const MAX_LOG_LINES: usize = 1000;
@@ -944,19 +944,13 @@ impl ServiceManager {
         let instance = instance.clone();
 
         Some(tauri::async_runtime::spawn(async move {
-            let mut reader = BufReader::new(stream);
-            let mut line = Vec::new();
-            loop {
-                line.clear();
-                // Bytes, not text: one line that isn't UTF-8 mustn't end the log.
-                if !matches!(reader.read_until(b'\n', &mut line).await, Ok(read) if read > 0) {
-                    return;
-                }
-                let text = String::from_utf8_lossy(&line).trim_end_matches(['\n', '\r']).to_string();
+            crate::lines::each_line(stream, |line| {
                 if let Some(manager) = me.upgrade() {
-                    manager.log(&instance, text);
+                    manager.log(&instance, line);
                 }
-            }
+                true
+            })
+            .await;
         }))
     }
 

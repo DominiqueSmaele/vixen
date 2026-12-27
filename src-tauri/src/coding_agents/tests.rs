@@ -344,6 +344,59 @@ fn settings_the_user_added_inside_vixens_codex_table_go_with_it_but_nothing_afte
 }
 
 #[test]
+fn what_the_user_added_to_vixens_codex_table_stays_when_the_port_changes() {
+    let home = Home::with_all("codex-kept");
+    home.write(Client::Codex, CODEX_TOML);
+    let mut record = Record::default();
+    add_one(&home, Client::Codex, 2580, &mut record);
+    let table = format!("[mcp_servers.{SERVER_KEY}]\n");
+    let added = home.read(Client::Codex).unwrap();
+    let mut text = added.clone();
+    text.push_str("enabled = false\ndisabled_tools = [\n  \"mail_clear\",\n]\n# Slow on this Mac\ntool_timeout_sec = 90\n\n");
+    text.push_str(&format!("[mcp_servers.{SERVER_KEY}.tools.mail_list]\napproval_mode = \"approve\"\n\n[profiles.slow]\nmodel = \"o3\"\n"));
+    home.write(Client::Codex, &text);
+    assert_eq!(add_one(&home, Client::Codex, 2581, &mut record).state, ClientState::Added);
+    assert_eq!(home.read(Client::Codex).unwrap(), text.replace(":2580/", ":2581/"));
+
+    // Above Vixen's settings, a header of their own, and the headers as a table.
+    let text = added.replace(&table, &format!("{table}enabled = false\n")).replace("http_headers = { Auth", "http_headers = { X-Mine = \"1\", Auth");
+    home.write(Client::Codex, &text);
+    add_one(&home, Client::Codex, 2581, &mut record);
+    let read = || toml::from_str::<toml::Table>(&home.read(Client::Codex).unwrap()).unwrap()["mcp_servers"][SERVER_KEY].clone();
+    let ours = read();
+    assert_eq!((ours["enabled"].as_bool(), ours["http_headers"]["X-Mine"].as_str()), (Some(false), Some("1")));
+    assert_eq!((ours["url"].as_str(), ours["http_headers"]["Authorization"].as_str()), (Some("http://127.0.0.1:2581/mcp"), Some(format!("Bearer {TOKEN}").as_str())));
+
+    home.write(
+        Client::Codex,
+        &format!("{table}url = \"http://127.0.0.1:1/mcp\"\nenabled = false\n\n[mcp_servers.{SERVER_KEY}.http_headers]\nAuthorization = \"old\"\nX-Mine = \"1\"\n"),
+    );
+    assert_eq!(add_one(&home, Client::Codex, 2582, &mut record).state, ClientState::Added);
+    let ours = read();
+    assert_eq!((ours["enabled"].as_bool(), ours["http_headers"]["X-Mine"].as_str()), (Some(false), Some("1")));
+    assert_eq!(ours["http_headers"]["Authorization"].as_str(), Some(format!("Bearer {TOKEN}").as_str()));
+}
+
+#[test]
+fn what_the_user_added_to_vixens_json_entry_stays_when_the_port_changes() {
+    let home = Home::with_all("json-kept");
+    for (client, before) in [(Client::ClaudeCode, CLAUDE_JSON), (Client::Cursor, "{\"mcpServers\": {}}")] {
+        home.write(client, before);
+        let mut record = Record::default();
+        add_one(&home, client, 2580, &mut record);
+        let added = home.read(client).unwrap();
+        let (others, ours) = added.split_at(added.find(&format!("\"{SERVER_KEY}\"")).unwrap());
+        let ours = ours.replacen("\"url\"", "\"timeout\": 90, \"url\"", 1).replacen("\"Authorization\"", "\"X-Mine\": \"1\", \"Authorization\"", 1);
+        let text = format!("{others}{ours}");
+        home.write(client, &text);
+        assert_eq!(add_one(&home, client, 2581, &mut record).state, ClientState::Added);
+        assert_eq!(home.read(client).unwrap(), text.replace(":2580/", ":2581/"), "{client:?}");
+        remove(&home.path, client, &mut record);
+        assert_eq!(home.read(client).unwrap(), before, "{client:?}");
+    }
+}
+
+#[test]
 fn writing_through_a_symbolic_link_keeps_the_link_and_the_files_permissions() {
     let home = Home::with_all("symlink");
     let dotfiles = home.path.join("dotfiles");

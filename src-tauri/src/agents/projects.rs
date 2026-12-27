@@ -28,9 +28,7 @@ impl AgentManager {
             return Err(format!("Give the whole path of the new project, such as ~/code/{}.", path.display()));
         }
         std::fs::create_dir_all(path).map_err(|e| format!("Couldn't make the folder {}: {e}", path.display()))?;
-        if !is_repository_root(path) {
-            make_repository(path)?;
-        }
+        make_repository(path, &[])?;
         self.add_project(path)
     }
 
@@ -50,15 +48,14 @@ impl AgentManager {
         let known = projects.iter().find(|project| project.scratch).cloned();
         // Asked for often, as agents work: once made, only a quick look that it's still there.
         if let Some(project) = &known
-            && project.path.join(".git").is_dir()
+            && was_committed_to(&project.path.join(".git"))
         {
             return Ok(project.clone());
         }
         let project = known.unwrap_or_else(|| self.scratch_entry());
-        if !is_repository_root(&project.path) {
-            std::fs::create_dir_all(&project.path).map_err(|e| format!("Couldn't make the folder for chats without a project, {}: {e}", project.path.display()))?;
-            make_repository(&project.path)?;
-        }
+        std::fs::create_dir_all(&project.path).map_err(|e| format!("Couldn't make the folder for chats without a project, {}: {e}", project.path.display()))?;
+        // Vixen's own repository: the user's signing key and hooks have no say in it, or could stop it.
+        make_repository(&project.path, &["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])?;
         if !projects.iter().any(|known| known.scratch) {
             projects.push(project.clone());
             self.save_projects(&projects);
@@ -85,9 +82,21 @@ fn is_repository_root(dir: &Path) -> bool {
     resolved(&PathBuf::from(top.trim())) == resolved(dir)
 }
 
-/// `git init` in `dir`, then a first commit of what's in it, so agents have a branch to start from.
-fn make_repository(dir: &Path) -> Result<(), String> {
-    git::run(dir, &["init", "--quiet", &format!("--initial-branch={FIRST_BRANCH}")]).map_err(|e| format!("Couldn't make {} a git repository: {e}", dir.display()))?;
+/// Whether the repository of Vixen's own has its first commit, told from its files: running git
+/// each time would be slow. When they don't tell, `make_repository` looks properly.
+fn was_committed_to(git_dir: &Path) -> bool {
+    git_dir.join("refs/heads").join(FIRST_BRANCH).is_file() || git_dir.join("packed-refs").is_file()
+}
+
+/// `git init` in `dir` unless it's a repository, then a first commit of what's in it unless it
+/// has one, so agents have a branch to start from. What stopped halfway is finished the next time.
+/// `options` go before the commit command.
+fn make_repository(dir: &Path, options: &[&str]) -> Result<(), String> {
+    if !is_repository_root(dir) {
+        git::run(dir, &["init", "--quiet", &format!("--initial-branch={FIRST_BRANCH}")]).map_err(|e| format!("Couldn't make {} a git repository: {e}", dir.display()))?;
+    } else if git::run(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok() {
+        return Ok(());
+    }
     // Commits need a name and email; without them git refuses, so this repository gets Vixen's.
     for (key, fallback) in [("user.name", FALLBACK_NAME), ("user.email", FALLBACK_EMAIL)] {
         if git::run(dir, &["config", key]).is_err() {
@@ -95,7 +104,8 @@ fn make_repository(dir: &Path) -> Result<(), String> {
         }
     }
     git::run(dir, &["add", "--all"])?;
-    git::run(dir, &["commit", "--quiet", "--allow-empty", "-m", FIRST_COMMIT]).map_err(|e| format!("Couldn't make the first commit in {}: {e}", dir.display()))?;
+    let commit = [options, &["commit", "--quiet", "--allow-empty", "-m", FIRST_COMMIT]].concat();
+    git::run(dir, &commit).map_err(|e| format!("Couldn't make the first commit in {}: {e}", dir.display()))?;
     Ok(())
 }
 

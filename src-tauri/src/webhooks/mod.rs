@@ -22,7 +22,6 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::broadcast;
 
 /// Where the catcher listens on this Mac unless that port is taken.
@@ -359,12 +358,7 @@ impl Webhooks {
         {
             let lines_in = lines_in.clone();
             tokio::spawn(async move {
-                let mut reader = BufReader::new(pipe).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if lines_in.send(line).is_err() {
-                        break;
-                    }
-                }
+                crate::lines::each_line(pipe, |line| lines_in.send(line).is_ok()).await;
             });
         }
         drop(lines_in);

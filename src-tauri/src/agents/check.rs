@@ -179,8 +179,12 @@ impl AgentManager {
         let call = format!("check-{}", super::new_token());
         self.log_event(id, &Event::ToolUse { id: call.clone(), name: TOOL.into(), input: json!({ "command": command }) });
         let run = setup::run_script_until(command, None, &worktree, &variables, timeout, |pid| group.store(pid, Ordering::SeqCst), stop.as_mut()).await;
-        // Ended: its process group may belong to something else soon, and the next check may start.
-        group.store(0, Ordering::SeqCst);
+        // Ended: its process group may belong to something else soon, and the next check may start. What
+        // it left in the background, such as a server for its tests, would run on with every check.
+        let left = group.swap(0, Ordering::SeqCst);
+        if left != 0 {
+            crate::process::signal_group(left, libc::SIGKILL);
+        }
         drop(slot);
         self.log_event(id, &Event::ToolResult { tool_use_id: call, output: run.output.clone(), is_error: !run.ok });
         if run.ok {

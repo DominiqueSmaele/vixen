@@ -5,12 +5,19 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::stream::Entry;
 use super::{ARCHIVED, AgentManager, DEV_LOG_LINES, DEV_START_TIMEOUT, DevServer, DevServerLog, DevServerView, Role, branches, environment, new_token};
 use serde_json::json;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+
+/// How long an app gets to stop on its own before it's killed.
+const STOP_GRACE: Duration = Duration::from_secs(3);
+/// How often Vixen looks whether an app is gone.
+const GROUP_POLL: Duration = Duration::from_millis(50);
+/// How long the last lines of an app that ended may take to arrive.
+const LAST_OUTPUT: Duration = Duration::from_secs(1);
 
 impl AgentManager {
     /// The agent's app: whether it runs, where, and its recent output.
@@ -23,12 +30,14 @@ impl AgentManager {
             running: server.is_some(),
             url: env.url(),
             command: environment::dev_command(&own, &worktree),
-            logs: server.map(|server| server.logs.iter().cloned().collect()).unwrap_or_default(),
+            logs: server.map_or_else(|| self.dev_logs.lock().unwrap().get(id).cloned().unwrap_or_default(), |server| server.logs.clone()).into(),
         })
     }
 
     /// Start the agent's app and wait until it answers. Returns its address.
     pub async fn preview(self: &Arc<Self>, id: &str) -> Result<String, String> {
+        // One that was stopped just now may still answer on this port.
+        self.dev_server_gone(id).await;
         let url = self.start_dev_server(id)?;
         let port = self.with_agent(id, |saved| saved.agent.env.port)?.ok_or("This agent has no port for its app.")?;
         let started = std::time::Instant::now();
@@ -41,7 +50,7 @@ impl AgentManager {
                 let tail = logs.iter().rev().take(5).rev().cloned().collect::<Vec<_>>().join("\n");
                 return Err(if tail.is_empty() { "The app stopped before it was ready.".into() } else { format!("The app stopped before it was ready:\n{tail}") });
             }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
         Err(format!("The app didn't start listening on port {port} within a minute. Check its output."))
     }
@@ -127,6 +136,9 @@ impl AgentManager {
         if dev.contains_key(id) {
             return Ok(url);
         }
+        // Started again before the last one is done stopping, it can't wait: that one has its port.
+        let ending = self.dev_ending.lock().unwrap().get(id).cloned().unwrap_or_default();
+        crate::process::end_groups(&ending, Duration::ZERO);
         let mut child = Command::new("/bin/bash")
             .args(["-c", &command])
             .current_dir(&worktree)
@@ -143,6 +155,7 @@ impl AgentManager {
         let token = new_token();
         dev.insert(id.to_string(), DevServer { pid, token, logs });
         drop(dev);
+        let mut reading = Vec::new();
         for stream in [
             child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
             child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
@@ -152,29 +165,36 @@ impl AgentManager {
         {
             let manager = self.clone();
             let agent = id.to_string();
-            tauri::async_runtime::spawn(async move {
-                let mut lines = BufReader::new(stream).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+            reading.push(tauri::async_runtime::spawn(async move {
+                crate::lines::each_line(stream, |line| {
                     manager.dev_log(&agent, token, line);
-                }
-            });
+                    true
+                })
+                .await;
+            }));
         }
         let manager = self.clone();
         let agent = id.to_string();
         tauri::async_runtime::spawn(async move {
             let status = child.wait().await.ok();
+            // What it left running in the background is still the app, and can be stopped.
+            while crate::process::group_alive(pid) {
+                tokio::time::sleep(GROUP_POLL).await;
+            }
+            for reading in reading {
+                let _ = tokio::time::timeout(LAST_OUTPUT, reading).await;
+            }
             let code = status.and_then(|status| status.code()).map(|code| format!(" (exit code {code})")).unwrap_or_default();
             manager.dev_log(&agent, token, format!("■ The app stopped{code}."));
-            let removed = {
+            let ended = {
                 let mut dev = manager.dev.lock().unwrap();
-                if dev.get(&agent).is_some_and(|server| server.token == token) {
-                    dev.remove(&agent);
-                    true
-                } else {
-                    false
+                let ended = if dev.get(&agent).is_some_and(|server| server.token == token) { dev.remove(&agent) } else { None };
+                if let Some(server) = &ended {
+                    manager.dev_logs.lock().unwrap().insert(agent.clone(), server.logs.clone());
                 }
+                ended
             };
-            if removed {
+            if ended.is_some() {
                 manager.emit_agent(&agent);
             }
         });
@@ -182,11 +202,42 @@ impl AgentManager {
         Ok(url)
     }
 
+    /// Stop the agent's app and everything it started. Returns at once: `dev_server_gone` waits.
     pub fn stop_dev_server(&self, id: &str) {
-        let removed = self.dev.lock().unwrap().remove(id);
-        if let Some(server) = removed {
-            crate::process::signal_group(server.pid, libc::SIGTERM);
-            self.emit_agent(id);
+        let pid = {
+            // Under one lock, so a start never finds it neither running nor stopping.
+            let mut dev = self.dev.lock().unwrap();
+            let Some(server) = dev.remove(id) else { return };
+            self.dev_logs.lock().unwrap().insert(id.to_string(), server.logs);
+            self.dev_ending.lock().unwrap().entry(id.to_string()).or_default().push(server.pid);
+            server.pid
+        };
+        let (ending, id) = (self.dev_ending.clone(), id.to_string());
+        self.emit_agent(&id);
+        std::thread::spawn(move || {
+            crate::process::end_groups(&[pid], STOP_GRACE);
+            let mut ending = ending.lock().unwrap();
+            if let Some(pids) = ending.get_mut(&id) {
+                pids.retain(|other| *other != pid);
+                if pids.is_empty() {
+                    ending.remove(&id);
+                }
+            }
+        });
+    }
+
+    /// Take the agent's app off the ones that run, keeping its output to look at. The caller ends its process group.
+    pub(super) fn take_dev_server(&self, id: &str) -> Option<u32> {
+        let mut dev = self.dev.lock().unwrap();
+        let server = dev.remove(id)?;
+        self.dev_logs.lock().unwrap().insert(id.to_string(), server.logs);
+        Some(server.pid)
+    }
+
+    /// Wait until an app `stop_dev_server` stopped is gone, before its worktree is or its port is used again.
+    pub(super) async fn dev_server_gone(&self, id: &str) {
+        while self.dev_ending.lock().unwrap().contains_key(id) {
+            tokio::time::sleep(GROUP_POLL).await;
         }
     }
 

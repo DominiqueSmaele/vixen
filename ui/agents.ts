@@ -3046,6 +3046,13 @@ function renderAgentsAll(): void {
     renderAgentMain();
 }
 
+/** Draw what shows Claude's accounts again, and leave the message being typed alone. */
+function renderAccounts(): void {
+    renderTaskList();
+    renderStatusLine();
+    renderSidePanel();
+}
+
 // ---- Actions ----------------------------------------------------------------------------
 
 function autosize(textarea: HTMLTextAreaElement | null): void {
@@ -3053,6 +3060,20 @@ function autosize(textarea: HTMLTextAreaElement | null): void {
     textarea.style.height = 'auto';
     textarea.style.height = `${Math.min(textarea.scrollHeight, 240)}px`;
     textarea.style.overflowY = textarea.scrollHeight > 240 ? 'auto' : 'hidden';
+}
+
+/** What is selected in a message box that is being typed in; null when it isn't. */
+function caretIn(selector: string): [number, number] | null {
+    const input = $<HTMLTextAreaElement>(selector);
+    return input && input === document.activeElement ? [input.selectionStart, input.selectionEnd] : null;
+}
+
+/** Type in a message box, at `caret`, or after what it holds. */
+function typeIn(selector: string, caret: [number, number] | null = null): void {
+    const input = $<HTMLTextAreaElement>(selector);
+    if (!input) return;
+    input.focus();
+    input.setSelectionRange(...(caret ?? [input.value.length, input.value.length]));
 }
 
 /** For each agent whose conversation is loading, what each load has heard reported since it began. */
@@ -3097,10 +3118,12 @@ async function selectAgent(id: string | null | undefined): Promise<void> {
     agentState.transcripts[id] = await loadTranscript(id);
     noteActivity(id, null);
     if (agentState.selectedAgentId !== id) return;
+    // Typing may have begun while it loaded, and goes on where it was.
+    const caret = caretIn('#agent-input');
     renderAgentMain();
     markSeenIfLooking();
     void loadDiff();
-    $<HTMLTextAreaElement>('#agent-input')?.focus();
+    typeIn('#agent-input', caret);
 }
 
 /** Open a task's conversation at one of its entries, opening its group of tool calls if it's in one. */
@@ -3136,7 +3159,7 @@ function showNewTask(projectId?: string | null): void {
     if (projectId) agentState.newTaskProjectId = projectId;
     renderTaskList();
     renderAgentMain();
-    $<HTMLTextAreaElement>('#new-agent-input')?.focus();
+    typeIn('#new-agent-input');
 }
 
 /** The open task the user marked unread: it stays so until it's opened again or does something. */
@@ -3746,9 +3769,32 @@ function sendDiffComments(agent: AgentView): Promise<void> {
         await call('send_to_agent', { id: agent.id, text: Agents.commentsMessage(comments) });
         // Only the ones sent: a comment added meanwhile waits for the next Send.
         agentState.diffComments[agent.id] = (agentState.diffComments[agent.id] ?? []).filter((comment) => !comments.includes(comment));
+        // Another task may have been opened while they were sent.
+        if (agentState.selectedAgentId !== agent.id) return;
         agentState.view = 'chat';
         renderAgentMain();
     });
+}
+
+/** Put a message sent before in the message box, to change and send again. */
+async function editAsNew(agent: AgentView, text: string): Promise<void> {
+    // Its files stay with the message, so only the text can be lost.
+    if (Agents.losesDraft($<HTMLTextAreaElement>('#agent-input')?.value, undefined, text)) {
+        const result = await showDialog({
+            title: 'Replace the message you’re writing?',
+            body: '<p class="dialog-text">You have a message for this task that you haven’t sent. Editing this one replaces its text.</p>',
+            actions: [
+                { label: 'Cancel', value: null },
+                { label: 'Replace', value: 'replace', className: 'button-danger' },
+            ],
+        });
+        if (!result) return;
+    }
+    const input = $<HTMLTextAreaElement>('#agent-input');
+    if (!input || agentState.selectedAgentId !== agent.id) return;
+    input.value = text;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    typeIn('#agent-input');
 }
 
 /** Open the new-task composer with an agent's task, to change and start again. */
@@ -4852,7 +4898,7 @@ async function listenToAgents(): Promise<void> {
 
 async function initAgents(): Promise<void> {
     bindAgentEvents();
-    window.addEventListener('vixen:claude-accounts-changed', renderAgentsAll);
+    window.addEventListener('vixen:claude-accounts-changed', renderAccounts);
     await listenToAgents();
     const [projects, agents, templates, archived, spending] = await Promise.all([
         invoke<Project[]>('list_projects'),
@@ -5098,13 +5144,7 @@ ContextMenu.register('.message-user[data-entry]', (block) => {
         {
             label: 'Edit as New Message',
             hidden: !$<HTMLTextAreaElement>('#agent-input'),
-            run: () => {
-                const input = $<HTMLTextAreaElement>('#agent-input');
-                if (!input) return;
-                input.value = entry.text;
-                input.dispatchEvent(new Event('input', { bubbles: true }));
-                input.focus();
-            },
+            run: () => agent && editAsNew(agent, entry.text),
         },
     ];
 });

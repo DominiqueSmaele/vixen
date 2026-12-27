@@ -827,6 +827,10 @@ pub struct AgentManager {
     stopping: Mutex<HashMap<String, total_limit::StoppedBy>>,
     /// Agents' apps running for a preview. Never locked while `agents` is wanted.
     dev: Mutex<HashMap<String, DevServer>>,
+    /// What the last run of an app printed, once it ended. Taken while `dev` is held, never before it.
+    dev_logs: Mutex<HashMap<String, VecDeque<String>>>,
+    /// The process groups of apps that were asked to stop and aren't gone yet. Taken while `dev` is held, never before it.
+    dev_ending: Arc<Mutex<HashMap<String, Vec<u32>>>>,
     /// Tasks whose app the user stopped: auto-start leaves them alone until it's started again.
     dev_stopped: Mutex<std::collections::HashSet<String>>,
     /// Files that wait for the message they were attached to. Never locked while files are written.
@@ -1192,6 +1196,8 @@ impl AgentManager {
             told_spending: Mutex::default(),
             stopping: Mutex::default(),
             dev: Mutex::new(HashMap::new()),
+            dev_logs: Mutex::default(),
+            dev_ending: Arc::default(),
             dev_stopped: Mutex::new(std::collections::HashSet::new()),
             waiting_files: Mutex::default(),
             terminals: Mutex::new(HashMap::new()),
@@ -2087,7 +2093,9 @@ impl AgentManager {
         }
 
         let agent = id.to_string();
+        let moved = sender == Sender::Moved;
         let mut text = if by_user { self.told_for(id, text) } else { text.to_string() };
+        let itself = text.clone();
         for missed in missed.iter().rev() {
             text = format!("{missed}\n\n---\n\n{text}");
         }
@@ -2101,7 +2109,8 @@ impl AgentManager {
         let before: Vec<Unheard> = first.into_iter().chain(unheard).map(|unheard| Unheard { start, ..unheard }).collect();
         // Until the agent has them, in case it doesn't start. Only having it go on says nothing new.
         let goes_on = matches!(sender, Sender::Continue | Sender::ContinueAll | Sender::AfterLimit | Sender::Moved) || text == TRY_AGAIN || compact.is_some();
-        let own = (!goes_on).then(|| Unheard { start, text: text.clone(), images: images.clone(), files: files.clone() });
+        let new = if goes_on { missed.join("\n\n---\n\n") } else { text.clone() };
+        let own = (!new.is_empty()).then(|| Unheard { start, text: new, images: images.clone(), files: files.clone() });
         let _ = self.change(id, false, |saved| saved.held_back.unheard.extend(before.iter().cloned().chain(own)));
         text = before.iter().map(|unheard| unheard.text.as_str()).chain([text.as_str()]).collect::<Vec<_>>().join("\n\n");
         let images: Vec<PathBuf> = before.iter().flat_map(|unheard| unheard.images.clone()).chain(images).collect();
@@ -2111,9 +2120,14 @@ impl AgentManager {
         // Once started: starting may leave a note for the agent, such as a fork's summary.
         let give = move |manager: &Arc<Self>| {
             manager.heard(&agent, start);
-            let input = match by_request {
-                Some(instructions) => Input::Compact { instructions },
-                None => Input::User(attachments::message(&manager.with_background(&agent, manager.with_note_beside(&agent, text)), &images, &files)),
+            let input = if let Some(instructions) = by_request {
+                Input::Compact { instructions }
+            } else {
+                let told = manager.with_note_beside(&agent, text);
+                if moved && let Some(along) = told.strip_suffix(&itself).map(str::trim).filter(|along| !along.is_empty()) {
+                    let _ = manager.update(&agent, |saved| saved.agent.account_move.as_mut().map(|moving| moving.told = Some(along.to_string())));
+                }
+                Input::User(attachments::message(&manager.with_background(&agent, told), &images, &files))
             };
             manager.write(&agent, input);
         };
@@ -2356,9 +2370,8 @@ impl AgentManager {
             self.kill(&id);
         }
         let servers: Vec<String> = self.dev.lock().unwrap().keys().cloned().collect();
-        for id in servers {
-            self.stop_dev_server(&id);
-        }
+        let mut apps: Vec<u32> = servers.iter().filter_map(|id| self.take_dev_server(id)).collect();
+        apps.extend(self.dev_ending.lock().unwrap().values().flatten());
         let terminals: Vec<String> = self.terminals.lock().unwrap().keys().cloned().collect();
         for id in terminals {
             self.close_terminal(&id);
@@ -2368,7 +2381,7 @@ impl AgentManager {
             self.stop_check(&id, true);
         }
         // Last, as it waits for them to be gone.
-        self.stop_all_actions();
+        self.stop_all_actions(apps);
     }
 
     // ---- Internals ------------------------------------------------------------
@@ -2898,6 +2911,7 @@ impl AgentManager {
         self.start_gates.lock().unwrap().remove(id);
         self.setup_gates.lock().unwrap().remove(id);
         self.dev_stopped.lock().unwrap().remove(id);
+        self.dev_logs.lock().unwrap().remove(id);
         self.limits.lock().unwrap().remove(id);
         self.spending.lock().unwrap().open.remove(id);
         self.pull_request_looks.lock().unwrap().forget(id);

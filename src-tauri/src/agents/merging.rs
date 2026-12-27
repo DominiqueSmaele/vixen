@@ -237,43 +237,53 @@ impl AgentManager {
         self.stop_dev_server(id);
         self.close_terminal(id);
         self.stop_actions(id).await;
+        self.dev_server_gone(id).await;
 
         let repo = project.path.clone();
         let merging = agent.clone();
         let pull_base = self.options.lock().unwrap().pull_base;
         // Another task merged into the same base branch waits: both fast-forward the project's checkout.
         let checkout = self.merging_into(&project.path).await;
-        let merged = tokio::task::spawn_blocking(move || -> Result<(String, bool), String> {
+        let (merged, replaced) = tokio::task::spawn_blocking(move || {
             let agent = merging;
-            git::check_worktree(&agent.worktree, &agent.branch)?;
-            git::check_submodules(&agent.worktree, &agent.base_commit)?;
-            // Pull requests merged on GitHub since: the base takes them first, as a new task's
-            // does, or else the push after the merge would be refused.
-            if pull_base {
-                git::catch_up(&repo, &agent.base_branch);
-            }
-            let committed = git::commit_reviewed(&agent.worktree, &message, reviewed.as_deref())?;
-            let tip = git::run(&agent.worktree, &["rev-parse", "HEAD"])?.trim().to_string();
-            if let Err(error) = git::merge(&repo, &agent.worktree, &agent.branch, &agent.base_branch, agent.existing_branch) {
-                // Not merged: the commit made for it goes again, so the work is as it was.
-                let kept = committed.then(|| git::uncommit(&agent.worktree, &tip, &agent.branch)).flatten();
-                return Err(kept.map_or(error.clone(), |kept| format!("{error}\n\n{kept}")));
-            }
-            // Rebased onto a base that moved on, its commits went in as new ones.
-            let rebased = git::run(&repo, &["merge-base", "--is-ancestor", &tip, &agent.base_branch]).is_err();
-            let pushed = if git::has_remote(&repo) {
-                match git::push(&repo, &agent.base_branch) {
-                    Ok(_) => format!("Merged into {} and pushed.", agent.base_branch),
-                    Err(error) => format!("Merged into {}, but the push failed: {error}", agent.base_branch),
+            let on_remote = git::pushed_work(&agent.worktree, &agent.branch).filter(|_| !agent.existing_branch);
+            let merged = (|| -> Result<(String, bool), String> {
+                git::check_worktree(&agent.worktree, &agent.branch)?;
+                git::check_submodules(&agent.worktree, &agent.base_commit)?;
+                // Pull requests merged on GitHub since: the base takes them first, as a new task's
+                // does, or else the push after the merge would be refused.
+                if pull_base {
+                    git::catch_up(&repo, &agent.base_branch);
                 }
-            } else {
-                format!("Merged into {}. There's no remote to push to.", agent.base_branch)
-            };
-            Ok((pushed, rebased))
+                let committed = git::commit_reviewed(&agent.worktree, &message, reviewed.as_deref())?;
+                let tip = git::run(&agent.worktree, &["rev-parse", "HEAD"])?.trim().to_string();
+                if let Err(error) = git::merge(&repo, &agent.worktree, &agent.branch, &agent.base_branch, agent.existing_branch) {
+                    // Not merged: the commit made for it goes again, so the work is as it was.
+                    let kept = committed.then(|| git::uncommit(&agent.worktree, &tip, &agent.branch)).flatten();
+                    return Err(kept.map_or(error.clone(), |kept| format!("{error}\n\n{kept}")));
+                }
+                // Rebased onto a base that moved on, its commits went in as new ones.
+                let rebased = git::run(&repo, &["merge-base", "--is-ancestor", &tip, &agent.base_branch]).is_err();
+                let pushed = if git::has_remote(&repo) {
+                    match git::push(&repo, &agent.base_branch) {
+                        Ok(_) => format!("Merged into {} and pushed.", agent.base_branch),
+                        Err(error) => format!("Merged into {}, but the push failed: {error}", agent.base_branch),
+                    }
+                } else {
+                    format!("Merged into {}. There's no remote to push to.", agent.base_branch)
+                };
+                Ok((pushed, rebased))
+            })();
+            // Rebased and then not merged, as when the checkout has changes in the way: its next push replaces the old commits.
+            let replaced = git::left_behind(&agent.worktree, on_remote).filter(|_| merged.is_err());
+            (merged, replaced)
         })
         .await
         .map_err(|e| e.to_string())?;
         drop(checkout);
+        if replaced.is_some() {
+            let _ = self.update(id, |saved| saved.agent.restack.replaced(replaced));
+        }
         let mut rebased = false;
         let outcome = match merged {
             Ok((pushed, moved)) => {
@@ -351,6 +361,7 @@ impl AgentManager {
         self.stop_dev_server(id);
         self.close_terminal(id);
         self.stop_actions(id).await;
+        self.dev_server_gone(id).await;
         warnings.extend(self.run_teardown_scripts(id).await);
         if let Some(repo) = repo {
             tokio::task::spawn_blocking(move || {

@@ -41,13 +41,19 @@ impl AgentManager {
     pub fn restore_checkpoint(&self, id: &str, entry: usize) -> Result<(), String> {
         // Not while the files are merged, committed or rebased: that would mix the two.
         let _restoring = self.start_git_work_now(id, super::RESTORING)?;
-        let (status, worktree, commit, message, (branch, base_commit, base_branch)) = self.with_agent(id, |saved| {
+        let (status, worktree, commit, message, (branch, base_commit, base_branch, existing_branch)) = self.with_agent(id, |saved| {
             let commit = saved.agent.checkpoints.iter().find(|checkpoint| checkpoint.entry == entry).map(|checkpoint| checkpoint.commit.clone());
             let message = match saved.transcript.entries.get(entry) {
                 Some(Entry::User { text, .. }) => excerpt(text),
                 _ => String::new(),
             };
-            (saved.agent.status, saved.agent.worktree.clone(), commit, message, (saved.agent.branch.clone(), saved.agent.base_commit.clone(), saved.agent.base_branch.clone()))
+            (
+                saved.agent.status,
+                saved.agent.worktree.clone(),
+                commit,
+                message,
+                (saved.agent.branch.clone(), saved.agent.base_commit.clone(), saved.agent.base_branch.clone(), saved.agent.existing_branch),
+            )
         })?;
         if self.is_archived(id) {
             return Err(super::ARCHIVED.into());
@@ -61,7 +67,10 @@ impl AgentManager {
         // How things are now, in case the user wants them back: git keeps it under the agent's
         // checkpoints. Without it, restoring would throw the work away for good.
         git::checkpoint(&worktree, id).map_err(|error| format!("{error} So nothing was restored, and the files are as they were."))?;
+        let pushed = git::pushed_work(&worktree, &branch);
         git::restore(&worktree, &commit)?;
+        // Pushed commits it no longer has: the next push replaces them, unless others may have them.
+        let replaced = git::left_behind(&worktree, pushed).filter(|_| !existing_branch);
         // Restored to before an update from the base branch, the branch no longer has the commit
         // its changes counted from: they count from where it meets the base branch again, or the
         // diff would show the base branch's newer commits undone.
@@ -73,6 +82,7 @@ impl AgentManager {
             .filter(|commit| !commit.is_empty());
 
         let index = self.update(id, |saved| {
+            saved.agent.restack.replaced(replaced);
             if let Some(commit) = rebased_from {
                 saved.agent.base_commit = commit;
             }

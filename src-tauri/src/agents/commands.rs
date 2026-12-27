@@ -253,7 +253,7 @@ impl AgentManager {
     }
 
     /// The runtime agent `id` runs in from its next message.
-    fn runs_in(&self, id: &str) -> Result<Runtime, String> {
+    pub(super) fn runs_in(&self, id: &str) -> Result<Runtime, String> {
         let choice = self.with_agent(id, |saved| saved.agent.choice.clone())?;
         Ok(self.options_of(id).runtime(choice.as_ref()))
     }

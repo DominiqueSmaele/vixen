@@ -184,6 +184,19 @@ async fn a_start_that_fails_brings_the_task_back_with_its_conversation_and_its_w
 }
 
 #[tokio::test]
+async fn what_the_agent_was_told_on_an_account_that_refused_it_hears_on_its_own() {
+    let fixture = Fixture::new("accounts-note");
+    use_up(&fixture, 3600);
+    let id = stopped(&fixture, "Work all night").await;
+    let work = account(&fixture, "Work");
+    set(&fixture, &work, "refuses", "");
+    fixture.manager.update(&id, |saved| saved.agent.note = Some("[Vixen] The files went back.".into())).unwrap();
+    fixture.manager.continue_on_account(&id, Some(&work)).await.unwrap();
+    fixture.wait_until(|| waits(&fixture, &id) && fixture.manager.agent(&id).unwrap().account_move.is_none()).await;
+    assert_eq!(fixture.agent(&id).agent.note.as_deref(), Some("[Vixen] The files went back."));
+}
+
+#[tokio::test]
 async fn a_move_works_after_one_that_failed_and_a_turn_on_the_old_account() {
     let fixture = Fixture::new("accounts-retry");
     use_up(&fixture, 3600);

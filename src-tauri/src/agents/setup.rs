@@ -9,6 +9,7 @@ use crate::engine::rules::Rules;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Untracked files copied as they are, unless the project says otherwise.
@@ -32,6 +33,8 @@ pub const REPO_SCRIPT: &str = ".vixen/setup.sh";
 pub const REPO_TEARDOWN: &str = ".vixen/teardown.sh";
 /// How long a setup script or a check may run, unless Settings says otherwise.
 pub const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_mins(15);
+/// How long what a script printed last may take to arrive once it ended.
+const LAST_OUTPUT: Duration = Duration::from_secs(1);
 /// How long a teardown script may run: the worktree waits for it before it goes away.
 pub const TEARDOWN_TIMEOUT: Duration = Duration::from_mins(2);
 /// The longest script a project's settings keep.
@@ -296,7 +299,7 @@ pub async fn run_script_until(
         .process_group(0)
         .kill_on_drop(true)
         .spawn();
-    let child = match child {
+    let mut child = match child {
         Ok(child) => child,
         Err(error) => return ScriptRun { ok: false, output: format!("Couldn't start bash: {error}") },
     };
@@ -304,8 +307,17 @@ pub async fn run_script_until(
     if let Some(pid) = pid {
         started(pid);
     }
+    let mut printed = [Printed::read(child.stdout.take()), Printed::read(child.stderr.take())];
+    // Until bash itself ends: what it left running in the background may keep its output open.
+    let ended = async {
+        let status = child.wait().await;
+        for printed in &mut printed {
+            printed.finish().await;
+        }
+        status
+    };
     let finished = tokio::select! {
-        finished = tokio::time::timeout(timeout, child.wait_with_output()) => finished,
+        finished = tokio::time::timeout(timeout, ended) => finished,
         () = stop => {
             if let Some(pid) = pid {
                 crate::process::signal_group(pid, libc::SIGKILL);
@@ -314,17 +326,16 @@ pub async fn run_script_until(
         }
     };
     match finished {
-        Ok(Ok(output)) => {
-            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&output.stderr));
+        Ok(Ok(status)) => {
+            let text: String = printed.iter().map(Printed::take).collect();
             let text = if text.chars().count() > MAX_SCRIPT_OUTPUT {
                 let tail: String = text.chars().rev().take(MAX_SCRIPT_OUTPUT).collect::<Vec<_>>().into_iter().rev().collect();
                 format!("…{tail}")
             } else {
                 text
             };
-            let ok = output.status.success();
-            let text = if ok { text } else { format!("{}\nExit code {}.", text.trim_end(), output.status.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into())) };
+            let ok = status.success();
+            let text = if ok { text } else { format!("{}\nExit code {}.", text.trim_end(), status.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into())) };
             ScriptRun { ok, output: text.trim().to_string() }
         }
         Ok(Err(error)) => ScriptRun { ok: false, output: error.to_string() },
@@ -334,6 +345,41 @@ pub async fn run_script_until(
             }
             ScriptRun { ok: false, output: format!("The script was stopped after {} minutes.", timeout.as_secs() / 60) }
         }
+    }
+}
+
+/// What a script prints to one of its pipes.
+struct Printed {
+    /// None once it was taken: what a program left in the background prints after is dropped.
+    text: Arc<Mutex<Option<Vec<u8>>>>,
+    reading: tokio::task::JoinHandle<()>,
+}
+
+impl Printed {
+    fn read(pipe: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>) -> Self {
+        use tokio::io::AsyncReadExt;
+        let text = Arc::new(Mutex::new(Some(Vec::new())));
+        let into = text.clone();
+        // On to the end, also after the script: closing the pipe could end what it left running.
+        let reading = tokio::spawn(async move {
+            let Some(mut pipe) = pipe else { return };
+            let mut buffer = vec![0; 16 * 1024];
+            while let Ok(size @ 1..) = pipe.read(&mut buffer).await {
+                if let Some(text) = into.lock().unwrap().as_mut() {
+                    text.extend_from_slice(&buffer[..size]);
+                }
+            }
+        });
+        Self { text, reading }
+    }
+
+    /// Wait for what the script printed last, but not for what it left running.
+    async fn finish(&mut self) {
+        let _ = tokio::time::timeout(LAST_OUTPUT, &mut self.reading).await;
+    }
+
+    fn take(&self) -> String {
+        String::from_utf8_lossy(&self.text.lock().unwrap().take().unwrap_or_default()).into_owned()
     }
 }
 
@@ -433,6 +479,21 @@ mod tests {
         let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string())];
         let run = run_script("sleep 30", None, &dir, &env, Duration::from_millis(200)).await;
         assert!(!run.ok && run.output.starts_with("The script was stopped after"), "{}", run.output);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_script_ends_when_bash_does_even_if_something_it_started_runs_on() {
+        let dir = std::env::temp_dir().join(format!("vixen-setup-background-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string())];
+        let group = std::sync::atomic::AtomicU32::new(0);
+        let started = |pid| group.store(pid, std::sync::atomic::Ordering::SeqCst);
+        let run = run_script_until("sleep 60 & echo ready", None, &dir, &env, Duration::from_secs(30), started, std::future::pending()).await;
+        assert_eq!(run, ScriptRun { ok: true, output: "ready".into() });
+        let group = group.into_inner();
+        assert!(crate::process::group_alive(group), "a server it started stays up for the agent");
+        crate::process::signal_group(group, libc::SIGKILL);
         let _ = std::fs::remove_dir_all(dir);
     }
 

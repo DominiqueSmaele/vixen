@@ -47,6 +47,18 @@ pub(super) fn slug(branch: &str) -> &str {
     branch.rsplit('/').next().unwrap_or(branch)
 }
 
+/// What the task's database, mail and cache are named after. A branch that was there before the task
+/// can end in the same name as another one, such as `feature/login` and `bugfix/login`, so it gets
+/// part of the task's id with it.
+pub(super) fn own_name(agent: &Agent) -> String {
+    let slug = slug(&agent.branch);
+    if !agent.existing_branch {
+        return slug.to_string();
+    }
+    let id = &agent.id;
+    format!("{slug}-{}", id.get(id.len().saturating_sub(6)..).unwrap_or(id))
+}
+
 /// The names before each slash in `name`: `a` and `a/b` for `a/b/c`. Git keeps those as
 /// folders, so none of them can be a branch as well.
 fn parents(name: &str) -> impl Iterator<Item = &str> {

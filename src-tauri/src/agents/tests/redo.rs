@@ -52,6 +52,14 @@ async fn a_refused_redo_leaves_the_files_and_the_conversation_as_they_were() {
     fixture.manager.update(&id, |saved| saved.agent.budget_usd = Some(0.0)).unwrap();
     assert!(fixture.manager.redo_reply(&id, reply).unwrap_err().contains("limit"));
     fixture.manager.update(&id, |saved| saved.agent.budget_usd = None).unwrap();
+    // Spent beside the task counts too.
+    let side = fixture.manager.ask_side(&id, "Why?").unwrap().agent.id;
+    fixture.wait_for(&side, AgentStatus::Idle).await;
+    let spent = fixture.agent(&id).agent.cost_usd;
+    fixture.manager.update(&side, |saved| saved.agent.cost_usd = 1.0).unwrap();
+    fixture.manager.update(&id, |saved| saved.agent.budget_usd = Some(spent + 0.5)).unwrap();
+    assert!(fixture.manager.redo_reply(&id, reply).unwrap_err().contains("limit"));
+    fixture.manager.update(&id, |saved| saved.agent.budget_usd = None).unwrap();
     fixture.manager.update(&id, |saved| saved.agent.role = Role::Reviewer).unwrap();
     assert!(fixture.manager.redo_reply(&id, reply).unwrap_err().contains("review"), "its files are the author's");
     fixture.manager.update(&id, |saved| saved.agent.role = Role::Solo).unwrap();
