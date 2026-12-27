@@ -31,6 +31,14 @@ impl Owed {
     pub fn is_empty(&self) -> bool {
         self.pull.is_none() && self.drop.is_none()
     }
+
+    /// The branch was rewritten here, leaving `pushed` behind on the remote (`git::left_behind`).
+    /// Rewritten twice before a push, the oldest is what the remote still has.
+    pub(super) fn replaced(&mut self, pushed: Option<String>) {
+        if self.replaces.is_none() {
+            self.replaces = pushed;
+        }
+    }
 }
 
 /// A discarded or squashed task's work, still on the branch of a task built on it.
@@ -207,7 +215,7 @@ impl AgentManager {
     /// commits aren't in origin's copy of its base branch, which that names.
     pub(super) async fn squashed_onto(&self, agent: &Agent, head: &str) -> Option<String> {
         let repo = self.project(&agent.project_id).ok()?.path;
-        let (base, head) = (format!("origin/{}", agent.base_branch), if head.is_empty() { agent.branch.clone() } else { head.to_string() });
+        let (base, head) = (git::copy_on_remote(&repo, &agent.base_branch), if head.is_empty() { agent.branch.clone() } else { head.to_string() });
         tokio::task::spawn_blocking(move || {
             // An old copy of the base can't tell a merge from a squash: left as it is.
             if !git::fetch_branch(&repo, &base) {
@@ -305,14 +313,15 @@ impl AgentManager {
             return Ok(());
         }
         // Fetching first: it may take a while, and changes nothing in the worktree.
+        let own = git::copy_on_remote(&agent.worktree, &agent.branch);
         let wanted: Vec<String> = agent
             .restack
             .pull
             .as_ref()
-            .map(|_| format!("origin/{}", agent.branch))
+            .map(|_| own.clone())
             .into_iter()
-            // Another task's branch, as the one below in a stack of three, is here already.
-            .chain(agent.restack.drop.as_ref().and_then(|dropped| dropped.onto.clone()).filter(|onto| onto.starts_with("origin/")))
+            // Another task's branch, as the one below in a stack of three, is here already: that's a commit.
+            .chain(agent.restack.drop.as_ref().and_then(|dropped| dropped.onto.clone()).filter(|onto| onto.contains('/')))
             .collect();
         if !wanted.is_empty() {
             let worktree = agent.worktree.clone();
@@ -320,9 +329,8 @@ impl AgentManager {
                 .await
                 .unwrap_or_default();
             // Without the fresh copy, taking in what GitHub merged would take in nothing.
-            let branch = format!("origin/{}", agent.branch);
             if let Some(title) = &agent.restack.pull
-                && !fetched.iter().any(|(remote, done)| *remote == branch && *done)
+                && !fetched.iter().any(|(remote, done)| *remote == own && *done)
             {
                 return Err(format!(
                     "Vixen couldn't fetch {} from GitHub, so it can't take in “{title}” yet. Check this Mac's connection; Vixen tries again after the next turn.",
@@ -367,10 +375,9 @@ impl AgentManager {
             let title = dropped.title.clone();
             let handled = dropped.clone();
             let (commit, replaced, tip) = tokio::task::spawn_blocking(move || -> Result<(String, Option<String>, String), String> {
-                let pushed = git::remote_tip(&worktree, &branch);
+                let pushed = git::pushed_work(&worktree, &branch);
                 let commit = drop_discarded(&worktree, &branch, &base, &dropped)?;
-                // Origin's copy has commits the branch no longer has: its next push replaces them.
-                let replaced = pushed.filter(|tip| git::run(&worktree, &["merge-base", "--is-ancestor", tip, "HEAD"]).is_err());
+                let replaced = git::left_behind(&worktree, pushed);
                 let tip = git::run(&worktree, &["rev-parse", "HEAD"])?.trim().to_string();
                 Ok((commit, replaced, tip))
             })
@@ -386,10 +393,7 @@ impl AgentManager {
                 }
                 saved.agent.base_commit = commit;
                 saved.agent.restack.told = false;
-                // The oldest is what origin still has, if it was rewritten twice before a push.
-                if saved.agent.restack.replaces.is_none() {
-                    saved.agent.restack.replaces = replaced;
-                }
+                saved.agent.restack.replaced(replaced);
             });
             let _ = self.note(id, format!("Took the commits of “{title}” off this branch."), false);
             self.rewritten(&agent, &title, &tip);
@@ -397,8 +401,11 @@ impl AgentManager {
         if let Some(title) = agent.restack.pull.clone() {
             let (worktree, branch, own) = (agent.worktree.clone(), agent.branch.clone(), agent.title.clone());
             let shown = title.clone();
-            tokio::task::spawn_blocking(move || take_merged(&worktree, &branch, &own, &shown)).await.map_err(|e| e.to_string())??;
+            // As it is now: taking commits off just before may have set it.
+            let replaces = self.agent(id)?.restack.replaces;
+            let replaces = tokio::task::spawn_blocking(move || take_merged(&worktree, &branch, &own, &shown, replaces)).await.map_err(|e| e.to_string())??;
             let _ = self.update(id, |saved| {
+                saved.agent.restack.replaces = replaces;
                 // Only what was taken in: another merge on GitHub meanwhile is fetched next time.
                 if saved.agent.restack.pull.as_ref() == Some(&title) {
                     saved.agent.restack.pull = None;
@@ -495,22 +502,37 @@ fn rebased_copies(worktree: &Path, onto: &str, dropped: &Dropped) -> Result<Opti
     Ok(Some(last.to_string()))
 }
 
-/// Merge what's on origin's copy of `branch`, fetched already, into the worktree: a task built
-/// on it was merged there.
-fn take_merged(worktree: &Path, branch: &str, own: &str, merged: &str) -> Result<(), String> {
-    let remote = format!("origin/{branch}");
-    if git::run(worktree, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{remote}")]).is_err() {
-        return Ok(());
-    }
+/// Take what's on the remote's copy of `branch`, fetched already, into the worktree: a task built
+/// on it was merged there. When the branch was rewritten since it was pushed, that copy still has
+/// what it was at then (`replaces`), a discarded task's commits among them: only what came after
+/// goes on top. Returns what the next push replaces.
+fn take_merged(worktree: &Path, branch: &str, own: &str, merged: &str, replaces: Option<String>) -> Result<Option<String>, String> {
+    let remote = git::copy_on_remote(worktree, branch);
+    let Some(tip) = git::remote_tip(worktree, branch) else { return Ok(replaces) };
     git::check_worktree(worktree, branch)?;
     git::park_all(worktree, &format!("Work so far on “{own}”"))?;
-    if let Err(error) = git::run(worktree, &["merge", "--no-edit", &remote]) {
-        let _ = git::run(worktree, &["merge", "--abort"]);
+    let old = replaces.filter(|old| !git::is_ancestor(worktree, old, "HEAD") && git::is_ancestor(worktree, old, &tip));
+    let taken = match &old {
+        Some(old) => take_since(worktree, old, &tip, merged),
+        None => git::run(worktree, &["merge", "--no-edit", &remote]).map(|_| ()).inspect_err(|_| {
+            let _ = git::run(worktree, &["merge", "--abort"]);
+        }),
+    };
+    if let Err(error) = taken {
         return Err(format!(
-            "“{merged}” was merged into {branch} on GitHub, but it conflicts with the work here, so Vixen didn't take it in. Ask the agent to run `git pull origin {branch}` and resolve the conflicts.\n\n{error}"
+            "“{merged}” was merged into {branch} on GitHub, but it conflicts with the work here, so Vixen didn't take it in. Ask the agent to take in what {remote} has of it and resolve the conflicts.\n\n{error}"
         ));
     }
-    Ok(())
+    Ok(old.map(|_| tip))
+}
+
+/// Put what changed from `old` to `tip` on top of the worktree's branch, as one commit.
+fn take_since(worktree: &Path, old: &str, tip: &str, merged: &str) -> Result<(), String> {
+    let commit = git::run(worktree, &["commit-tree", &format!("{tip}^{{tree}}"), "-p", old, "-m", &format!("Take in “{merged}”")])?;
+    // Kept when it's empty, as when the branch has these changes already: that's no reason to stop.
+    git::run(worktree, &["cherry-pick", "--allow-empty", "--keep-redundant-commits", commit.trim()]).map(|_| ()).inspect_err(|_| {
+        let _ = git::run(worktree, &["cherry-pick", "--abort"]);
+    })
 }
 
 /// Before a stacked task's pull request opens: the branch of the task below on GitHub too, as its base.

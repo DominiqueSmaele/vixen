@@ -1160,6 +1160,8 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
         case 'save_webhook_settings':
             tunnel.settings = args.settings as WebhookStatus['settings'];
             return webhookStatus();
+        case 'install_tunnel':
+            return webhookStatus();
         case 'replay_webhook':
             return { ...webhooks[0], id: 'w2', replay_of: String(args.id) };
         case 'renew_webhook_address':

@@ -420,12 +420,14 @@ impl AgentManager {
     }
 
     /// Vixen quits: stop what every task runs, and start nothing more.
-    pub(super) fn stop_all_actions(&self) {
-        let (groups, _) = {
+    /// `apps` are the process groups of their dev servers, which end with them.
+    pub(super) fn stop_all_actions(&self, apps: Vec<u32>) {
+        let (mut groups, _) = {
             let mut runs = self.actions.lock().unwrap();
             runs.closed = true;
             runs.start_stopping(None)
         };
+        groups.extend(apps);
         crate::process::end_groups(&groups, QUIT_GRACE);
     }
 

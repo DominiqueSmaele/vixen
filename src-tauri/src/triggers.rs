@@ -278,19 +278,22 @@ fn observe(config: &Mutex<Config>, looked: &Trigger, found: &Found) -> Vec<Item>
             }
         }
     }
-    if !trigger.armed {
-        trigger.armed = true;
-        trigger.seen = found.items.iter().map(|item| item.id.clone()).collect();
-    } else if trigger.picked.when == When::GithubReview {
-        // Reviewed, so asking again is a new request.
-        trigger.seen.retain(is_there);
-    } else if trigger.seen.len() > REMEMBERED {
-        let mut spare = trigger.seen.len() - REMEMBERED;
+    if trigger.armed {
+        if trigger.picked.when == When::GithubReview {
+            // Not known by when it was asked: gone means reviewed, so asking again is a new
+            // request. One that is known stays noted, as a pull request closed and opened again
+            // still has the request it had.
+            trigger.seen.retain(|id| is_there(id) || !matches!(id.split_once(':'), None | Some((_, "0"))));
+        }
+        let mut spare = trigger.seen.len().saturating_sub(REMEMBERED);
         trigger.seen.retain(|id| {
             let forget = spare > 0 && !is_there(id);
             spare -= usize::from(forget);
             !forget
         });
+    } else {
+        trigger.armed = true;
+        trigger.seen = found.items.iter().map(|item| item.id.clone()).collect();
     }
     let fresh = found.items.iter().filter(|item| !trigger.seen.contains(&item.id)).cloned().collect();
     if before != (trigger.armed, trigger.seen.clone()) {
@@ -673,6 +676,24 @@ mod tests {
         let fake = Fake::default();
         look_for_all(&config, &fake).await;
         for there in [&["7"][..], &["7"], &[], &["7"]] {
+            fake.has(there);
+            look_for_all(&config, &fake).await;
+        }
+        assert_eq!(fake.started().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_closed_and_opened_again_doesnt_start_its_review_twice() {
+        let (config, _) = config("review-reopened", input(When::GithubReview));
+        let fake = Fake::default();
+        look_for_all(&config, &fake).await;
+        for there in [&["7:100"][..], &["7:100"], &[], &["7:100"]] {
+            fake.has(there);
+            look_for_all(&config, &fake).await;
+        }
+        assert_eq!(fake.started().len(), 1);
+        // Without knowing when it was asked, one that was gone is a new request.
+        for there in [&["8:0"][..], &[], &["8:0"]] {
             fake.has(there);
             look_for_all(&config, &fake).await;
         }

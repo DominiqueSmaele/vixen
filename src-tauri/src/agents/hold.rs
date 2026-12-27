@@ -225,7 +225,7 @@ impl AgentManager {
                     pids.push(process.pid);
                     stopped.push(member.clone());
                 }
-                pids.extend(self.dev.lock().unwrap().remove(&member).map(|server| server.pid));
+                pids.extend(self.take_dev_server(&member));
             }
         }
         if let Some(tools) = self.tools.get() {

@@ -46,6 +46,10 @@ pub struct AccountMove {
     last_message: Option<String>,
     /// It was told to go on there, and Claude hasn't answered yet.
     started: bool,
+    /// What it was told along with that, such as that its files went back: its conversation on the
+    /// old account doesn't know, so it hears it there when the move fails.
+    #[serde(default)]
+    pub(super) told: Option<String>,
 }
 
 /// Whether the agent runs on extra account `id`, moves there, or may still come back to it.
@@ -68,6 +72,8 @@ pub(super) fn put_back(agent: &mut Agent) -> bool {
     agent.session_id = moving.session_id;
     agent.session_fork = None;
     agent.last_message = moving.last_message;
+    let notes: Vec<String> = moving.told.into_iter().chain(agent.note.take()).collect();
+    agent.note = (!notes.is_empty()).then(|| notes.join("\n\n"));
     agent.limit_wait = Some(LimitWait { going_on: false, ..moving.wait });
     agent.status = AgentStatus::Idle;
     agent.error = None;
@@ -158,8 +164,15 @@ impl AgentManager {
             let kept = *wait;
             wait.going_on = true;
             let from = agent.claude_account.clone();
-            agent.account_move =
-                Some(AccountMove { from: from.clone(), to, wait: kept, session_id: agent.session_id.clone(), last_message: agent.last_message.clone(), started: false });
+            agent.account_move = Some(AccountMove {
+                from: from.clone(),
+                to,
+                wait: kept,
+                session_id: agent.session_id.clone(),
+                last_message: agent.last_message.clone(),
+                started: false,
+                told: None,
+            });
             Ok((from, kept))
         })?
     }

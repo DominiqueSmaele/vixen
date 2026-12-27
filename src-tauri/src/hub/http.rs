@@ -33,6 +33,23 @@ impl Request {
     }
 }
 
+impl Request {
+    /// Refuses a request that deletes by filter when a filter is empty or isn't one of `filters`:
+    /// left out, as it is when only reading, it would delete everything else too.
+    pub fn check_filters(&self, filters: &[&str]) -> Result<(), Response> {
+        let refused = |error: String| Err(Response::json(400, &serde_json::json!({ "error": error })));
+        for (key, value) in &self.query {
+            if !filters.contains(&key.as_str()) {
+                return refused(format!("There's no filter called {key}, so nothing was deleted. Use {}.", filters.join(", ")));
+            }
+            if value.is_empty() {
+                return refused(format!("The filter {key} is empty, so nothing was deleted. Give it a value, or leave it out."));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct Response {
     pub status: u16,

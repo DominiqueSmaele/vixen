@@ -80,6 +80,11 @@ fn hands_plans_over_on_hub(saved: &Saved) -> bool {
     matches!(saved.agent.session_runtime, Some(Runtime::Codex | Runtime::Gemini))
 }
 
+/// Whether the turn that handed over the plan at `index` ended, as when the user stopped it.
+fn turn_is_over(saved: &Saved, index: usize) -> bool {
+    saved.transcript.entries[index..].iter().any(|entry| matches!(entry, Entry::TurnEnded { .. }))
+}
+
 /// The agent's status once the user answered the plan at `index`: back to work, unless
 /// something else waits for them. With `gone`, the call that handed the plan over has ended and
 /// the answer goes as a new message: from Idle once that turn is over, so the run makes way for
@@ -88,8 +93,7 @@ fn settle_after_review(saved: &mut Saved, index: usize, gone: bool) {
     if saved.transcript.pending_permissions() > 0 {
         return;
     }
-    let turn_over = saved.transcript.entries[index..].iter().any(|entry| matches!(entry, Entry::TurnEnded { .. }));
-    saved.agent.status = if gone && turn_over { AgentStatus::Idle } else { AgentStatus::Working };
+    saved.agent.status = if gone && turn_is_over(saved, index) { AgentStatus::Idle } else { AgentStatus::Working };
 }
 
 impl VixenTools {
@@ -119,7 +123,7 @@ impl AgentManager {
         }
         let settings_mode = self.options_of(id).permission_mode;
         let waiting = self.is_waiting_on_hub(request_id);
-        let (index, input, on_hub) = self
+        let (index, input, on_hub, gone) = self
             .update(id, |saved| {
                 let (_, written) = saved.transcript.pending_plan(request_id)?;
                 let mut input = written.clone();
@@ -135,13 +139,23 @@ impl AgentManager {
                 // The default mode, when that's the one picked; never Plan, which would plan again.
                 saved.agent.permission_mode = (mode != settings_mode).then(|| mode.to_string());
                 let on_hub = hands_plans_over_on_hub(saved);
-                settle_after_review(saved, index, on_hub && !waiting);
-                Some((index, input, on_hub))
+                let gone = if on_hub { !waiting } else { turn_is_over(saved, index) };
+                settle_after_review(saved, index, gone);
+                Some((index, input, on_hub, gone))
             })?
             .ok_or("That plan was already answered.")?;
         self.emit_entry(id, index);
-        let heard = self.go_on_from_plan(id, request_id, input.clone(), mode);
-        if on_hub && !heard {
+        // Nobody waits for the answer any more: it's told in a new turn, by a run in the new mode.
+        let heard = if gone && !on_hub {
+            if let Some(process) = self.running.lock().unwrap().get_mut(id) {
+                process.planning = None;
+                process.stale = true;
+            }
+            false
+        } else {
+            self.go_on_from_plan(id, request_id, input.clone(), mode)
+        };
+        if !heard && (on_hub || gone) {
             self.carry_on_after_plan(id, &plan::approved(&input))?;
         }
         self.emit_agent(id);
@@ -157,19 +171,20 @@ impl AgentManager {
             return Err("Say what should change in the plan.".into());
         }
         let waiting = self.is_waiting_on_hub(request_id);
-        let (index, on_hub) = self
+        let (index, on_hub, gone) = self
             .update(id, |saved| {
                 let (_, input) = saved.transcript.pending_plan(request_id)?;
                 let input = input.clone();
                 let index = saved.transcript.review_plan(request_id, PlanReview::Revised { feedback: feedback.to_string() }, input)?;
                 let on_hub = hands_plans_over_on_hub(saved);
-                settle_after_review(saved, index, on_hub && !waiting);
-                Some((index, on_hub))
+                let gone = if on_hub { !waiting } else { turn_is_over(saved, index) };
+                settle_after_review(saved, index, gone);
+                Some((index, on_hub, gone))
             })?
             .ok_or("That plan was already answered.")?;
         self.emit_entry(id, index);
         let refusal = Input::Refuse { request_id: request_id.to_string(), message: plan::revise(feedback) };
-        if !on_hub {
+        if !on_hub && !gone {
             self.write(id, refusal);
         } else if self.answer_plan(id, refusal).is_err() {
             self.carry_on_after_plan(id, &plan::revise(feedback))?;
@@ -179,9 +194,9 @@ impl AgentManager {
         Ok(())
     }
 
-    /// Tell agent `id` the user's answer to a plan it handed over on the hub, as a new message,
-    /// once the call that waited for it is gone: the user stopped the agent, or its CLI gave up
-    /// waiting. It goes on in a new turn, started again in its new mode if the old one is over.
+    /// Tell agent `id` the user's answer to a plan it handed over, as a new message, once the
+    /// call that waited for it is gone: the user stopped the agent, or its CLI gave up waiting.
+    /// It goes on in a new turn, started again in its new mode if the old one is over.
     fn carry_on_after_plan(self: &Arc<Self>, id: &str, answer: &str) -> Result<(), String> {
         self.send(id, &format!("{GONE_CALL}\n\n{answer}"))
     }

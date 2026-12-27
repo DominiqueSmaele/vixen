@@ -218,11 +218,9 @@ impl AgentManager {
             // A worktree off its branch isn't a conflict to resolve: that's said as it is.
             git::check_worktree(&worktree, &branch)?;
             if !existing {
-                // What was pushed of this branch, whose commits the rebase makes again as new ones. Commits
-                // someone else pushed aren't on it, and are never replaced.
-                let on_branch = |tip: &String| git::run(&worktree, &["merge-base", "--is-ancestor", tip, "HEAD"]).is_ok();
-                let pushed = git::remote_tip(&worktree, &branch).filter(on_branch);
-                let rebased = git::rebase_onto(&worktree, &branch, &base).map(|commit| (commit, pushed.filter(|tip| !on_branch(tip))));
+                // What was pushed of this branch, whose commits the rebase makes again as new ones.
+                let pushed = git::pushed_work(&worktree, &branch);
+                let rebased = git::rebase_onto(&worktree, &branch, &base).map(|commit| (commit, git::left_behind(&worktree, pushed)));
                 return Ok((base, rebased));
             }
             // Others may have its commits, so it isn't rebased; a merge could mix with work that isn't committed.
@@ -241,10 +239,7 @@ impl AgentManager {
         let text = if existing { format!("Merged the latest {base} into this branch.") } else { format!("Updated from {base}: this work now sits on top of its latest commit.") };
         let index = self.update(id, |saved| {
             saved.agent.base_commit = new_base;
-            // The oldest is what origin still has, if it was rewritten twice before a push.
-            if saved.agent.restack.replaces.is_none() {
-                saved.agent.restack.replaces = replaced;
-            }
+            saved.agent.restack.replaced(replaced);
             saved.agent.behind = 0;
             saved.agent.base_files.clear();
             // The check passed without what came from the base branch.

@@ -291,11 +291,28 @@ pub fn parse(text: &str) -> Vec<(String, String)> {
             }
             let line = line.strip_prefix("export ").unwrap_or(line);
             let (key, value) = line.split_once('=')?;
-            let value = value.trim();
-            let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\''))).unwrap_or(value);
-            Some((key.trim().to_string(), value.to_string()))
+            Some((key.trim().to_string(), read_value(value).to_string()))
         })
         .collect()
+}
+
+/// A value of a `.env` as apps read it: without its quotes, or the comment after it.
+fn read_value(written: &str) -> &str {
+    let value = written.trim();
+    for quote in ['"', '\''] {
+        let Some(rest) = value.strip_prefix(quote) else { continue };
+        let mut escaped = false;
+        let end = rest.find(|c| {
+            let ends = c == quote && !escaped;
+            escaped = c == '\\' && quote == '"' && !escaped;
+            ends
+        });
+        // One that goes on over more lines is left as it is.
+        return end.filter(|end| matches!(rest[end + 1..].trim_start().chars().next(), None | Some('#'))).map_or(value, |end| &rest[..end]);
+    }
+    // Unquoted, a `#` starts a comment only after a space: `pass#word` is a value.
+    let comment = written.char_indices().find(|(at, c)| *c == '#' && written[..*at].ends_with(char::is_whitespace)).map(|(at, _)| at);
+    written[..comment.unwrap_or(written.len())].trim()
 }
 
 /// The `.env` with `changes` made: lines already there change in place, others go at the end.
@@ -305,11 +322,14 @@ pub fn apply(text: &str, changes: &[(String, String)]) -> String {
         .lines()
         .map(|line| {
             let trimmed = line.trim_start();
-            let key = trimmed.strip_prefix("export ").unwrap_or(trimmed).split_once('=').map(|(key, _)| key.trim());
+            let (key, value) = trimmed.strip_prefix("export ").unwrap_or(trimmed).split_once('=').map(|(key, value)| (key.trim(), value)).unzip();
             match key.and_then(|key| changes.iter().position(|(k, _)| k == key)) {
                 Some(index) if !trimmed.starts_with('#') => {
                     done[index] = true;
-                    format!("{}={}", changes[index].0, quote(&changes[index].1))
+                    let (key, new) = &changes[index];
+                    // Single quotes keep apps from reading a `$` in it as another value.
+                    let literal = value.is_some_and(|value| value.trim_start().starts_with('\'')) && new.contains('$') && !new.contains('\'');
+                    if literal { format!("{key}='{new}'") } else { format!("{key}={}", quote(new)) }
                 }
                 _ => line.to_string(),
             }
@@ -507,6 +527,24 @@ mod tests {
         assert_ne!(first, second);
         assert!(first.len() <= 63 && second.len() <= 63);
         assert_eq!(database_name("shop", "fix_login"), "shop_fix_login");
+    }
+
+    #[test]
+    fn a_comment_after_a_value_isnt_part_of_it() {
+        let env = "A=127.0.0.1 # local\nB=\"a # b\" # c\nC='x' #y\nD=pass#word\nE= # nothing\nF=\"say \\\"hi\\\"\"\nG=\"open\nH='it' is\n";
+        let values: Vec<_> = parse(env).into_iter().map(|(_, value)| value).collect();
+        assert_eq!(values, ["127.0.0.1", "a # b", "x", "pass#word", "", "say \\\"hi\\\"", "\"open", "'it' is"]);
+
+        let env = LARAVEL.replace("DB_HOST=127.0.0.1", "DB_HOST=127.0.0.1 # this Mac");
+        assert_ne!(env, LARAVEL);
+        assert_eq!(plan(&inputs(&env)).database.unwrap().name, "shop_fix_login", "it still gets its own database");
+    }
+
+    #[test]
+    fn a_value_in_single_quotes_keeps_them_when_it_has_a_dollar_sign() {
+        let changes = [("URL".to_string(), "postgres://me:pa$word@localhost/new".to_string())];
+        assert_eq!(apply("URL='postgres://me:pa$word@localhost/old'\n", &changes), "URL='postgres://me:pa$word@localhost/new'\n");
+        assert_eq!(apply("URL=postgres://me:pa$word@localhost/old\n", &changes), "URL=\"postgres://me:pa$word@localhost/new\"\n", "where apps fill it in, they still do");
     }
 
     #[test]

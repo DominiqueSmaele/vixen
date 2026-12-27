@@ -924,6 +924,143 @@ pub(super) fn plain_git(command: &str) -> Option<String> {
     (program == "git" || program.ends_with("/git")).then(|| format!("git {}", words[after_git_options(&words, at + 1)..].join(" ")).trim_end().to_string())
 }
 
+/// The simple commands `command` runs, also those behind a shell's keyword (`then git push`), another
+/// program (`timeout 60 git push`), in a command swapped in or in a script handed to a shell: what
+/// a project's rules never allow is looked for among them.
+pub(super) fn commands_within(command: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    gather_commands(command, MAX_SCRIPTS, &mut found);
+    found
+}
+
+/// How deep `commands_within` reads scripts inside scripts.
+const MAX_SCRIPTS: usize = 4;
+
+fn gather_commands(command: &str, deeper: usize, found: &mut Vec<String>) {
+    let mut scripts = wrapped_scripts(command).unwrap_or_default();
+    // Split without regard for quotes too: text such as a here-document's can hold an odd one.
+    let bluntly = command.split(['\n', ';', '|', '&']).map(str::to_string);
+    for part in simple_commands(command).into_iter().chain(bluntly) {
+        let words: Vec<String> = shell_words(&part).into_iter().map(|word| word.text).collect();
+        let run = &words[after_wrappers(&words).min(words.len())..];
+        // Quoted again, so a folder with a space in its name stays one word.
+        let quoted = || run.iter().map(|word| if word.contains(char::is_whitespace) { format!("'{word}'") } else { word.clone() }).collect::<Vec<_>>().join(" ");
+        match run.first().map(String::as_str) {
+            Some("eval") => scripts.push(run[1..].join(" ")),
+            Some(_) => found.push(quoted()),
+            None => {}
+        }
+    }
+    if deeper > 0 {
+        for script in &scripts {
+            gather_commands(script, deeper - 1, found);
+        }
+    }
+}
+
+/// `command` cut where the shell starts another one: at its separators, parentheses and commands
+/// swapped in, but not inside quoted text or comments.
+fn simple_commands(command: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut quote = None;
+    // The quotes around each command swapped in, to go on in once it ends.
+    let mut around = Vec::new();
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        let ends = match (quote, c) {
+            (Some('\''), _) => {
+                quote = quote.filter(|_| c != '\'');
+                false
+            }
+            (_, '\\') => {
+                parts.last_mut().expect("starts with one").push(c);
+                parts.last_mut().expect("starts with one").extend(chars.next());
+                continue;
+            }
+            (_, '`') => true,
+            (_, '$') if chars.peek() == Some(&'(') => {
+                chars.next();
+                around.push(quote.take());
+                true
+            }
+            (Some(_), _) => {
+                quote = quote.filter(|open| c != *open);
+                false
+            }
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                false
+            }
+            (None, '#') if parts.last().is_none_or(|part| part.is_empty() || part.ends_with(char::is_whitespace)) => {
+                while chars.next_if(|next| *next != '\n').is_some() {}
+                true
+            }
+            (None, ')') => {
+                quote = around.pop().flatten();
+                true
+            }
+            (None, _) => matches!(c, '\n' | ';' | '|' | '&' | '('),
+        };
+        if ends {
+            parts.push(String::new());
+        } else {
+            parts.last_mut().expect("starts with one").push(c);
+        }
+    }
+    parts
+}
+
+/// Programs that run the command given to them: their options that take a value, and how many
+/// words of their own come before it.
+const WRAPPERS: &[(&str, &[&str], usize)] = &[
+    ("env", &["-u", "-C", "--unset", "--chdir"], 0),
+    ("sudo", &["-u", "-g", "-h", "-p", "-C", "-T", "-U", "-D", "-R"], 0),
+    ("doas", &["-u", "-C"], 0),
+    ("timeout", &["-k", "-s", "--kill-after", "--signal"], 1),
+    ("gtimeout", &["-k", "-s", "--kill-after", "--signal"], 1),
+    ("nice", &["-n"], 0),
+    ("xargs", &["-n", "-P", "-I", "-L", "-s", "-E", "-J", "-R", "-d"], 0),
+    ("stdbuf", &["-i", "-o", "-e"], 0),
+    ("caffeinate", &["-t", "-w"], 0),
+    ("watch", &["-n", "--interval"], 0),
+    ("exec", &["-a"], 0),
+    ("time", &[], 0),
+    ("nohup", &[], 0),
+    ("setsid", &[], 0),
+    ("command", &[], 0),
+    ("builtin", &[], 0),
+];
+
+/// Where the program a simple command really runs is among `words`: after the shell's keywords,
+/// what's set before it, and `WRAPPERS`.
+fn after_wrappers(words: &[String]) -> usize {
+    let mut at = 0;
+    while let Some(word) = words.get(at) {
+        let program = word.rsplit('/').next().unwrap_or(word);
+        if matches!(word.as_str(), "if" | "then" | "do" | "else" | "elif" | "while" | "until" | "!" | "{") || (word.contains('=') && !word.starts_with('-')) {
+            at += 1;
+        } else if let Some((_, with_value, own)) = WRAPPERS.iter().find(|(name, ..)| *name == program) {
+            at += 1;
+            while let Some(option) = words.get(at).filter(|word| word.starts_with('-')) {
+                at += if with_value.contains(&option.as_str()) { 2 } else { 1 };
+            }
+            at += own;
+        } else {
+            break;
+        }
+    }
+    at
+}
+
+/// The script of a command that only hands one to a shell, as Codex names its commands
+/// (`/bin/zsh -lc 'ls'`): what is run, and judged.
+pub fn script_of(command: &str) -> Option<String> {
+    let words = shell_words(command);
+    let [shell, option, script] = words.as_slice() else { return None };
+    let is_shell = matches!(shell.text.rsplit('/').next(), Some("sh" | "bash" | "zsh"));
+    (is_shell && matches!(option.text.as_str(), "-c" | "-lc") && script.quoted && !script.dynamic).then(|| script.text.clone())
+}
+
 /// Where git's subcommand is among `words`, from `at` on: after options such as `-C folder`.
 fn after_git_options<S: AsRef<str>>(words: &[S], mut at: usize) -> usize {
     while let Some(word) = words.get(at).map(AsRef::as_ref).filter(|word| word.starts_with('-')) {
@@ -1208,7 +1345,7 @@ fn picture(root: &Path, path: &str, attachments: Option<&Path>) -> Outcome {
         let size = std::fs::metadata(&file).map_err(|e| format!("Couldn't read {path}: {e}"))?.len();
         if size > MAX_PICTURE_BYTES {
             return Err(format!(
-                "{path} is too big to show (about {} MB; the most is 5 MB). Make a smaller copy, for example with `sips -Z 1600 {path} --out /tmp/smaller.png`, and read that.",
+                "{path} is too big to show (about {} MB; the most is 5 MB). Make a smaller copy, for example with `sips -Z 1600 '{path}' --out smaller.png`, read that, then delete it.",
                 size.div_ceil(1024 * 1024)
             ));
         }
@@ -1389,6 +1526,12 @@ async fn grep(root: &Path, attachments: Option<&Path>, pattern: &str, path: Opti
         let full = resolve(root, path)?;
         let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
         let relative = full.strip_prefix(&root).map(|p| p.display().to_string()).unwrap_or_default();
+        // Git leaves out what it ignores, such as an installed package; asked for by name, it's searched.
+        let ignored = !relative.is_empty()
+            && tokio::process::Command::new("git").args(["check-ignore", "--quiet", "--", &relative]).current_dir(&root).status().await.is_ok_and(|status| status.success());
+        if ignored {
+            args.insert(1, "--no-exclude-standard".into());
+        }
         args.push(if relative.is_empty() { ".".into() } else { relative });
     }
     found_by_grep(root, pattern, &args).await
@@ -2340,6 +2483,21 @@ mod tests {
         for safe in [r#"git commit -m "Don't \"git push\" twice""#, r"echo 'a\' && ls", "ls # git push later", "echo a#b"] {
             assert!(!is_risky(safe), "{safe}");
         }
+    }
+
+    #[tokio::test]
+    async fn grep_finds_text_in_an_ignored_file_or_folder_only_when_its_named() {
+        let root = std::env::temp_dir().join(format!("vixen-grep-ignored-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("node_modules/a")).unwrap();
+        crate::agents::git::run(&root, &["init", "--quiet"]).unwrap();
+        std::fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(root.join("node_modules/a/package.json"), "needle\n").unwrap();
+        for path in ["node_modules/a/package.json", "node_modules/a", "node_modules"] {
+            assert!(grep(&root, None, "needle", Some(path)).await.unwrap().contains("package.json:1:needle"), "{path}");
+        }
+        assert!(grep(&root, None, "needle", None).await.unwrap().starts_with("No matches"));
+        assert!(grep(&root, None, "needle", Some(".")).await.unwrap().starts_with("No matches"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

@@ -492,12 +492,19 @@ impl AgentManager {
             let unknown = changes_unknown_files(tool_name, input);
             // A rule never lets a command out of the sandbox: only the user does (see `decide_in`).
             let ruled = ruling == Some(Ruling::Allow) && !engine::tools::leaves_sandbox(tool_name, input);
-            if !unknown && (ruled || self.decide_for_vixen_tools(id, tool_name, input) == Some(Decision::Allow)) {
+            if !unknown && (ruled || self.only_reads_in_codex(id, tool_name, input) || self.decide_for_vixen_tools(id, tool_name, input) == Some(Decision::Allow)) {
                 self.write(id, Input::Permission { request_id: request_id.clone(), allow: true, input: input.clone() });
                 return;
             }
         }
         self.record_event(id, event);
+    }
+
+    /// Whether this is a command of Codex's that plainly only reads. Codex asks about every command,
+    /// also `ls`, which would leave the user answering all day.
+    fn only_reads_in_codex(&self, id: &str, tool_name: &str, input: &serde_json::Value) -> bool {
+        // With a reason it asks for more than to run it, such as to leave its sandbox.
+        tool_name == "Bash" && input["reason"].is_null() && self.runs_in(id) == Ok(Runtime::Codex) && engine::tools::only_looks(input["command"].as_str().unwrap_or_default())
     }
 
     /// Keep up whether the agent is summarizing its conversation. Going on with its work or ending

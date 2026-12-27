@@ -241,7 +241,8 @@ pub fn save(schedules: &mut Vec<Schedule>, input: ScheduleInput) -> Result<Strin
         last_run: kept.as_ref().and_then(|old| old.last_run),
         last_error,
         // Moved to other times, the moment the last run stood for says nothing about the new ones.
-        last_slot: kept.as_ref().filter(|old| old.created_at == created_at).and_then(|old| old.last_slot),
+        // Only switched off and on, it was still run for that moment, also when that's yet to come.
+        last_slot: kept.as_ref().filter(|old| same_times(old)).and_then(|old| old.last_slot),
         last_skipped: kept.as_ref().and_then(|old| old.last_skipped.clone()),
         last_agent: kept.and_then(|old| old.last_agent),
     };
@@ -478,6 +479,33 @@ mod tests {
         assert_eq!(schedules[0].next_run(&at("2026-12-18T12:00")), None);
         save(&mut schedules, input(true)).unwrap();
         assert!(!schedules[0].is_due(&ZonedDateTime::now()), "today's 9:00 passed while it was off");
+    }
+
+    #[test]
+    fn a_schedule_that_ran_just_before_its_time_isnt_run_again_when_its_switched_off_and_on() {
+        let now = ZonedDateTime::now();
+        let soon = now.checked_add(10.minutes()).unwrap();
+        let time = soon.strftime("%H:%M").to_string();
+        let mut ran = schedule(Repeat::Daily, &time);
+        // The Mac woke just before it, and it ran for the moment that was near.
+        ran.last_run = Stamp::from_millis(now.timestamp().as_millisecond());
+        ran.last_slot = Stamp::from_millis(soon.timestamp().as_millisecond());
+        let mut schedules = vec![ran];
+        let input = |on: bool| ScheduleInput {
+            id: "s".into(),
+            name: "Nightly".into(),
+            project_id: "shop".into(),
+            prompt: "Update the dependencies".into(),
+            repeat: Repeat::Daily,
+            time: time.clone(),
+            weekday: 1,
+            on,
+            overlap: false,
+        };
+        save(&mut schedules, input(false)).unwrap();
+        save(&mut schedules, input(true)).unwrap();
+        assert!(!schedules[0].is_due(&soon), "it ran for this moment already");
+        assert!(schedules[0].is_due(&soon.checked_add(1.day()).unwrap()), "tomorrow's is a new one");
     }
 
     #[test]

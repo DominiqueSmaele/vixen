@@ -60,8 +60,9 @@ impl Rules {
         let parts: Vec<Value> = if name == "Bash" { command_parts(command).into_iter().map(|part| json!({ "command": part })).collect() } else { file_parts(input) };
         let matching = |rule: &String, part: &Value| parse(rule).is_ok_and(|rule| rule.matches(name, part, root));
         // What's never allowed is refused however it's written: `git -C . push` pushes as well.
-        let plain: Vec<Value> =
-            if name == "Bash" { command_parts(command).into_iter().filter_map(tools::plain_git).map(|part| json!({ "command": part })).collect() } else { Vec::new() };
+        // So does one behind `then`, `timeout 60` or `bash -c`.
+        let within = if name == "Bash" { tools::commands_within(command) } else { Vec::new() };
+        let plain: Vec<Value> = within.iter().filter_map(|part| tools::plain_git(part)).chain(within.iter().cloned()).map(|part| json!({ "command": part })).collect();
         let refuses = |rule: &String, part: &Value| matching(rule, part) || parse(rule).is_ok_and(|rule| rule.denies_too(name, part, root));
         if let Some(rule) = self.deny.iter().find(|rule| parts.iter().chain(&plain).any(|part| refuses(rule, part))) {
             return Some(Ruling::Deny(rule.clone()));
@@ -352,7 +353,27 @@ mod tests {
         for command in ["git -C . push", "git -c a=b --no-pager push origin", "GIT_TRACE=1 /usr/bin/git push", "npm test && git -C 'my folder' push"] {
             assert!(denies("Bash(git push:*)", "Bash", json!({ "command": command })), "{command}");
         }
-        for command in ["git -C . status", "git stash push", "echo git push"] {
+        for command in [
+            "if npm test; then git push; fi",
+            "for branch in a b; do git push origin $branch; done",
+            "timeout -k 5 60 git push",
+            "env -u HOME A=b nohup git push",
+            "bash -c \"git push\"",
+            "/bin/zsh -lc 'npm test && git -C . push'",
+            "(cd app && git push)",
+            "echo \"$(git push)\"",
+            "echo `git push`",
+            "eval 'git push'",
+            "echo main | xargs -n 1 git push origin",
+            "! /usr/bin/git push",
+            "{ git push; }",
+            "cat <<EOF\ndon't\nEOF\nthen git push",
+        ] {
+            assert!(denies("Bash(git push:*)", "Bash", json!({ "command": command })), "{command}");
+        }
+        for command in
+            ["git -C . status", "git stash push", "echo git push", "git commit -m 'Explain (git push) here'", "echo 'if so, then git push' # git push", "timeout 60 git status"]
+        {
             assert!(!denies("Bash(git push:*)", "Bash", json!({ "command": command })), "{command}");
         }
         let allowed = rules(&["Bash(git push:*)", "Edit(src/**)"], &[]);

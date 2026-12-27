@@ -723,6 +723,9 @@ impl Engine {
                 }
                 Err(Failure::NoTools) => return Some(Err("This model can't use tools, which an agent needs. Pick another model.".into())),
                 Err(Failure::Overflow) if compacted => {
+                    if self.drop_too_long() {
+                        return Some(Err(TOO_LONG.into()));
+                    }
                     return Some(Err("The conversation is too long for this model, even summarized. Start a new agent, or pick a model with a larger context window.".into()));
                 }
                 Err(Failure::Overflow) => {
@@ -836,24 +839,35 @@ impl Engine {
     async fn make_room(&mut self) -> Result<(), String> {
         let sent = |item: &Item| matches!(item, Item::User { .. } | Item::Image { .. });
         let answered = self.history.iter().rposition(|item| !sent(item)).map_or(0, |last| last + 1);
-        let unanswered = &self.history[answered..];
+        // A summary made just before isn't one of them.
+        let summarized = usize::from(self.history.first().is_some_and(is_summary));
+        let unanswered = &self.history[answered.max(summarized)..];
         // Only the screenshots of the last tools: the summary says what came of those.
         if !unanswered.iter().any(|item| matches!(item, Item::User { .. })) {
             return self.compact("", self.history.len()).await;
         }
         if answered == 0 {
-            let whole = |item: &Item| matches!(item, Item::User { text } if text.chars().count() <= SUMMARY_MESSAGE_CHARS);
-            if unanswered.iter().all(whole) {
-                return self.compact("", self.history.len()).await;
+            if self.drop_too_long() {
+                return Err(TOO_LONG.into());
             }
-            // Left out of the conversation, or every message after it would fail as this one did.
-            self.history.clear();
-            self.save();
-            return Err(
-                "Your message is too long for this model, so it wasn't sent. Shorten it, attach the long part as a file, or pick a model with a larger context window.".into()
-            );
+            return self.compact("", self.history.len()).await;
         }
         self.compact("", answered).await
+    }
+
+    /// Leave the messages the model hasn't answered out of the conversation when one is too long to
+    /// summarize whole, or an image: every message after it would fail as it did. What came before
+    /// stays, a summary too. False when they're all short.
+    fn drop_too_long(&mut self) -> bool {
+        let sent = |item: &Item| matches!(item, Item::User { .. } | Item::Image { .. }) && !is_summary(item);
+        let answered = self.history.iter().rposition(|item| !sent(item)).map_or(0, |last| last + 1);
+        let short = |item: &Item| matches!(item, Item::User { text } if text.chars().count() <= SUMMARY_MESSAGE_CHARS);
+        if self.history[answered..].iter().all(short) {
+            return false;
+        }
+        self.history.truncate(answered);
+        self.save();
+        true
     }
 
     /// Replace the first `upto` items of the conversation with a summary the model writes of them. Until the summary is
@@ -1210,6 +1224,14 @@ Write it as notes to yourself. Don't call any tools.";
 const SUMMARY_HEADER: &str =
     "This conversation was summarized because it grew too long for the model. Continue the work from this summary; re-read files when you need their exact contents.";
 
+/// Whether `item` is what stands in for a conversation that was summarized.
+fn is_summary(item: &Item) -> bool {
+    matches!(item, Item::User { text } if text.starts_with(SUMMARY_HEADER))
+}
+
+/// What the user hears about a message no summary makes room for.
+const TOO_LONG: &str = "Your message is too long for this model, so it wasn't sent. Shorten it, attach the long part as a file, or pick a model with a larger context window.";
+
 /// How much of each of the user's messages the model reads to summarize a conversation.
 const SUMMARY_MESSAGE_CHARS: usize = 8_000;
 
@@ -1220,6 +1242,8 @@ fn condense(history: &[Item]) -> String {
     let parts: Vec<String> = history
         .iter()
         .map(|item| match item {
+            // An earlier summary whole: what it says last is what's left to do.
+            Item::User { text } if is_summary(item) => format!("{text}\n"),
             Item::User { text } => format!("USER:\n{}\n", clip(text, SUMMARY_MESSAGE_CHARS)),
             Item::Image { .. } => "USER: (attached an image)\n".to_string(),
             Item::Assistant { text, calls, .. } => {
@@ -1584,5 +1608,12 @@ mod tests {
         assert_eq!(backoff(3, None), Duration::from_secs(16));
         assert_eq!(backoff(1, Some(7)), Duration::from_secs(7));
         assert_eq!(backoff(1, Some(900)), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn an_earlier_summary_is_summarized_whole() {
+        let summary = Item::User { text: format!("{SUMMARY_HEADER}\n\n{}What is left to do: ship it.", "Done so far. ".repeat(1_000)) };
+        assert!(condense(&[summary]).contains("ship it."));
+        assert!(!condense(&[Item::User { text: format!("{}the end", "x".repeat(SUMMARY_MESSAGE_CHARS)) }]).contains("the end"), "the user's own long messages are still cut");
     }
 }

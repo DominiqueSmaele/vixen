@@ -54,7 +54,10 @@ pub async fn answer(hub: &Hub, request: &Request) -> Option<Response> {
             let found: Vec<WebhookSummary> = webhooks.store.list().into_iter().filter(|webhook| filter.matches(webhook)).take(limit).collect();
             Response::json(200, &json!(found))
         }
-        ("DELETE", "") => Response::json(200, &json!({ "deleted": webhooks.store.delete_where(|webhook| filter.matches(webhook)) })),
+        ("DELETE", "") => match request.check_filters(&["project", "target", "path"]) {
+            Ok(()) => Response::json(200, &json!({ "deleted": webhooks.store.delete_where(|webhook| filter.matches(webhook)) })),
+            Err(refused) => refused,
+        },
         ("GET", "latest") => match webhooks.store.list().into_iter().find(|webhook| filter.matches(webhook)) {
             Some(webhook) => read(webhooks, &webhook.id),
             None => not_found("No caught webhook matches."),

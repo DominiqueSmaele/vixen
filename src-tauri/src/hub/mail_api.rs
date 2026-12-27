@@ -54,6 +54,9 @@ pub async fn answer(hub: &Hub, request: &Request) -> Option<Response> {
             Response::json(200, &json!(found))
         }
         ("DELETE", "") => {
+            if let Err(refused) = request.check_filters(&["to", "subject", "user", "inbox"]) {
+                return Some(refused);
+            }
             let doomed: Vec<String> = hub.mail.list().into_iter().filter(|mail| filter.matches(mail)).map(|mail| mail.id).collect();
             for id in &doomed {
                 hub.mail.delete(id);

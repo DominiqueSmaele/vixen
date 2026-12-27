@@ -16,6 +16,7 @@ mod cli_agents;
 mod cli_updates;
 mod commands;
 mod continue_all;
+mod dev_servers;
 mod edit_file;
 mod engine_replies;
 mod finish;
@@ -28,6 +29,7 @@ mod pull_request_follow;
 mod pull_request_status;
 mod races;
 mod redo;
+mod rewritten;
 mod side;
 mod title;
 mod total_limit;
@@ -565,6 +567,46 @@ async fn a_folder_without_git_becomes_a_project_with_its_files_in_the_first_comm
     let again = fixture.manager.create_project(&folder).unwrap();
     assert_eq!(again.id, project.id, "an existing repository is only added");
     assert_eq!(git::run(&folder, &["rev-list", "--count", "HEAD"]).unwrap().trim(), "1", "and gets no second first commit");
+}
+
+/// A repository whose first commit never came, as when the disk was full or Vixen was ended.
+fn repository_without_a_commit(folder: &Path) {
+    std::fs::create_dir_all(folder).unwrap();
+    git::run(folder, &["init", "--quiet", "--initial-branch=main"]).unwrap();
+}
+
+#[tokio::test]
+async fn a_new_project_whose_first_commit_failed_gets_it_the_next_time() {
+    let fixture = Fixture::new("project-halfway");
+    let folder = fixture.test.root.join("code").join("halfway");
+    repository_without_a_commit(&folder);
+    std::fs::write(folder.join("notes.txt"), "mine").unwrap();
+    fixture.manager.create_project(&folder).unwrap();
+    assert_eq!(git::run(&folder, &["show", "HEAD:notes.txt"]).unwrap(), "mine");
+}
+
+#[tokio::test]
+async fn chats_without_a_project_get_the_first_commit_that_failed_before_without_the_users_signing_key() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("scratch-halfway");
+    let folder = fixture.test.root.join("data").join("scratch");
+    repository_without_a_commit(&folder);
+    // As the user's own git settings could have it: a key that can't sign, and hooks that refuse.
+    git::run(&folder, &["config", "commit.gpgsign", "true"]).unwrap();
+    git::run(&folder, &["config", "gpg.program", "/usr/bin/false"]).unwrap();
+    let hook = folder.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let created = fixture.manager.create(SCRATCH_ID, "What's a good name for a cat?").unwrap();
+    fixture.wait_for(&created.agent.id, AgentStatus::Idle).await;
+    // And once more when the repository lost its commit after it was saved.
+    fixture.manager.stop_all();
+    std::fs::remove_dir_all(&folder).unwrap();
+    repository_without_a_commit(&folder);
+    fixture.manager.scratch_project().unwrap();
+    assert!(git::run(&folder, &["rev-parse", "--verify", "HEAD"]).is_ok());
 }
 
 #[tokio::test]
@@ -9328,6 +9370,33 @@ async fn an_engine_agent_kept_planning_hears_what_to_change_and_hands_over_a_new
     let view = fixture.wait_for(&id, AgentStatus::Idle).await;
     assert_eq!(view.agent.permission_mode, None, "the Settings page's Auto");
     assert!(api.request(2).to_string().contains("approved your plan"), "{}", api.request(2));
+}
+
+#[tokio::test]
+async fn a_plan_answered_after_the_engine_was_stopped_reaches_it_in_a_new_turn() {
+    for approve in [true, false] {
+        let api = MockApi::start(vec![(200, tool_reply("", "ExitPlanMode", json!({ "plan": "1. Write made.txt" }))), (200, text_reply("Done."))]).await;
+        let fixture = Fixture::new(&format!("plan-engine-stopped-{approve}"));
+        fixture.manager.set_options(api.options());
+        let picks = Picks { choice: Some(on_test("gpt-test")), ..planning() };
+        let id = fixture.manager.create_picked(&fixture.project.id, "Make a file", picks).unwrap().agent.id;
+        fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+        let (request, _) = pending_plan(&fixture, &id).unwrap();
+        fixture.manager.stop(&id).unwrap();
+        fixture.wait_until(|| kinds(&fixture.manager.transcript(&id).unwrap()).contains(&"turn_ended")).await;
+
+        if approve {
+            fixture.manager.approve_plan(&id, &request, "acceptEdits", None).unwrap();
+        } else {
+            fixture.manager.revise_plan(&id, &request, "Use a table.").unwrap();
+        }
+        fixture.wait_until(|| api.count() == 2).await;
+        fixture.wait_for(&id, AgentStatus::Idle).await;
+        let asked = api.request(1);
+        assert!(asked["messages"].to_string().contains(if approve { "The user approved your plan" } else { "Use a table." }), "{asked}");
+        let offered = asked["tools"].to_string();
+        assert_eq!(offered.contains(r#""Write""#), approve, "an approved plan is carried out in the mode picked: {offered}");
+    }
 }
 
 /// Where the user's messages are in an agent's conversation.

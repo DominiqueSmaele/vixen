@@ -7,9 +7,9 @@
 //! something with a request of its own, which becomes Vixen's permission card.
 //!
 //! Vixen's permission modes reach Codex like this. Codex's approval policy is always
-//! `untrusted`, so it asks about everything but the commands it knows only read; Vixen then
-//! answers by the agent's mode and the project's rules (`answer_while_looking`), so Never
-//! allow rules hold in every mode:
+//! `untrusted`, so it asks about everything; Vixen then answers by the agent's mode and the
+//! project's rules (`answer_while_looking`), so Never allow rules hold in every mode, and lets
+//! commands that plainly only read run (`only_reads_in_codex`):
 //! - Auto: edits run, commands run unless they look risky. Sandbox: `workspace-write`, which
 //!   writes only to the worktree and the repository's git folder, with the network on.
 //! - Accept edits: edits run, commands ask the user. Same sandbox.
@@ -22,12 +22,12 @@ use super::cli::{self, CODEX, Launching, McpAccess, Protocol, Reply, Setup};
 use super::cli_updates::Lease;
 use super::stream::{Context, Event, Tokens, Usage, Window, truncate};
 use super::{AgentManager, Runtime};
-use crate::engine::{Input, Message};
+use crate::engine::{Input, Message, tools};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// Codex asks Vixen about everything but what it knows only reads; Vixen decides the rest.
+/// Codex asks Vixen about everything; older versions leave out what they know only reads.
 const APPROVAL_POLICY: &str = "untrusted";
 /// The variable Codex reads the agent's token for Vixen's hub from. Its name has TOKEN in it,
 /// so Codex keeps it out of the commands it runs.
@@ -101,10 +101,12 @@ pub(super) struct Codex {
     compact: bool,
     /// Requests for permission waiting on Vixen or the user, by Vixen's request id.
     approvals: HashMap<String, Approval>,
+    /// Those a subagent's thread asked, by the same id: Codex still waits for them once the turn ends.
+    from_subagents: HashSet<String>,
     /// Tool calls by item id, as shown: the name and input their approvals are asked by.
     calls: HashMap<String, (String, Value)>,
-    /// The thread's token count Codex last reported, so each turn adds only its own.
-    counted: Option<Tokens>,
+    /// The token count Codex last reported for each thread, subagents' too, so each turn adds only its own.
+    counted: HashMap<String, Tokens>,
     turn_tokens: Tokens,
     /// The turn's last message, its summary.
     last_text: String,
@@ -124,8 +126,9 @@ impl Codex {
             waiting: Vec::new(),
             compact: false,
             approvals: HashMap::new(),
+            from_subagents: HashSet::new(),
             calls: HashMap::new(),
-            counted: None,
+            counted: HashMap::new(),
             turn_tokens: Tokens::default(),
             last_text: String::new(),
             told_error: false,
@@ -292,7 +295,10 @@ impl Codex {
             "item/commandExecution/requestApproval" => {
                 let mut input = item.map(|(_, input)| input).unwrap_or_else(|| json!({}));
                 if let Some(command) = params["command"].as_str() {
-                    input["command"] = json!(command);
+                    input["command"] = json!(tools::script_of(command).unwrap_or_else(|| command.to_string()));
+                }
+                if ["additionalPermissions", "networkApprovalContext"].iter().any(|more| !params[more].is_null()) {
+                    input["reason"] = json!("It asks for more access than its sandbox gives.");
                 }
                 if let Some(reason) = params["reason"].as_str() {
                     input["reason"] = json!(reason);
@@ -321,11 +327,15 @@ impl Codex {
             _ => return Reply::send(cli::not_handled(id, method)),
         };
         self.approvals.insert(request_id.clone(), approval);
+        if self.is_subagents(params) {
+            self.from_subagents.insert(request_id.clone());
+        }
         Reply::events(vec![Event::PermissionRequest { request_id, tool_name, input }])
     }
 
     /// The answer to a permission request, allowed or not.
     fn decide(&mut self, request_id: &str, allow: bool) -> Vec<Value> {
+        self.from_subagents.remove(request_id);
         let Some(approval) = self.approvals.remove(request_id) else { return Vec::new() };
         let (id, result) = match approval {
             Approval::Decision(id) => (id, json!({ "decision": if allow { "accept" } else { "decline" } })),
@@ -344,7 +354,28 @@ impl Codex {
         vec![json!({ "jsonrpc": "2.0", "id": id, "result": result })]
     }
 
+    /// Whether `params` are about the thread of a subagent Codex started, not the agent's own.
+    fn is_subagents(&self, params: &Value) -> bool {
+        self.opened && params["threadId"].as_str().is_some_and(|thread| Some(thread) != self.thread.as_deref())
+    }
+
+    /// What Codex says of a subagent's thread. Its turns, words and errors aren't the agent's: only
+    /// what it used counts, and what it does is kept for when it asks permission.
+    fn heard_of_subagent(&mut self, method: &str, params: &Value) {
+        match method {
+            "item/started" => {
+                self.item_started(&params["item"]);
+            }
+            "thread/tokenUsage/updated" => self.count(params),
+            _ => {}
+        }
+    }
+
     fn notified(&mut self, method: &str, params: &Value) -> Reply {
+        if self.is_subagents(params) {
+            self.heard_of_subagent(method, params);
+            return Reply::default();
+        }
         match method {
             "turn/started" => {
                 self.name_turn(params["turn"]["id"].as_str());
@@ -362,7 +393,7 @@ impl Codex {
             "item/reasoning/summaryPartAdded" if params["summaryIndex"].as_u64().unwrap_or(0) > 0 => Reply::events(vec![Event::ThinkingDelta("\n\n".into())]),
             "item/completed" => Reply::events(self.item_completed(&params["item"])),
             "thread/tokenUsage/updated" => {
-                self.count(&params["tokenUsage"]);
+                self.count(params);
                 Reply::events(context(&params["tokenUsage"], self.setup.compact_at).into_iter().collect())
             }
             "account/rateLimits/updated" => Reply::events(plan_usage(&params["rateLimits"]).into_iter().collect()),
@@ -413,11 +444,12 @@ impl Codex {
 
     /// Add what the latest requests used to the turn's count. Codex reports the thread's
     /// totals; the first report after a resume counts only its own request.
-    fn count(&mut self, usage: &Value) {
+    fn count(&mut self, params: &Value) {
+        let usage = &params["tokenUsage"];
         let total = tokens(&usage["total"]);
-        let before = self.counted.unwrap_or_else(|| minus(total, tokens(&usage["last"])));
+        let thread = params["threadId"].as_str().unwrap_or_default().to_string();
+        let before = self.counted.insert(thread, total).unwrap_or_else(|| minus(total, tokens(&usage["last"])));
         self.turn_tokens += minus(total, before);
-        self.counted = Some(total);
     }
 
     fn turn_completed(&mut self, turn: &Value) -> Reply {
@@ -433,18 +465,15 @@ impl Codex {
         let (tokens, summary) = (std::mem::take(&mut self.turn_tokens), std::mem::take(&mut self.last_text));
         self.turn = Turn::Free;
         self.told_error = false;
-        // Codex drops what the turn asked once it ends, as when it's interrupted.
+        // Codex drops what the turn asked once it ends, as when it's interrupted. Not what a subagent
+        // asked, which can't be answered any more either: that's refused, or it would wait for ever.
+        let mut send: Vec<Value> = std::mem::take(&mut self.from_subagents).iter().flat_map(|asked| self.decide(asked, false)).collect();
         self.approvals.clear();
         // Messages sent during the turn start the next one.
-        let send = self.start_turn();
-        events.push(Event::TurnEnded {
-            is_error: status != "completed",
-            cost_usd: 0.0,
-            tokens,
-            duration_ms: turn["durationMs"].as_u64().unwrap_or(0),
-            summary,
-            goes_on: !send.is_empty(),
-        });
+        let next = self.start_turn();
+        let goes_on = !next.is_empty();
+        send.extend(next);
+        events.push(Event::TurnEnded { is_error: status != "completed", cost_usd: 0.0, tokens, duration_ms: turn["durationMs"].as_u64().unwrap_or(0), summary, goes_on });
         Reply { send, events, ..Reply::default() }
     }
 }
@@ -539,7 +568,10 @@ fn tool_name(server: &str, tool: &str) -> String {
 /// summaries, rules and permission modes apply), and its input. None for other items.
 fn tool_call(item: &Value) -> Option<(String, Value)> {
     match item["type"].as_str()? {
-        "commandExecution" => Some(("Bash".into(), json!({ "command": item["command"].as_str().unwrap_or_default() }))),
+        "commandExecution" => {
+            let command = item["command"].as_str().unwrap_or_default();
+            Some(("Bash".into(), json!({ "command": tools::script_of(command).unwrap_or_else(|| command.to_string()) })))
+        }
         "fileChange" => {
             let changes = item["changes"].as_array().cloned().unwrap_or_default();
             // Every file it touches, where one moves to too: the rules and the worktree check judge them all.
@@ -831,8 +863,8 @@ mod tests {
     fn a_turn_counts_only_its_own_tokens_after_a_resume() {
         let mut codex = ready(setup());
         // The thread used 10,000 tokens before; the first report adds only the latest request.
-        codex.count(&json!({ "total": { "inputTokens": 10_000, "outputTokens": 900 }, "last": { "inputTokens": 1000, "outputTokens": 100 } }));
-        codex.count(&json!({ "total": { "inputTokens": 12_000, "outputTokens": 1000 }, "last": { "inputTokens": 2000, "outputTokens": 100 } }));
+        codex.count(&json!({ "tokenUsage": { "total": { "inputTokens": 10_000, "outputTokens": 900 }, "last": { "inputTokens": 1000, "outputTokens": 100 } } }));
+        codex.count(&json!({ "tokenUsage": { "total": { "inputTokens": 12_000, "outputTokens": 1000 }, "last": { "inputTokens": 2000, "outputTokens": 100 } } }));
         assert_eq!(codex.turn_tokens, Tokens { input: 3000, cache_read: 0, cache_write: 0, output: 200 });
     }
 
@@ -922,6 +954,34 @@ mod tests {
         assert_eq!(codex.read(&line(COMMAND_APPROVAL)).events.len(), 1);
         codex.read(&line(r#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u1","items":[],"status":"interrupted","error":null,"durationMs":5}}}"#));
         assert!(codex.input(Input::Permission { request_id: "0".into(), allow: true, input: json!({}) }).send.is_empty(), "Codex no longer waits for it");
+    }
+
+    #[test]
+    fn a_subagents_turn_isnt_the_agents_own() {
+        let mut codex = ready(setup());
+        codex.input(Input::User("Go".to_string().into()));
+        codex.read(&line(r#"{"method":"turn/started","params":{"threadId":"t1","turn":{"id":"u1"}}}"#));
+        let of_child = |text: &str| line(&text.replace(r#""threadId":"t1""#, r#""threadId":"t2""#).replace("call_1", "call_9"));
+        for quiet in [r#"{"method":"turn/started","params":{"threadId":"t1","turn":{"id":"u9"}}}"#, COMMAND_STARTED, MESSAGE_DELTA, MESSAGE_DONE, USAGE, TURN_DONE] {
+            assert_eq!(codex.read(&of_child(quiet)), Reply::default(), "{quiet}");
+        }
+        assert_eq!(codex.input(Input::Interrupt).send[0]["params"], json!({ "threadId": "t1", "turnId": "u1" }), "stopping stops the agent's turn");
+
+        // What it asks permission for, the user still decides; once the turn is over nobody can.
+        let asked = codex.read(&of_child(COMMAND_APPROVAL)).events;
+        assert!(matches!(&asked[..], [Event::PermissionRequest { input, .. }] if input["command"] == "npm test"), "{asked:?}");
+        let ended = codex.read(&line(TURN_DONE));
+        assert_eq!(ended.send, [json!({ "jsonrpc": "2.0", "id": 0, "result": { "decision": "decline" } })]);
+        assert!(matches!(ended.events.last(), Some(Event::TurnEnded { goes_on: false, tokens, .. }) if tokens.output == 100), "what it used counts: {:?}", ended.events);
+    }
+
+    #[test]
+    fn a_command_is_shown_and_judged_without_the_shell_codex_runs_it_in() {
+        let mut codex = ready(setup());
+        codex.input(Input::User("Go".to_string().into()));
+        let wrapped = COMMAND_APPROVAL.replace("npm test", "/bin/zsh -lc 'git status'");
+        let asked = codex.read(&line(&wrapped)).events;
+        assert!(matches!(&asked[..], [Event::PermissionRequest { input, .. }] if input["command"] == "git status" && input["reason"].is_null()), "{asked:?}");
     }
 
     #[test]

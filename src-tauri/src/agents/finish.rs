@@ -208,7 +208,8 @@ impl AgentManager {
             self.ended(agent, true);
         } else {
             // Squashed or rebased: the tasks built on it drop its own commits.
-            self.ended_as(agent, &Left::Squashed { onto: format!("origin/{}", agent.base_branch) });
+            let onto = self.project(&agent.project_id).map_or_else(|_| format!("origin/{}", agent.base_branch), |project| git::copy_on_remote(&project.path, &agent.base_branch));
+            self.ended_as(agent, &Left::Squashed { onto });
         }
         self.followers_go(&agent.id);
     }

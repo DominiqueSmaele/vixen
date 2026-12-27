@@ -13,22 +13,23 @@ echo "args $*" >> "$log"
 echo "token ${VIXEN_MCP_TOKEN-unset}" >> "$log"
 echo "cwd $PWD" >> "$log"
 turns=0
+thread=thread-1
 finish() {
   printf '%s\n' '{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":'$((turns * 10))',"windowDurationMins":300,"resetsAt":4102444800},"secondary":null}}}'
-  printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"thread-1","turnId":"'$turn'","itemId":"msg-'$turns'","delta":"'"$1"'"}}'
-  printf '%s\n' '{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg-'$turns'","text":"'"$1"'"},"threadId":"thread-1","turnId":"'$turn'"}}'
-  printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"threadId":"thread-1","turnId":"'$turn'","tokenUsage":{"total":{"inputTokens":'$((turns * 1000))',"cachedInputTokens":0,"cacheWriteInputTokens":0,"outputTokens":'$((turns * 10))'},"last":{"inputTokens":1000,"cachedInputTokens":0,"cacheWriteInputTokens":0,"outputTokens":10}}}}'
-  printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"'$turn'","items":[],"status":"completed","error":null,"durationMs":7}}}'
+  printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"'$thread'","turnId":"'$turn'","itemId":"msg-'$turns'","delta":"'"$1"'"}}'
+  printf '%s\n' '{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg-'$turns'","text":"'"$1"'"},"threadId":"'$thread'","turnId":"'$turn'"}}'
+  printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"threadId":"'$thread'","turnId":"'$turn'","tokenUsage":{"total":{"inputTokens":'$((turns * 1000))',"cachedInputTokens":0,"cacheWriteInputTokens":0,"outputTokens":'$((turns * 10))'},"last":{"inputTokens":1000,"cachedInputTokens":0,"cacheWriteInputTokens":0,"outputTokens":10}}}}'
+  printf '%s\n' '{"method":"turn/completed","params":{"threadId":"'$thread'","turn":{"id":"'$turn'","items":[],"status":"completed","error":null,"durationMs":7}}}'
 }
 command() {
-  printf '%s\n' '{"method":"item/'$1'","params":{"item":{"type":"commandExecution","id":"cmd-'$turns'","command":"'"$2"'","status":"'$3'","aggregatedOutput":"'"$4"'","exitCode":'$5'},"threadId":"thread-1","turnId":"'$turn'"}}'
+  printf '%s\n' '{"method":"item/'$1'","params":{"item":{"type":"commandExecution","id":"cmd-'$turns'","command":"'"$2"'","status":"'$3'","aggregatedOutput":"'"$4"'","exitCode":'$5'},"threadId":"'$thread'","turnId":"'$turn'"}}'
 }
 change() {
   printf '{"path":"%s","kind":{"type":"update","move_path":null},"diff":"+x"}' "$1"
 }
 patch() {
-  printf '%s\n' '{"method":"item/started","params":{"item":{"type":"fileChange","id":"patch-'$turns'","changes":['"$(change "$1")"','"$(change "$2")"'],"status":"inProgress"},"threadId":"thread-1","turnId":"'$turn'"}}'
-  printf '%s\n' '{"id":9,"method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"'$turn'","itemId":"patch-'$turns'"}}'
+  printf '%s\n' '{"method":"item/started","params":{"item":{"type":"fileChange","id":"patch-'$turns'","changes":['"$(change "$1")"','"$(change "$2")"'],"status":"inProgress"},"threadId":"'$thread'","turnId":"'$turn'"}}'
+  printf '%s\n' '{"id":9,"method":"item/fileChange/requestApproval","params":{"threadId":"'$thread'","turnId":"'$turn'","itemId":"patch-'$turns'"}}'
 }
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$log.stdin"
@@ -39,6 +40,7 @@ while IFS= read -r line; do
     *'"method":"thread/fork"'*)
       from=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
       through=$(printf '%s' "$line" | sed -n 's/.*"lastTurnId":"\([^"]*\)".*/\1/p')
+      thread=thread-2
       echo "forked $from through $through" >> "$log"
       printf '%s\n' '{"id":'$id',"result":{"thread":{"id":"thread-2"},"model":"gpt-fake"}}' ;;
     *'"method":"thread/resume"'*)
@@ -48,7 +50,7 @@ while IFS= read -r line; do
       esac ;;
     *'"method":"turn/interrupt"'*)
       printf '%s\n' '{"id":'$id',"result":{}}'
-      printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"'$turn'","items":[],"status":"interrupted","error":null,"durationMs":3}}}' ;;
+      printf '%s\n' '{"method":"turn/completed","params":{"threadId":"'$thread'","turn":{"id":"'$turn'","items":[],"status":"interrupted","error":null,"durationMs":3}}}' ;;
     *'"method":"turn/start"'*)
       turns=$((turns + 1))
       turn="turn-$turns"
@@ -58,28 +60,30 @@ while IFS= read -r line; do
           command started "ls" inProgress "" null
           command completed "ls" completed 'README.md\n' 0
           finish "Listed the files." ;;
+        *please-look*)
+          printf '%s\n' '{"id":0,"method":"item/commandExecution/requestApproval","params":{"kind":"command","threadId":"'$thread'","turnId":"'$turn'","itemId":"cmd-'$turns'","command":"/bin/zsh -lc '"'"'git status'"'"'","cwd":"'"$PWD"'"}}' ;;
         *please-ask*)
           command started "touch x" inProgress "" null
-          printf '%s\n' '{"id":0,"method":"item/commandExecution/requestApproval","params":{"kind":"command","threadId":"thread-1","turnId":"'$turn'","itemId":"cmd-'$turns'","command":"touch x","cwd":"'"$PWD"'"}}' ;;
+          printf '%s\n' '{"id":0,"method":"item/commandExecution/requestApproval","params":{"kind":"command","threadId":"'$thread'","turnId":"'$turn'","itemId":"cmd-'$turns'","command":"touch x","cwd":"'"$PWD"'"}}' ;;
         *please-hang*) ;;
         *please-think*)
-          printf '%s\n' '{"method":"item/started","params":{"item":{"type":"reasoning","id":"rs-'$turns'","summary":[],"content":[]},"threadId":"thread-1","turnId":"'$turn'"}}'
-          printf '%s\n' '{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"thread-1","turnId":"'$turn'","itemId":"rs-'$turns'","delta":"Weighing it up","summaryIndex":0}}'
-          printf '%s\n' '{"method":"item/completed","params":{"item":{"type":"reasoning","id":"rs-'$turns'","summary":["Weighing it up."],"content":[]},"threadId":"thread-1","turnId":"'$turn'"}}'
+          printf '%s\n' '{"method":"item/started","params":{"item":{"type":"reasoning","id":"rs-'$turns'","summary":[],"content":[]},"threadId":"'$thread'","turnId":"'$turn'"}}'
+          printf '%s\n' '{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"'$thread'","turnId":"'$turn'","itemId":"rs-'$turns'","delta":"Weighing it up","summaryIndex":0}}'
+          printf '%s\n' '{"method":"item/completed","params":{"item":{"type":"reasoning","id":"rs-'$turns'","summary":["Weighing it up."],"content":[]},"threadId":"'$thread'","turnId":"'$turn'"}}'
           finish "Thought it through." ;;
         *please-plan*)
-          printf '%s\n' '{"method":"item/started","params":{"item":{"type":"fileChange","id":"patch-'$turns'","changes":[{"path":"'"$PWD"'/x","kind":{"type":"add"},"diff":"+x"}],"status":"inProgress"},"threadId":"thread-1","turnId":"'$turn'"}}'
-          printf '%s\n' '{"id":7,"method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"'$turn'","itemId":"patch-'$turns'"}}' ;;
+          printf '%s\n' '{"method":"item/started","params":{"item":{"type":"fileChange","id":"patch-'$turns'","changes":[{"path":"'"$PWD"'/x","kind":{"type":"add"},"diff":"+x"}],"status":"inProgress"},"threadId":"'$thread'","turnId":"'$turn'"}}'
+          printf '%s\n' '{"id":7,"method":"item/fileChange/requestApproval","params":{"threadId":"'$thread'","turnId":"'$turn'","itemId":"patch-'$turns'"}}' ;;
         *please-patch-env*) patch "$PWD/a.txt" "$PWD/.env" ;;
         *please-patch-outside*) patch "$PWD/a.txt" "/etc/vixen-elsewhere.txt" ;;
         *please-patch-plans*) patch "/Users/someone/.claude/plans/p.md" "$PWD/a.txt" ;;
         *please-patch-unannounced*)
-          printf '%s\n' '{"id":9,"method":"item/fileChange/requestApproval","params":{"threadId":"thread-1","turnId":"'$turn'","itemId":"patch-unknown"}}' ;;
+          printf '%s\n' '{"id":9,"method":"item/fileChange/requestApproval","params":{"threadId":"'$thread'","turnId":"'$turn'","itemId":"patch-unknown"}}' ;;
         *) finish "Got it" ;;
       esac ;;
     *'"id":7,'*)
       echo "edit answered $line" >> "$log"
-      printf '%s\n' '{"id":8,"method":"mcpServer/elicitation/request","params":{"threadId":"thread-1","turnId":"'$turn'","serverName":"vixen","mode":"form","message":"Allow ExitPlanMode?","requestedSchema":{"type":"object","properties":{}},"_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"ExitPlanMode","tool_params":{"plan":"1. Make x"}}}}' ;;
+      printf '%s\n' '{"id":8,"method":"mcpServer/elicitation/request","params":{"threadId":"'$thread'","turnId":"'$turn'","serverName":"vixen","mode":"form","message":"Allow ExitPlanMode?","requestedSchema":{"type":"object","properties":{}},"_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"ExitPlanMode","tool_params":{"plan":"1. Make x"}}}}' ;;
     *'"id":8,'*)
       url=$(sed -n 's/.*"mcp_servers.vixen.url":"\([^"]*\)".*/\1/p' "$log.stdin" | head -n 1)
       # With a `gives-up` file, the call times out as Codex's do; "and waits" keeps the turn going.
@@ -88,7 +92,7 @@ while IFS= read -r line; do
       said=$(curl -s $limit -X POST "$url" -H "Authorization: Bearer $VIXEN_MCP_TOKEN" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ExitPlanMode","arguments":{"plan":"1. Make x"}}}')
       echo "hub said $said" >> "$log"
       if [ -z "$said" ]; then
-        printf '%s\n' '{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":"plan-call-'$turns'","server":"vixen","tool":"ExitPlanMode","status":"failed","arguments":{"plan":"1. Make x"},"result":null,"error":{"message":"timed out awaiting tools/call after 1s"}},"threadId":"thread-1","turnId":"'$turn'"}}'
+        printf '%s\n' '{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":"plan-call-'$turns'","server":"vixen","tool":"ExitPlanMode","status":"failed","arguments":{"plan":"1. Make x"},"result":null,"error":{"message":"timed out awaiting tools/call after 1s"}},"threadId":"'$thread'","turnId":"'$turn'"}}'
         grep -q "and waits" "$log.gives-up" && continue
       fi
       finish "Planned." ;;
@@ -1291,4 +1295,22 @@ async fn a_turn_that_a_waiting_message_follows_isnt_called_finished_checked_or_m
     assert!(view.running && !fixture.test.repo.join("x").exists(), "nothing merged or stopped it");
     let told = fixture.host.notifications.lock().unwrap().clone();
     assert!(!told.iter().any(|(_, body)| body.starts_with("Finished")), "{told:?}");
+}
+
+#[tokio::test]
+async fn codex_runs_a_command_that_only_reads_without_asking_unless_a_rule_never_allows_it() {
+    let fixture = Fixture::new("codex-looks");
+    install_codex(&fixture);
+    fixture.manager.set_options(AgentOptions { permission_mode: "default".into(), ..AgentOptions::default() });
+    let id = fixture.manager.create_with(&fixture.project.id, "please-look", Some(codex("")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let answer = |fixture: &Fixture| sent_to_codex(fixture).into_iter().rfind(|message| message["id"] == 0 && message["method"].is_null()).unwrap()["result"]["decision"].clone();
+    assert_eq!(answer(&fixture), "accept");
+    assert!(!kinds(&fixture.manager.transcript(&id).unwrap()).contains(&"permission"), "the user wasn't asked");
+
+    let rules = Rules { allow: Vec::new(), deny: vec!["Bash(git status:*)".into()] };
+    fixture.manager.save_project_settings(&fixture.project.id, setup::ProjectSettings { rules, ..setup::ProjectSettings::default() }).unwrap();
+    fixture.manager.send(&id, "please-look").unwrap();
+    fixture.wait_until(|| turns_ended(&fixture, &id) == 2).await;
+    assert_eq!(answer(&fixture), "decline");
 }
