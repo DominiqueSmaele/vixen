@@ -21,7 +21,7 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tools::Decision;
@@ -118,10 +118,23 @@ impl Attachment {
         Some(Self { media_type: (*media_type).to_string(), path: path.to_path_buf() })
     }
 
-    /// The image as base64; None once the file is gone.
-    pub fn base64(&self) -> Option<String> {
+    /// The type of the image in `bytes`, told by how it starts; None when it's none models read.
+    pub fn type_of(bytes: &[u8]) -> Option<&'static str> {
+        match bytes {
+            [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
+            [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
+            [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
+            [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
+            _ => None,
+        }
+    }
+
+    /// The image's type and its base64; None once the file is gone. The type is the one the file
+    /// really has: a provider refuses a JPEG that is sent as a PNG because of its name.
+    pub fn data(&self) -> Option<(&str, String)> {
         use base64::Engine as _;
-        std::fs::read(&self.path).ok().map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+        let bytes = std::fs::read(&self.path).ok()?;
+        Some((Self::type_of(&bytes).unwrap_or(&self.media_type), base64::engine::general_purpose::STANDARD.encode(bytes)))
     }
 }
 
@@ -301,6 +314,11 @@ enum Failure {
     Overflow,
     /// The model can't take tools.
     NoTools,
+    /// The model's earlier thinking doesn't go with this conversation anymore, as after its tools
+    /// or instructions changed. With what the provider said.
+    Thinking(String),
+    /// An image in the conversation can't be read, or the model takes none. With what the provider said.
+    Images(String),
     Other(String),
 }
 
@@ -399,6 +417,10 @@ impl Client {
                     400 | 422 if self.max_tokens > 4096 && text.to_lowercase().contains("max_tokens") => {
                         self.max_tokens /= 2;
                         continue;
+                    }
+                    _ if refuses_thinking(status, &text) => return Err(Failure::Thinking(format!("{}: {}", endpoint.name, error_message(status, &text)))),
+                    _ if refuses_images(status, &text) && history.iter().any(|item| matches!(item, Item::Image { .. })) => {
+                        return Err(Failure::Images(format!("{}: {}", endpoint.name, error_message(status, &text))));
                     }
                     // Optional settings (effort, caching, usage in streams): drop them once and ask again.
                     400 | 422 if self.extras => {
@@ -529,6 +551,48 @@ fn cannot_use_tools(status: u16, body: &str) -> bool {
     ];
     let body = body.to_lowercase();
     matches!(status, 400 | 404 | 422 | 500) && SIGNS.iter().any(|sign| body.contains(sign))
+}
+
+/// Whether an error answer says that thinking sent back isn't valid for this conversation.
+/// Anthropic signs each thought for exactly the instructions, tools and messages before it.
+fn refuses_thinking(status: u16, body: &str) -> bool {
+    let body = body.to_lowercase();
+    status == 400 && body.contains("thinking") && (body.contains("bound to a different conversation") || body.contains("signature"))
+}
+
+/// Whether an error answer is about an image in the conversation.
+fn refuses_images(status: u16, body: &str) -> bool {
+    matches!(status, 400 | 404 | 415 | 422) && body.to_lowercase().contains("image")
+}
+
+/// Take all of the model's thinking out of the replies in `history`: leaving out only some would
+/// make the rest invalid too. False when there was none.
+fn drop_thinking(history: &mut [Item]) -> bool {
+    let mut dropped = false;
+    for item in history {
+        let Item::Assistant { api: Api::Anthropic, raw: Value::Array(blocks), .. } = item else { continue };
+        let before = blocks.len();
+        blocks.retain(|block| !matches!(block["type"].as_str(), Some("thinking" | "redacted_thinking")));
+        dropped |= blocks.len() < before;
+    }
+    dropped
+}
+
+/// What stands in the conversation for an image the provider refused.
+const IMAGE_LEFT_OUT: &str = "(An image was here. The model couldn't read it, so it was left out.)";
+
+/// Leave out the images the model hasn't answered yet, as one of those is what it refused, or all
+/// of them when it answered every one, as on another model. False when there are none.
+fn drop_images(history: &mut [Item]) -> bool {
+    let is_image = |item: &Item| matches!(item, Item::Image { .. });
+    let answered = history.iter().rposition(|item| matches!(item, Item::Assistant { .. })).map_or(0, |last| last + 1);
+    let from = if history[answered..].iter().any(is_image) { answered } else { 0 };
+    let mut dropped = false;
+    for item in history[from..].iter_mut().filter(|item| is_image(item)) {
+        *item = Item::User { text: IMAGE_LEFT_OUT.into() };
+        dropped = true;
+    }
+    dropped
 }
 
 struct Engine {
@@ -713,6 +777,20 @@ impl Engine {
                     }
                     return Some(Ok((reply, shown)));
                 }
+                Err(Failure::Thinking(error)) => {
+                    // It answers without its earlier thoughts; with them, every message would fail as this one did.
+                    if !drop_thinking(&mut self.history) {
+                        return Some(Err(error));
+                    }
+                    self.save();
+                }
+                Err(Failure::Images(error)) => {
+                    if !drop_images(&mut self.history) {
+                        return Some(Err(error));
+                    }
+                    self.save();
+                    (self.emit)(Event::Notice { text: format!("The model couldn't read an image, so Vixen left it out of the conversation. {error}"), is_error: false });
+                }
                 Err(Failure::Other(error)) => return Some(Err(error)),
                 Err(Failure::NoTools) if !text_tools => {
                     self.text_tools = true;
@@ -886,7 +964,7 @@ impl Engine {
         let reply = self.client.send(SUMMARY_SYSTEM, &request, &[], false, None).await.map_err(|failure| match failure {
             Failure::Overflow => "The conversation is too long for this model to summarize. Start a new agent, or pick a model with a larger context window.".to_string(),
             Failure::NoTools => "The model couldn't summarize the conversation.".to_string(),
-            Failure::Other(error) => error,
+            Failure::Thinking(error) | Failure::Images(error) | Failure::Other(error) => error,
         })?;
         self.charge(&reply);
         if reply.text.trim().is_empty() {
@@ -933,16 +1011,15 @@ impl Engine {
         for call in calls {
             (self.emit)(Event::ToolUse { id: call.id.clone(), name: call.name.clone(), input: call.input.clone() });
         }
-        let work = join_all(calls.iter().map(|call| Box::pin(self.subtask(call))).collect());
+        let used = Mutex::default();
+        let work = join_all(calls.iter().map(|call| Box::pin(self.subtask(call, &used))).collect());
         let finished = until_interrupted(work, inbox, queued).await;
+        self.add_used(used);
         let stopped = finished.is_none();
-        let results = finished.unwrap_or_else(|| {
-            calls.iter().map(|_| (tools::Outcome { output: "Not run: the user stopped the agent.".into(), is_error: true, image: None }, Tokens::default(), 0.0)).collect()
-        });
+        let results =
+            finished.unwrap_or_else(|| calls.iter().map(|_| tools::Outcome { output: "Not run: the user stopped the agent.".into(), is_error: true, image: None }).collect());
         let (mut outputs, mut images) = (Vec::new(), Vec::new());
-        for (call, (outcome, tokens, cost)) in calls.iter().zip(results) {
-            self.spent += tokens;
-            self.cost_usd += cost;
+        for (call, outcome) in calls.iter().zip(results) {
             (self.emit)(Event::ToolResult { tool_use_id: call.id.clone(), output: outcome.output.clone(), is_error: outcome.is_error });
             images.extend(outcome.image);
             outputs.push(ToolOutput { id: call.id.clone(), name: call.name.clone(), output: outcome.output, is_error: outcome.is_error });
@@ -952,15 +1029,19 @@ impl Engine {
     }
 
     /// Run a Task call: a fresh conversation on the model it picked (the agent's own if none),
-    /// with tools that only look, which answers with what it found. Comes with what it used.
-    async fn subtask(&self, call: &Call) -> (tools::Outcome, Tokens, f64) {
+    /// with tools that only look, which answers with what it found. What each of its requests
+    /// used goes into `used` as it's answered, so it counts too when the user stops the subagent.
+    async fn subtask(&self, call: &Call, used: &Mutex<(Tokens, f64)>) -> tools::Outcome {
+        if let Some(rules::Ruling::Deny(rule)) = (self.setup.rules)().decide(&call.name, &call.input, &self.setup.root) {
+            return tools::fail(rules::Rules::refusal(&rule));
+        }
         let prompt = call.input["prompt"].as_str().unwrap_or_default().trim().to_string();
         if prompt.is_empty() {
-            return (tools::fail("prompt is required: say what to find out."), Tokens::default(), 0.0);
+            return tools::fail("prompt is required: say what to find out.");
         }
         let picked = match tools::task_model(&call.input, &self.setup.subagent_models) {
             Ok(picked) => picked,
-            Err(error) => return (tools::fail(error), Tokens::default(), 0.0),
+            Err(error) => return tools::fail(error),
         };
         let mut client = self.client.clone();
         if let Some(model) = picked.filter(|model| *model != client.model) {
@@ -977,20 +1058,27 @@ impl Engine {
             .collect();
         let system = format!("{TASK_SYSTEM}\n\nThe project root is {}. Today is {}.", self.setup.root.display(), crate::clock::today());
         let mut history = vec![Item::User { text: prompt }];
-        let (mut spent, mut cost) = (Tokens::default(), 0.0);
         for step in 0..TASK_STEPS {
             // The last round gets no tools, so it has to answer.
             if (self.setup.over_limit)() {
-                return (tools::fail(OVER_LIMIT), spent, cost);
+                return tools::fail(OVER_LIMIT);
             }
             let offered: &[tools::Spec] = if step + 1 == TASK_STEPS { &[] } else { &specs };
-            let mut reply = match client.send(&system, &history, offered, native && !offered.is_empty(), None).await {
-                Ok(reply) => reply,
-                Err(Failure::Other(error)) => return (tools::fail(format!("The subagent stopped: {error}")), spent, cost),
-                Err(_) => return (tools::fail("The subagent's conversation got too long. Ask a narrower question."), spent, cost),
+            let mut reply = loop {
+                match client.send(&system, &history, offered, native && !offered.is_empty(), None).await {
+                    Ok(reply) => break reply,
+                    // The last round offers other tools than the thoughts before it were signed for.
+                    Err(Failure::Thinking(_)) if drop_thinking(&mut history) => {}
+                    Err(Failure::Images(_)) if drop_images(&mut history) => {}
+                    Err(Failure::Thinking(error) | Failure::Images(error) | Failure::Other(error)) => return tools::fail(format!("The subagent stopped: {error}")),
+                    Err(Failure::Overflow | Failure::NoTools) => return tools::fail("The subagent's conversation got too long. Ask a narrower question."),
+                }
             };
-            spent += reply.usage;
-            cost += reply.cost.unwrap_or(0.0);
+            {
+                let mut used = used.lock().unwrap();
+                used.0 += reply.usage;
+                used.1 += reply.cost.unwrap_or(0.0);
+            }
             (self.emit)(Event::Spent(reply.cost.unwrap_or(0.0)));
             make_ids_unique(self.setup.endpoint.api, &mut reply.raw, &mut reply.calls, &history);
             history.push(self.said(&reply));
@@ -999,7 +1087,7 @@ impl Engine {
                 _ if reply.calls.is_empty() => {
                     let answer = reply.text.trim();
                     let answer = if answer.is_empty() { "The subagent found nothing to report." } else { answer };
-                    return (tools::ok(answer.to_string()), spent, cost);
+                    return tools::ok(answer.to_string());
                 }
                 _ => {}
             }
@@ -1019,7 +1107,14 @@ impl Engine {
             history.push(Item::Results { outputs });
             history.extend(images.into_iter().map(|attachment| Item::Image { attachment }));
         }
-        (tools::fail("The subagent didn't finish."), spent, cost)
+        tools::fail("The subagent didn't finish.")
+    }
+
+    /// Add what subagents used to the turn's.
+    fn add_used(&mut self, used: Mutex<(Tokens, f64)>) {
+        let (tokens, cost) = used.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.spent += tokens;
+        self.cost_usd += cost;
     }
 
     async fn run_call(&mut self, call: &Call, inbox: &mut UnboundedReceiver<Input>, queued: &mut VecDeque<Waiting>) -> Option<tools::Outcome> {
@@ -1062,10 +1157,10 @@ impl Engine {
             });
         }
         if call.name == "Task" {
-            let (outcome, tokens, cost) = until_interrupted(self.subtask(call), inbox, queued).await?;
-            self.spent += tokens;
-            self.cost_usd += cost;
-            return Some(outcome);
+            let used = Mutex::default();
+            let outcome = until_interrupted(self.subtask(call, &used), inbox, queued).await;
+            self.add_used(used);
+            return outcome;
         }
         let ruling = (self.setup.rules)().decide(&call.name, &call.input, &self.setup.root);
         if let Some(rules::Ruling::Deny(rule)) = &ruling {
@@ -1615,5 +1710,30 @@ mod tests {
         let summary = Item::User { text: format!("{SUMMARY_HEADER}\n\n{}What is left to do: ship it.", "Done so far. ".repeat(1_000)) };
         assert!(condense(&[summary]).contains("ship it."));
         assert!(!condense(&[Item::User { text: format!("{}the end", "x".repeat(SUMMARY_MESSAGE_CHARS)) }]).contains("the end"), "the user's own long messages are still cut");
+    }
+
+    #[test]
+    fn an_image_is_sent_as_what_it_is_whatever_its_name_says() {
+        let dir = std::env::temp_dir().join(format!("vixen-engine-image-type-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("photo.png"), [0xff, 0xd8, 0xff, 0xe0]).unwrap();
+        let image = Attachment::from_path(&dir.join("photo.png")).unwrap();
+        assert_eq!(image.data().unwrap().0, "image/jpeg");
+        assert_eq!(Attachment::type_of(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(Attachment::type_of(b"version https://git-lfs"), None);
+    }
+
+    #[test]
+    fn only_the_image_that_was_refused_is_left_out_while_the_answered_ones_stay() {
+        let image = || Item::Image { attachment: Attachment { media_type: "image/png".into(), path: PathBuf::from("/a.png") } };
+        let reply = || Item::Assistant { api: Api::OpenAi, from: None, raw: Value::Null, text: "I see.".into(), calls: vec![] };
+        let kept = |history: &[Item]| history.iter().map(|item| matches!(item, Item::Image { .. })).collect::<Vec<_>>();
+        let mut history = vec![image(), reply(), image()];
+        assert!(drop_images(&mut history));
+        assert_eq!(kept(&history), [true, false, false]);
+        assert!(drop_images(&mut history), "then the rest, as for a model that takes none");
+        assert_eq!(kept(&history), [false; 3]);
+        assert!(!drop_images(&mut history), "and then the refusal is shown");
     }
 }

@@ -972,6 +972,25 @@ test('the plan limits in the menu bar are found in Settings and switch off', asy
     expect(saved.preferences.usage_in_menu_bar).toBe(false);
 });
 
+test('a setting that couldn’t be saved goes back without undoing one changed meanwhile', async () => {
+    const page = await open();
+    await searchSettings(page, 'menu bar usage');
+    await page.click('.settings-result');
+    await page.waitFor(`${litRow} === 'Plan limits in the menu bar'`, 'the row to light up');
+    const others = `[...document.querySelectorAll('[data-toggle-pref]')].map((toggle) => toggle.dataset.togglePref).filter((key) => !['usage_in_menu_bar', 'open_at_login', 'coding_agents_mcp'].includes(key))`;
+    const [other] = await page.eval<string[]>(others);
+    const isOn = (key: string) => page.eval<string>(`document.querySelector('[data-toggle-pref="${key}"]').getAttribute('aria-checked')`);
+    const [first, second] = [await isOn('usage_in_menu_bar'), await isOn(other)];
+    await page.eval(`window.vixenFake.refuse('save_preferences', 'The disk is full.', 1); window.vixenFake.hold('save_preferences')`);
+    await page.click('[data-toggle-pref="usage_in_menu_bar"]');
+    await page.click(`[data-toggle-pref="${other}"]`);
+    await page.eval(`window.vixenFake.release('save_preferences')`);
+    await page.waitFor(`document.querySelector('.toast.error')`, 'why it failed');
+    await page.waitFor(`document.querySelector('[data-toggle-pref="usage_in_menu_bar"]').getAttribute('aria-checked') === '${first}'`, 'it to go back');
+    expect(await isOn(other), 'the other setting stays changed').not.toBe(second);
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+});
+
 test('a limit for all agents is found in Settings, takes an amount of your own, and refuses what isn’t one', async () => {
     const page = await open();
     await searchSettings(page, 'daily spending');
@@ -1222,6 +1241,19 @@ test('the browser opens the task’s app beside the chat, and passes the mouse a
 
     await page.press('B', { meta: true, shift: true, code: 'KeyB' });
     await page.waitFor(`!document.querySelector('.browser-panel') && document.querySelector('#side-panel')`, 'the panel to come back');
+});
+
+test('an address being typed in the browser goes on where it was when the task is drawn again', async () => {
+    const page = await open();
+    await openBrowserPane(page);
+    await page.click('.browser-address');
+    await page.eval(`document.querySelector('.browser-address').select()`);
+    await page.type('/ca');
+    await page.eval(`window.drawnBefore = document.querySelector('#agent-main .topbar')`);
+    await page.eval(`document.querySelector('#view-tabs [data-agent-view="changes"]').click()`);
+    await page.waitFor(`document.querySelector('#agent-main .topbar') !== window.drawnBefore`, 'the task to be drawn again');
+    await page.type('rt');
+    expect(await page.eval(`document.querySelector('.browser-address').value`)).toBe('/cart');
 });
 
 test('an address typed in the browser opens there, and one that fails says why and can be tried again', async () => {
@@ -7194,6 +7226,53 @@ test('Ask Agent to Merge shows its message first, and sends it as changed', asyn
     await page.clickText('#dialog-actions button', 'Send');
     await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 1`, 'the message to go');
     expect(await page.calls('send_to_agent')).toEqual([{ id: 'pr', text: 'Merge it, but keep the old header.' }]);
+});
+
+test('a message to the agent that couldn’t be sent is there to send again', async () => {
+    const page = await open({ agents: [withPullRequest(prTask, { ...green, conflicts: true })], branches: { pr: branch() }, transcripts: { pr: [] } });
+    await openTask(page, 'pr');
+    await barSays(page, 'Conflicts');
+    await page.eval(`window.vixenFake.refuse('send_to_agent', 'The agent couldn’t be started.', 1)`);
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Ask Agent to Merge…');
+    const field = `document.querySelector('#dialog-body textarea')`;
+    await page.waitFor(`${field}?.value.includes('gh pr merge')`, 'the message');
+    await page.eval(`${field}.value = 'Merge it, but keep the old header.'`);
+    await page.clickText('#dialog-actions button', 'Send');
+    await page.waitFor(`document.querySelector('.toast.error')`, 'why it failed');
+    await page.waitFor(`!document.querySelector('#dialog').hidden && ${field}?.value === 'Merge it, but keep the old header.'`, 'the message again');
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+    await page.clickText('#dialog-actions button', 'Send');
+    await page.waitFor(`window.vixenFake.callsOf('send_to_agent').length === 2`, 'the second try');
+    expect((await page.calls('send_to_agent')).at(-1)).toEqual({ id: 'pr', text: 'Merge it, but keep the old header.' });
+});
+
+test('a commit message of your own is there again after a merge or pull request that failed', async () => {
+    for (const { command, button, send } of [
+        { command: 'merge_agent', button: '[data-action="merge"]', send: 'Commit & merge' },
+        { command: 'open_pull_request', button: '[data-action="pull-request"]', send: 'Open pull request' },
+    ]) {
+        const page = await open({
+            agents: [agent({ ...prTask, base_commit: 'abc', base_branch: 'main' })],
+            branches: { pr: branch({ pull_requests: command !== 'merge_agent', to_push: null }) },
+            transcripts: { pr: [] },
+        });
+        await openTask(page, 'pr');
+        await page.eval(`window.vixenFake.refuse('${command}', 'Main has changes that aren’t committed.', 1)`);
+        const field = `document.querySelector('#dialog-body textarea')`;
+        await page.click(`#finish-bar ${button}`);
+        await page.waitFor(`${field}?.value.startsWith('Add ')`, 'the written message');
+        await page.eval(`${field}.value = 'My own words'`);
+        await page.clickText('#dialog-actions button', send);
+        await page.waitFor(`document.querySelector('.toast.error')`, 'why it failed');
+        await page.eval(`document.querySelector('.toast.error').remove()`);
+        await page.click(`#finish-bar ${button}`);
+        await page.waitFor(`!document.querySelector('#dialog').hidden && ${field}?.value === 'My own words'`, 'the message as it was typed');
+        await page.clickText('#dialog-actions button', send);
+        await page.waitFor(`window.vixenFake.callsOf('${command}').length === 2`, 'the second try');
+        expect((await page.calls(command)).at(-1)).toMatchObject({ id: 'pr', message: 'My own words' });
+        if (command === 'merge_agent') await page.close();
+    }
 });
 
 test('a project that can’t have pull requests commits and merges here, and its menu never mentions one', async () => {

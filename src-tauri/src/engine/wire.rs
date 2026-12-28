@@ -102,7 +102,7 @@ fn anthropic_request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, Strin
         match item {
             Item::User { text } => push(&mut messages, "user", "content", vec![json!({ "type": "text", "text": text })]),
             Item::Image { attachment } => {
-                let blocks = attachment.base64().map(|data| json!({ "type": "image", "source": { "type": "base64", "media_type": attachment.media_type, "data": data } }));
+                let blocks = attachment.data().map(|(media_type, data)| json!({ "type": "image", "source": { "type": "base64", "media_type": media_type, "data": data } }));
                 push(&mut messages, "user", "content", blocks.into_iter().collect());
             }
             Item::Assistant { api: Api::Anthropic, from, raw, .. } if raw.is_array() && is_from(from.as_deref(), ask) => {
@@ -202,8 +202,8 @@ fn openai_request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, String)>
         match item {
             Item::User { text } => messages.push(json!({ "role": "user", "content": text })),
             Item::Image { attachment } => {
-                if let Some(data) = attachment.base64() {
-                    let url = format!("data:{};base64,{data}", attachment.media_type);
+                if let Some((media_type, data)) = attachment.data() {
+                    let url = format!("data:{media_type};base64,{data}");
                     messages.push(json!({ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": url } }] }));
                 }
             }
@@ -318,7 +318,7 @@ fn google_request(ask: &Ask, history: &[Item]) -> (String, Vec<(String, String)>
         match item {
             Item::User { text } => push(&mut contents, "user", "parts", vec![json!({ "text": text })]),
             Item::Image { attachment } => {
-                let parts = attachment.base64().map(|data| json!({ "inline_data": { "mime_type": attachment.media_type, "data": data } }));
+                let parts = attachment.data().map(|(media_type, data)| json!({ "inline_data": { "mime_type": media_type, "data": data } }));
                 push(&mut contents, "user", "parts", parts.into_iter().collect());
             }
             Item::Assistant { api: Api::Google, raw, .. } if raw["parts"].is_array() => push(&mut contents, "model", "parts", raw["parts"].as_array().cloned().unwrap_or_default()),

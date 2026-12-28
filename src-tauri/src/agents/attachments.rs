@@ -270,8 +270,8 @@ impl AgentManager {
         let path = Path::new(path);
         let inside = path.canonicalize().ok().zip(root.canonicalize().ok()).is_some_and(|(path, root)| path.starts_with(root));
         let attachment = Attachment::from_path(path).filter(|_| inside).ok_or("That isn't an image attached in Vixen.")?;
-        let data = attachment.base64().ok_or("That image is gone.")?;
-        Ok(format!("data:{};base64,{data}", attachment.media_type))
+        let (media_type, data) = attachment.data().ok_or("That image is gone.")?;
+        Ok(format!("data:{media_type};base64,{data}"))
     }
 }
 

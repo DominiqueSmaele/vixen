@@ -665,3 +665,12 @@ test('the example branch shows the prefix, or none', () => {
     expect(logic.exampleBranch('ann/')).toBe('ann/fix-login');
     expect(logic.exampleBranch('')).toBe('fix-login');
 });
+
+test('a failed save takes back only what it changed, and not what was changed since', () => {
+    const before = { sounds: true, effort: 'high', limit: '5' };
+    const tried = { ...before, sounds: false };
+    expect(logic.withoutChange(tried, before, tried)).toEqual(before);
+    expect(logic.withoutChange({ ...tried, effort: 'low' }, before, tried), 'another setting stays').toEqual({ ...before, effort: 'low' });
+    const again = { ...before, limit: '10' };
+    expect(logic.withoutChange({ ...again, limit: '20' }, before, again), 'the same one, changed again').toEqual({ ...before, limit: '20' });
+});

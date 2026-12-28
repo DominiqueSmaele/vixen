@@ -107,7 +107,9 @@ fn wait() -> LimitWait {
 fn is_due(saved: &Saved) -> bool {
     let agent = &saved.agent;
     let waits = agent.limit_wait.map_or(!saved.held_back.messages.is_empty(), |wait| wait.spending && !wait.going_on);
-    waits && agent.archived.is_none() && agent.status == AgentStatus::Idle
+    // A failed one tries again only for what Vixen has to tell it, as it would without a limit.
+    let can = agent.status == AgentStatus::Idle || (agent.status == AgentStatus::Failed && !saved.held_back.messages.is_empty());
+    waits && agent.archived.is_none() && can
 }
 
 /// Whether every tool call since the last message has its answer.
@@ -167,7 +169,25 @@ impl AgentManager {
         if cost_usd <= 0.0 && !self.spending.lock().unwrap().open.contains_key(id) {
             return;
         }
-        self.record_as(id, project_id, choice, cost_usd, |ledger, today, turn| ledger.settle(today, id, turn));
+        let mut settled = spending::Settled::default();
+        self.record_as(id, project_id, choice, cost_usd, |ledger, today, turn| settled = ledger.settle(today, id, turn));
+        self.correct_cost(id, settled.unfinished - settled.told_again);
+    }
+
+    /// Agent `id`'s process ended: what a turn it didn't finish cost counts towards the task's own limit too.
+    pub(super) fn count_unfinished_turn(&self, id: &str) {
+        let unfinished = self.spending.lock().unwrap().run_ended(id);
+        self.correct_cost(id, unfinished);
+        if unfinished > 0.0 {
+            self.save_spending();
+        }
+    }
+
+    /// Change what agent `id` cost by `by` dollars.
+    fn correct_cost(&self, id: &str, by: f64) {
+        if by != 0.0 && self.update(id, |saved| saved.agent.cost_usd = (saved.agent.cost_usd + by).max(0.0)).is_ok() {
+            self.emit_agent(id);
+        }
     }
 
     /// Show the usage card, and what waits, the spending as it is now.
@@ -256,8 +276,8 @@ impl AgentManager {
 
     /// Have one agent that waits for the spending limit go on.
     pub(super) fn go_on_within_total(self: &Arc<Self>, id: &str) -> Result<(), String> {
-        let words = self.with_agent(id, |saved| saved.held_back.words())?;
-        self.send_message(id, &words, Along::default(), Sender::WithinTotal)
+        let (words, told) = self.with_agent(id, |saved| (saved.held_back.words(), saved.held_back.messages.len()))?;
+        self.send_message(id, &words, Along::default(), Sender::WithinTotal { told })
     }
 
     /// The agent that waited longest and may go on now, with the room it takes.

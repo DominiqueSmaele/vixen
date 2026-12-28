@@ -65,6 +65,11 @@ while IFS= read -r line; do
         *please-ask*)
           command started "touch x" inProgress "" null
           printf '%s\n' '{"id":0,"method":"item/commandExecution/requestApproval","params":{"kind":"command","threadId":"'$thread'","turnId":"'$turn'","itemId":"cmd-'$turns'","command":"touch x","cwd":"'"$PWD"'"}}' ;;
+        *please-outlast*)
+          # A command that ends only after the turn did.
+          command started "sleep 1" inProgress "" null
+          finish "Left it running."
+          command completed "sleep 1" completed "ended late" 0 ;;
         *please-hang*) ;;
         *please-think*)
           printf '%s\n' '{"method":"item/started","params":{"item":{"type":"reasoning","id":"rs-'$turns'","summary":[],"content":[]},"threadId":"'$thread'","turnId":"'$turn'"}}'
@@ -1313,4 +1318,16 @@ async fn codex_runs_a_command_that_only_reads_without_asking_unless_a_rule_never
     fixture.manager.send(&id, "please-look").unwrap();
     fixture.wait_until(|| turns_ended(&fixture, &id) == 2).await;
     assert_eq!(answer(&fixture), "decline");
+}
+
+#[tokio::test]
+async fn a_command_that_ends_after_codexs_turn_leaves_the_task_done() {
+    let fixture = Fixture::new("codex-late-result");
+    install_codex(&fixture);
+    let id = fixture.manager.create_with(&fixture.project.id, "please-outlast the turn", Some(codex("")), None).unwrap().agent.id;
+    fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("ended late")).await;
+    assert_eq!(fixture.wait_for(&id, AgentStatus::Idle).await.agent.status, AgentStatus::Idle);
+    fixture.manager.send(&id, "And now?").unwrap();
+    fixture.wait_until(|| entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Got it")).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
 }

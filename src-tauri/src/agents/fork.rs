@@ -71,6 +71,17 @@ enum CarryOver {
     Handoff(String),
 }
 
+/// The commit a fork's changes count from: its source's, unless the source's branch was put on
+/// top of a newer one since `snapshot`. Then it's where the snapshot meets the base branch, or
+/// the fork's diff would show the base branch's newer commits undone.
+fn base_of(repo: &Path, source: &Agent, snapshot: &str) -> String {
+    let own = &source.base_commit;
+    if git::is_ancestor(repo, own, snapshot) {
+        return own.clone();
+    }
+    git::run(repo, &["merge-base", snapshot, &source.base_branch]).map(|commit| commit.trim().to_string()).ok().filter(|commit| !commit.is_empty()).unwrap_or_else(|| own.clone())
+}
+
 impl AgentManager {
     /// Start a new task from task `id`: from its files and conversation as they are now, or,
     /// with `entry`, as they were before that user message. It is set up in the background and
@@ -113,7 +124,7 @@ impl AgentManager {
         let (branch, worktree) = self.free_branch(&project, &git::slugify(&fork_title), None)?;
         let fork_id = new_id();
         let now = Stamp::now();
-        let start = snapshot.map(|snapshot| Start { snapshot, base_commit: source.base_commit.clone() });
+        let start = snapshot.map(|snapshot| Start { base_commit: base_of(&project.path, &source, &snapshot), snapshot });
         let (session_id, session_fork, last_message, note, history) = match carry {
             CarryOver::Fresh => (None, None, None, None, None),
             CarryOver::Session { session, after } => {

@@ -167,10 +167,23 @@ export function mountBrowser(id: string, slot: HTMLElement): void {
     else void follow(session);
 }
 
-/** What has the keyboard in a pane, to give it back once the task is drawn again. */
-export function focusedInBrowser(): HTMLElement | null {
+/** Gives the keyboard back to what has it in a pane, once the task is drawn again; null when no pane has it. */
+export function focusedInBrowser(): (() => void) | null {
     const active = document.activeElement;
-    return active instanceof HTMLElement && active.closest('.browser-host') ? active : null;
+    if (!(active instanceof HTMLElement) || !active.closest('.browser-host')) return null;
+    const session = [...sessions.values()].find((candidate) => candidate.host.contains(active));
+    const address = session && active === part(session, 'address') && session.typing ? part<HTMLInputElement>(session, 'address') : null;
+    const typed = address && { text: address.value, start: address.selectionStart, end: address.selectionEnd };
+    return () => {
+        if (!active.isConnected) return;
+        // Taken off the page for a moment, the field may have let go of what was typed.
+        if (session && address && typed) {
+            session.typing = true;
+            address.value = typed.text;
+        }
+        active.focus({ preventScroll: true });
+        if (address && typed) address.setSelectionRange(typed.start, typed.end);
+    };
 }
 
 /** Put the keyboard on the page of task `id`'s pane. */
@@ -626,7 +639,10 @@ function listenTo(session: Session): void {
     address.addEventListener('input', () => {
         session.typing = true;
     });
-    address.addEventListener('focus', () => address.select());
+    // Given back the keyboard while an address is typed, the next key mustn't replace it.
+    address.addEventListener('focus', () => {
+        if (!session.typing) address.select();
+    });
     address.addEventListener('blur', () => {
         session.typing = false;
         drawPage(session);

@@ -1841,8 +1841,10 @@ async function savePreferences(preferences: Preferences): Promise<void> {
         await call('save_preferences', { preferences });
         announceProviders();
     } catch {
-        loaded().preferences = previous;
-        applyLook(previous);
+        // Another setting may have been changed and saved meanwhile: that one stays.
+        const now = Settings.withoutChange(loaded().preferences, previous, preferences);
+        loaded().preferences = now;
+        applyLook(now);
         redrawSettings();
     }
 }
@@ -1867,12 +1869,13 @@ async function setOpenAtLogin(enabled: boolean): Promise<void> {
 async function setCodingAgents(enabled: boolean): Promise<void> {
     const view = loaded();
     const previous = view.preferences;
-    view.preferences = Settings.withPreference(previous, 'coding_agents_mcp', enabled);
+    const tried = Settings.withPreference(previous, 'coding_agents_mcp', enabled);
+    view.preferences = tried;
     redrawSettings();
     try {
         view.coding_agents = await call<ClientStatus[]>('set_coding_agents_mcp', { enabled });
     } catch {
-        view.preferences = previous;
+        view.preferences = Settings.withoutChange(view.preferences, previous, tried);
     }
     redrawSettings();
 }

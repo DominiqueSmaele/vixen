@@ -692,3 +692,38 @@ async fn the_provider_gets_the_headers_an_app_answers_with() {
     }
     webhooks.switch_off();
 }
+
+#[tokio::test]
+async fn a_header_with_other_letters_than_asciis_reaches_the_app() {
+    let dir = folder("utf8-header");
+    let (app_url, got) = app().await;
+    let (webhooks, _) = catcher(&dir, cloudflared(&dir), vec![target("agent:fix-checkout", Ok(app_url), None, true)]);
+    let status = webhooks.switch_on().await.unwrap();
+    let token = token_in(status.targets[0].url.as_deref().unwrap());
+    let sent = mollie(&format!("/{token}/webhooks/mollie")).replace("connection: close", "x-shop: Café Zoë\r\nconnection: close");
+    assert!(send(status.port, &sent).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(got.lock().unwrap()[0].header("x-shop"), Some("Café Zoë"));
+    webhooks.switch_off();
+}
+
+#[tokio::test]
+async fn an_app_whose_answer_breaks_off_isnt_taken_to_have_handled_the_webhook() {
+    let dir = folder("broken-answer");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut asked = [0; 4096];
+            let _ = socket.read(&mut asked).await;
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nhalf").await;
+        }
+    });
+    let (webhooks, _) = catcher(&dir, cloudflared(&dir), vec![target("agent:fix-checkout", Ok(app_url), None, true)]);
+    let status = webhooks.switch_on().await.unwrap();
+    let token = token_in(status.targets[0].url.as_deref().unwrap());
+    let answer = send(status.port, &mollie(&format!("/{token}/webhooks/mollie"))).await;
+    assert!(answer.starts_with("HTTP/1.1 502"), "the provider sends it again: {answer}");
+    let kept = webhooks.store.list();
+    assert_eq!((kept.len(), kept[0].status), (1, None), "it's kept to replay");
+    webhooks.switch_off();
+}
