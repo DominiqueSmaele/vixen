@@ -641,8 +641,10 @@ impl AgentManager {
                 | Event::Spent(_)
                 | Event::OverLimit
                 | Event::Notice { .. }
-                | Event::RunningTotal { .. } => {}
-                Event::Text(_) | Event::TextDelta(_) | Event::TextRestart | Event::ToolUse { .. } | Event::ToolResult { .. } | Event::ThinkingDelta(_) | Event::Thinking(_) => {
+                | Event::RunningTotal { .. }
+                // A result alone starts no turn: a command Codex left running may end after its turn did.
+                | Event::ToolResult { .. } => {}
+                Event::Text(_) | Event::TextDelta(_) | Event::TextRestart | Event::ToolUse { .. } | Event::ThinkingDelta(_) | Event::Thinking(_) => {
                     // What a process Vixen just stopped still said doesn't set the agent working.
                     if saved.agent.status == AgentStatus::Idle && self.running.lock().unwrap().contains_key(id) {
                         saved.agent.status = AgentStatus::Working;
@@ -727,7 +729,7 @@ impl AgentManager {
             self.emit_agent(id);
             return;
         }
-        self.spending.lock().unwrap().run_ended(id);
+        self.count_unfinished_turn(id);
         self.stopping.lock().unwrap().remove(id);
         let busy = self
             .update(id, |saved| {

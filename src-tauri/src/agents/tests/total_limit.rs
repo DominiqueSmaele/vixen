@@ -326,6 +326,7 @@ async fn what_a_turn_spent_before_vixen_closed_still_counts_and_only_once() {
     fixture.manager.stop_all();
     fixture.manager = Fixture::manager(&fixture.test, fixture.host.clone());
     assert_eq!(spent(&fixture.manager), 2.0);
+    assert_eq!(fixture.agent(&id).agent.cost_usd, 2.0, "towards the task's own limit too");
     fixture.manager.set_options(daily(2.0));
     assert!(fixture.manager.continue_agent(&id).unwrap_err().contains("daily limit"));
     assert_eq!(fixture.manager.continue_all(), None, "it isn't refused, it waits");
@@ -336,8 +337,10 @@ async fn what_a_turn_spent_before_vixen_closed_still_counts_and_only_once() {
     // This Claude Code tells no tokens, so its cent may be of the turn counted before: it isn't added.
     fixture.wait_until(|| !fixture.manager.spending.lock().unwrap().open.contains_key(&id)).await;
     assert_eq!(spent(&fixture.manager), 2.0);
+    let cost = || fixture.agent(&id).agent.cost_usd;
+    fixture.wait_until(|| (cost() - 2.0).abs() < 1e-9).await;
     fixture.manager.send(&id, "And again").unwrap();
-    fixture.wait_until(|| has_spent(&fixture, 2.01)).await;
+    fixture.wait_until(|| has_spent(&fixture, 2.01) && (cost() - 2.01).abs() < 1e-9).await;
 }
 
 #[tokio::test]
@@ -415,4 +418,42 @@ async fn a_subagent_gets_no_more_than_its_task_may_still_spend() {
     assert!(log.contains("--max-budget-usd 0.25"), "{answer:?} {log}");
     spent(1.0);
     assert!(fixture.manager.research(&id, "{}", &[], None, "Look").await.unwrap_err().contains("spent its limit"));
+}
+
+#[tokio::test]
+async fn news_for_a_failed_task_waits_for_the_limit_and_is_told_then() {
+    let fixture = Fixture::new("total-failed");
+    let id = idle(&fixture, "Look around").await;
+    let quiet = idle(&fixture, "Look elsewhere").await;
+    for id in [&id, &quiet] {
+        fixture.manager.update(id, |saved| saved.agent.status = AgentStatus::Failed).unwrap();
+    }
+    fixture.manager.set_options(daily(5.0));
+    spend(&fixture, 5.0);
+    fixture.manager.send_or_hold_back(&id, "The check failed.").unwrap();
+    assert_eq!(told(&fixture, &id).len(), 1);
+
+    fixture.manager.go_on_over_limit();
+    fixture.wait_until(|| turns(&fixture, &id) == 2).await;
+    fixture.manager.look_at_limits();
+    assert_eq!(told(&fixture, &id)[1..], ["The check failed."]);
+    assert_eq!(told(&fixture, &quiet).len(), 1, "one with nothing to hear stays failed");
+}
+
+#[tokio::test]
+async fn news_that_comes_just_as_a_held_task_goes_on_is_told_too() {
+    let fixture = Fixture::new("total-late-news");
+    let id = idle(&fixture, "Look around").await;
+    fixture.manager.set_options(daily(5.0));
+    spend(&fixture, 5.0);
+    fixture.manager.hold_back(&id, "The check failed.").unwrap();
+    // It is about to go on with those words when more news comes.
+    fixture.manager.hold_back(&id, "Ann commented.").unwrap();
+    fixture.manager.options.lock().unwrap().total = Limits::default();
+    fixture.manager.send_message(&id, "The check failed.", attachments::Along::default(), Sender::WithinTotal { told: 1 }).unwrap();
+    fixture.wait_until(|| turns(&fixture, &id) == 2).await;
+
+    let all = told(&fixture, &id).join("\n");
+    assert_eq!((all.matches("The check failed.").count(), all.matches("Ann commented.").count()), (1, 1), "{all}");
+    assert!(given(&fixture).contains("Ann commented."), "the agent gets it, not only the transcript");
 }

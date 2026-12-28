@@ -114,7 +114,7 @@ impl Webhooks {
         let mut request = self.client.request(method, &url).body(body);
         for (name, value) in headers.iter().filter(|(name, _)| !NOT_SENT_ON.contains(&name.as_str())) {
             // One header that isn't valid HTTP would fail the whole request, and every replay of it.
-            let (Ok(name), Ok(value)) = (reqwest::header::HeaderName::from_bytes(name.as_bytes()), reqwest::header::HeaderValue::from_str(value)) else {
+            let (Ok(name), Ok(value)) = (reqwest::header::HeaderName::from_bytes(name.as_bytes()), reqwest::header::HeaderValue::from_bytes(value.as_bytes())) else {
                 continue;
             };
             request = request.header(name, value);
@@ -130,7 +130,12 @@ impl Webhooks {
         })?;
         let status = response.status().as_u16();
         let headers = response.headers().iter().map(|(name, value)| (name.as_str().to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned())).collect();
-        let body = response.bytes().await.map(|bytes| bytes.to_vec()).unwrap_or_default();
+        // Taken for a whole answer, the sender would think the webhook was handled and not send it again.
+        let body = response
+            .bytes()
+            .await
+            .map_err(|_| format!("The app at {app_url} answered {status}, but its answer broke off. Check the app's log, then replay the webhook."))?
+            .to_vec();
         Ok(Answer { status, headers, body })
     }
 }

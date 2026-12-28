@@ -143,7 +143,39 @@ fn parse_url(value: &str) -> Option<(bool, reqwest::Url)> {
 }
 
 fn unparse_url(jdbc: bool, url: &reqwest::Url) -> String {
-    format!("{}{url}", if jdbc { "jdbc:" } else { "" })
+    // A `${NAME}` that couldn't be filled in stays one: written as part of a URL, its braces are escaped.
+    let mut out = if jdbc { "jdbc:".to_string() } else { String::new() };
+    let mut parts = url.as_str().split("$%7B");
+    out.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        match part.split_once("%7D") {
+            Some((name, rest)) => out.push_str(&format!("${{{name}}}{rest}")),
+            None => out.push_str(&format!("$%7B{part}")),
+        }
+    }
+    out
+}
+
+/// `vars` with each `${NAME}` in a value filled in from the lines above it, as apps read them.
+fn filled_in(vars: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut filled: Vec<(String, String)> = Vec::with_capacity(vars.len());
+    for (key, value) in vars {
+        let mut out = String::with_capacity(value.len());
+        let mut rest = value.as_str();
+        while let Some(start) = rest.find("${") {
+            let Some(length) = rest[start..].find('}') else { break };
+            let name = &rest[start + 2..start + length];
+            out.push_str(&rest[..start]);
+            match filled.iter().rev().find(|(known, _)| known == name) {
+                Some((_, known)) => out.push_str(known),
+                None => out.push_str(&rest[start..=start + length]),
+            }
+            rest = &rest[start + length + 1..];
+        }
+        out.push_str(rest);
+        filled.push((key, out));
+    }
+    filled
 }
 
 /// The first of `keys` the `.env` sets, with its value.
@@ -154,7 +186,7 @@ fn first<'v>(vars: &'v [(String, String)], keys: &[&'static str]) -> Option<(&'s
 /// Work out what to change. Only keys the app already uses are changed, plus a few that
 /// Laravel reads to keep agents apart (its session cookie, `artisan serve`'s port).
 pub fn plan(inputs: &Inputs) -> Plan {
-    let vars = parse(inputs.env);
+    let vars = filled_in(parse(inputs.env));
     let get = |key: &str| vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
     let has = |key: &str| get(key).is_some();
     let first = |keys: &[&'static str]| first(&vars, keys);
@@ -272,7 +304,7 @@ pub fn plan(inputs: &Inputs) -> Plan {
 /// Where the app of a `.env` answers on this Mac: its first address key, such as `APP_URL`.
 /// An error says why there's none, or that it isn't on this Mac.
 pub fn local_app_url(text: &str) -> Result<String, String> {
-    let vars = parse(text);
+    let vars = filled_in(parse(text));
     let (key, value) = first(&vars, URL_KEYS).filter(|(_, value)| !value.is_empty()).ok_or("Its .env has no APP_URL, so Vixen doesn't know where its app answers.")?;
     let (_, url) = parse_url(value).ok_or_else(|| format!("Its {key} isn't an address Vixen can read."))?;
     if !is_local(url.host_str().unwrap_or_default()) {
@@ -598,5 +630,16 @@ mod tests {
     fn finds_a_free_port_others_have_not_taken() {
         let port = free_port(&[FIRST_PORT]).unwrap();
         assert!(port > FIRST_PORT);
+    }
+
+    #[test]
+    fn names_of_other_variables_in_a_url_are_filled_in_or_left_as_they_are() {
+        let filled = changes("DB_USER=dev\nDB_NAME=shop\nDATABASE_URL=postgresql://${DB_USER}:pw@localhost:5432/${DB_NAME}?schema=public\n");
+        assert_eq!(value(&filled, "DATABASE_URL"), Some("postgresql://dev:pw@localhost:5432/shop_fix_login?schema=public"));
+        assert_eq!(filled.database.as_ref().unwrap().name, "shop_fix_login");
+
+        let unknown = changes("DATABASE_URL=postgresql://dev:${DB_PASSWORD}@localhost:5432/shop\n");
+        assert_eq!(value(&unknown, "DATABASE_URL"), Some("postgresql://dev:${DB_PASSWORD}@localhost:5432/shop_fix_login"));
+        assert_eq!(local_app_url("PORT=8001\nAPP_URL=http://localhost:${PORT}\n").unwrap().trim_end_matches('/'), "http://localhost:8001");
     }
 }

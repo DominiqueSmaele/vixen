@@ -82,6 +82,20 @@ fn read_snapshots(dir: &Path) -> Vec<Snapshot> {
     snapshots
 }
 
+/// The folder in `root` with the snapshots of database `name`. PostgreSQL tells `Shop` from `shop`,
+/// but a Mac's disk doesn't: whichever comes second gets a folder that also says which letters
+/// are capitals, so neither is ever restored over the other.
+fn snapshot_folder(root: &Path, name: &str) -> PathBuf {
+    let capitals: u64 = name.bytes().take(64).enumerate().filter(|(_, byte)| byte.is_ascii_uppercase()).map(|(at, _)| 1 << at).sum();
+    let apart = format!("{name}{CAPITALS}{capitals:x}");
+    let there: Vec<String> = std::fs::read_dir(root).into_iter().flatten().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+    let taken = || there.iter().any(|folder| folder != name && folder.eq_ignore_ascii_case(name));
+    if there.contains(&apart) || (!there.iter().any(|folder| folder == name) && taken()) { root.join(apart) } else { root.join(name) }
+}
+
+/// What stands between a database's name and its capitals in the name of a `snapshot_folder`; no database Vixen snapshots has it in its name.
+const CAPITALS: char = '+';
+
 impl ServiceManager {
     /// The user's databases on a running MySQL or PostgreSQL, with their snapshots, by name.
     /// Databases that are gone but have snapshots are listed too, so they can be put back.
@@ -104,9 +118,11 @@ impl ServiceManager {
 
         let listed = parse_list(&self.run_captured(&mut command, None).await?);
         let root = self.snapshot_root(&instance);
-        let mut views: Vec<DatabaseView> = listed.into_iter().map(|(name, size)| DatabaseView { snapshots: read_snapshots(&root.join(&name)), name, size: Some(size) }).collect();
+        let mut views: Vec<DatabaseView> =
+            listed.into_iter().map(|(name, size)| DatabaseView { snapshots: read_snapshots(&snapshot_folder(&root, &name)), name, size: Some(size) }).collect();
         for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let folder = entry.file_name().to_string_lossy().into_owned();
+            let name = folder.split(CAPITALS).next().unwrap_or(&folder).to_string();
             let snapshots = read_snapshots(&entry.path());
             if !snapshots.is_empty() && !views.iter().any(|view| view.name == name) {
                 views.push(DatabaseView { name, size: None, snapshots });
@@ -120,7 +136,7 @@ impl ServiceManager {
     pub async fn take_snapshot(&self, id: &str, name: &str) -> Result<Snapshot, String> {
         let instance = self.database_service(id)?;
         check_name(name)?;
-        let dir = self.snapshot_root(&instance).join(name);
+        let dir = snapshot_folder(&self.snapshot_root(&instance), name);
         std::fs::create_dir_all(&dir).map_err(|error| format!("Vixen couldn't make the snapshot folder: {error}"))?;
         let stamp = crate::clock::Stamp::now();
         let file = dir.join(format!("{}.{}", stamp.millis(), if instance.kind() == "mysql" { "sql" } else { "dump" }));
@@ -287,7 +303,7 @@ impl ServiceManager {
 
     /// The snapshot's file, refusing names that would reach outside its folder.
     fn snapshot_file(&self, instance: &Instance, name: &str, snapshot: &str) -> Result<PathBuf, String> {
-        let file = self.snapshot_root(instance).join(name).join(snapshot);
+        let file = snapshot_folder(&self.snapshot_root(instance), name).join(snapshot);
         let plain = !snapshot.is_empty() && snapshot.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') && !snapshot.starts_with('.');
         if plain && file.is_file() { Ok(file) } else { Err("That snapshot isn't there anymore.".into()) }
     }
@@ -371,6 +387,27 @@ mod tests {
         let snapshots = read_snapshots(&dir);
 
         assert_eq!(snapshots.iter().map(|snapshot| (snapshot.id.as_str(), snapshot.size)).collect::<Vec<_>>(), [("1765890000000.sql", 6), ("1765880000000.sql", 5)]);
+    }
+
+    #[test]
+    fn databases_whose_names_differ_only_in_capitals_keep_their_snapshots_apart() {
+        let root = std::env::temp_dir().join(format!("vixen-snapshot-capitals-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let take = |name: &str| {
+            let folder = snapshot_folder(&root, name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("1765880000000.dump"), name).unwrap();
+        };
+        assert_eq!(snapshot_folder(&root, "Shop"), root.join("Shop"), "as an older Vixen named it");
+        for name in ["Shop", "shop", "sHop"] {
+            take(name);
+        }
+        for name in ["Shop", "shop", "sHop"] {
+            assert_eq!(std::fs::read_to_string(snapshot_folder(&root, name).join("1765880000000.dump")).unwrap(), name);
+        }
+        std::fs::remove_dir_all(root.join("Shop")).unwrap();
+        assert_eq!(read_snapshots(&snapshot_folder(&root, "shop")).len(), 1, "it stays where it was");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

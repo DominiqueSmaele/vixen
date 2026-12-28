@@ -217,17 +217,33 @@ fn get_mail(app: AppHandle, store: State<Arc<MailStore>>, id: String) -> Result<
 #[tauri::command]
 fn save_relay(state: State<AppState>, relay: mail_relay::Relay, password: Option<String>) -> Result<(), String> {
     relay.validate()?;
-    match password.as_deref() {
-        Some("") => secrets::delete(mail_relay::PASSWORD_ACCOUNT),
-        Some(password) => secrets::set(mail_relay::PASSWORD_ACCOUNT, password)?,
-        None => {}
+    // The password last, so a server that couldn't be saved never leaves the old one with a new password.
+    let before = {
+        let mut config = state.config.lock().unwrap();
+        let before = config.relay.clone();
+        config.change_and_save(|config| {
+            config.relay = mail_relay::Relay { last_to: before.last_to.clone(), ..relay };
+            Ok(())
+        })?;
+        before
+    };
+    let kept = match password.as_deref() {
+        Some("") => {
+            secrets::delete(mail_relay::PASSWORD_ACCOUNT);
+            Ok(())
+        }
+        Some(password) => secrets::set(mail_relay::PASSWORD_ACCOUNT, password),
+        None => Ok(()),
+    };
+    if let Err(error) = kept {
+        let mut config = state.config.lock().unwrap();
+        config.relay = before;
+        config.save();
+        return Err(error);
     }
     if let Some(password) = password {
         state.keys.lock().unwrap().insert(mail_relay::PASSWORD_ACCOUNT.to_string(), (!password.is_empty()).then_some(password));
     }
-    let mut config = state.config.lock().unwrap();
-    config.relay = mail_relay::Relay { last_to: config.relay.last_to.clone(), ..relay };
-    config.try_save()?;
     Ok(())
 }
 
@@ -299,9 +315,10 @@ async fn set_smtp_port(app: AppHandle, state: State<'_, AppState>, port: u16) ->
         return Err("Choose a port of 1024 or higher.".into());
     }
     {
-        let mut config = state.config.lock().unwrap();
-        config.smtp_port = port;
-        config.try_save()?;
+        state.config.lock().unwrap().change_and_save(|config| {
+            config.smtp_port = port;
+            Ok(())
+        })?;
     }
     start_mail_server(&app, port).await;
     Ok(app.state::<MailServer>().status.lock().unwrap().clone())
@@ -381,19 +398,27 @@ fn save_webhook_settings(
     settings: webhooks::TunnelSettings,
     ngrok_key: Option<String>,
 ) -> Result<webhooks::WebhookStatus, String> {
+    // The key last, so settings that couldn't be saved never leave a new key behind.
+    let before = {
+        let mut config = state.config.lock().unwrap();
+        let before = config.webhooks.clone();
+        config.change_and_save(|config| {
+            config.webhooks = settings;
+            Ok(())
+        })?;
+        before
+    };
     if let (Some(account), Some(key)) = (webhooks::Provider::Ngrok.key_account(), ngrok_key) {
         let key = key.trim().to_string();
         if key.is_empty() {
             secrets::delete(account);
-        } else {
-            secrets::set(account, &key).map_err(|error| format!("Couldn't save the ngrok key: {error}"))?;
+        } else if let Err(error) = secrets::set(account, &key) {
+            let mut config = state.config.lock().unwrap();
+            config.webhooks = before;
+            config.save();
+            return Err(format!("Couldn't save the ngrok key: {error}"));
         }
         state.keys.lock().unwrap().insert(account.to_string(), (!key.is_empty()).then_some(key));
-    }
-    {
-        let mut config = state.config.lock().unwrap();
-        config.webhooks = settings;
-        config.try_save()?;
     }
     Ok(webhooks.status())
 }

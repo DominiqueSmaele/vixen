@@ -637,7 +637,7 @@ function renderAgentMain(): void {
 
     const project = projectOf(agent);
     const { panel, terminal, file, browser } = besideShown(agent);
-    const typingInBrowser = focusedInBrowser();
+    const typeInBrowserAgain = focusedInBrowser();
     main.innerHTML = `
         <header class="topbar" data-tauri-drag-region>
             <div class="crumbs" data-tauri-drag-region>
@@ -674,7 +674,7 @@ function renderAgentMain(): void {
     renderTerminalPanel(agent);
     const browserPanel = $('#browser-panel');
     if (browserPanel) mountBrowser(agent.id, browserPanel);
-    if (typingInBrowser?.isConnected) typingInBrowser.focus({ preventScroll: true });
+    typeInBrowserAgain?.();
     drawFile(diffsShown());
     shownStatusLine = '';
     renderStatusLine();
@@ -3703,20 +3703,35 @@ async function mergePullRequestNow(head: string): Promise<void> {
     toast(await call<string>('merge_pull_request', { id: agent.id, head }));
 }
 
-/** Ask the agent to get its work merged, in words the user can change first. */
-async function askToMerge(agent: AgentView): Promise<void> {
+/** Ask the agent to get its work merged, in words the user can change first; `typed` are theirs from a try that failed. */
+async function askToMerge(agent: AgentView, typed?: string): Promise<void> {
     const result = await showDialog({
         title: 'Ask the agent to merge',
         body: '<p class="dialog-text">It works through conflicts and failed checks in this conversation.</p>',
-        input: { value: Finish.askToMergeText(agent, branchOf(agent.id)), rows: 9, multiline: true },
+        input: { value: typed ?? Finish.askToMergeText(agent, branchOf(agent.id)), rows: 9, multiline: true },
         actions: [
             { label: 'Cancel', value: null },
             { label: 'Send', value: 'send', className: 'button-primary' },
         ],
     });
     const text = result?.value?.trim();
-    if (text) await once(`send:${agent.id}`, () => call('send_to_agent', { id: agent.id, text }));
+    if (!text) return;
+    let sent = false;
+    try {
+        await once(`send:${agent.id}`, async () => {
+            await call('send_to_agent', { id: agent.id, text });
+            sent = true;
+        });
+    } catch {
+        // The toast says why; what was typed isn't lost.
+    }
+    if (sent) return;
+    if (selectedAgent()?.id === agent.id) return askToMerge(agent, text);
+    agentState.drafts[agent.id] = Agents.restoredDraft(text, agentState.drafts[agent.id] ?? '');
 }
+
+/** The words typed for a merge, push or pull request that failed, by that and its task: the next try starts with them. */
+const typedToFinish = new Map<string, string>();
 
 async function mergeAgentNow(): Promise<void> {
     const agent = selectedAgent();
@@ -3729,7 +3744,9 @@ async function mergeAgentNow(): Promise<void> {
     // Everything is merged, also what the Changes view hides: say so.
     const { hidden } = shownFiles(diffsShown() ?? [], agent.id);
     const reviewed = shown || (await call<AgentDiff>('agent_diff', { id: agent.id })).fingerprint;
-    const written = writeCommitMessage(agent, false);
+    const key = `merge:${agent.id}`;
+    const typed = typedToFinish.get(key);
+    const written = typed === undefined ? writeCommitMessage(agent, false) : Promise.resolve(typed);
     const result = await showDialog({
         title: wording.title,
         body: `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, merges it into ${escapeHtml(wording.into)} (<code>${escapeHtml(agent.base_branch)}</code>)${wording.pushes ? ', pushes that' : ''}, and removes the worktree.</p>${hidden ? `<p class="dialog-text dialog-note">Including ${escapeHtml(hiddenLabel(hidden))} in the Changes view.</p>` : ''}`,
@@ -3746,7 +3763,9 @@ async function mergeAgentNow(): Promise<void> {
     try {
         const message = result.value?.trim() || (await written);
         toast(await call<string>('merge_agent', { id: agent.id, message, reviewed }));
+        typedToFinish.delete(key);
     } catch {
+        keepTyped(key, result.value, await written);
         renderSidePanel();
     }
 }
@@ -3888,13 +3907,21 @@ async function restoreFiles(agent: AgentView, entry: number): Promise<void> {
     toast('Files restored.');
 }
 
+/** Keep what the user made of the text `written` for them, for the next try at the action `key` of `typedToFinish`. */
+function keepTyped(key: string, text: string | undefined, written: string): void {
+    const typed = text?.trim();
+    if (typed && typed !== written.trim()) typedToFinish.set(key, typed);
+}
+
 async function openPullRequestNow(): Promise<void> {
     const agent = selectedAgent();
     if (!agent || !Agents.canFinish(agent)) return;
     const pushing = !!agent.pull_request;
     // Everything is committed: there's no message to write, and nothing to ask.
     const onlyPush = pushing && branchOf(agent.id)?.to_commit === 0;
-    const written = onlyPush ? Promise.resolve('') : writeCommitMessage(agent, !pushing);
+    const key = `${pushing ? 'push' : 'pull-request'}:${agent.id}`;
+    const typed = onlyPush ? '' : typedToFinish.get(key);
+    const written = typed === undefined ? writeCommitMessage(agent, !pushing) : Promise.resolve(typed);
     const result = onlyPush
         ? { value: '' }
         : await showDialog({
@@ -3920,9 +3947,11 @@ async function openPullRequestNow(): Promise<void> {
     try {
         const message = result.value?.trim() || (await written);
         const url = await call<string>('open_pull_request', { id: agent.id, message });
+        typedToFinish.delete(key);
         toast(pushing ? 'Pushed to the pull request' : 'Pull request opened');
         if (!pushing) call('open_url', { url }).catch(() => {});
     } catch {
+        keepTyped(key, result.value, await written);
         renderSidePanel();
     }
 }

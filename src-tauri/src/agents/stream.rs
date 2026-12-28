@@ -365,7 +365,7 @@ pub fn user_message(message: &crate::engine::Message) -> String {
     let mut content: Vec<Value> = message
         .images
         .iter()
-        .filter_map(|image| image.base64().map(|data| json!({ "type": "image", "source": { "type": "base64", "media_type": image.media_type, "data": data } })))
+        .filter_map(|image| image.data().map(|(media_type, data)| json!({ "type": "image", "source": { "type": "base64", "media_type": media_type, "data": data } })))
         .collect();
     content.push(json!({ "type": "text", "text": message.text }));
     json!({ "type": "user", "message": { "role": "user", "content": content } }).to_string()

@@ -225,7 +225,13 @@ fn images(html: &str) -> Vec<Image> {
 fn attribute_value(text: &str) -> String {
     match text.chars().next() {
         Some(quote @ ('"' | '\'')) => text[1..].split(quote).next().unwrap_or_default().trim().to_string(),
-        _ => text.split(|c: char| c.is_whitespace() || c == '>' || c == '/').next().unwrap_or_default().to_string(),
+        // The slash that closes the tag isn't part of it: `<img src=logo.png/>`.
+        _ => text
+            .split(|c: char| c.is_whitespace() || c == '>')
+            .next()
+            .map(|value| value.strip_suffix('/').filter(|_| value.len() == text.len()).unwrap_or(value))
+            .unwrap_or_default()
+            .to_string(),
     }
 }
 
@@ -407,5 +413,14 @@ mod tests {
 
         let anyway = check_links(&client().unwrap(), &[format!("{base}/l/1")], true).await;
         assert_eq!((anyway[0].state.clone(), anyway[0].status), (LinkState::Works, Some(200)), "followed when the user asks");
+    }
+
+    #[test]
+    fn an_image_address_without_quotes_is_read_whole() {
+        let hosted = compatibility(Some("<img src=https://cdn.shop.example/logo.png alt=Shop><img src=https://cdn.shop.example/b.png alt=B />"), true);
+        assert!(hosted.is_empty(), "{:?}", titles(&hosted));
+        let closed = attribute_value("https://cdn.shop.example/logo.png/");
+        assert_eq!(closed, "https://cdn.shop.example/logo.png");
+        assert_eq!(titles(&compatibility(Some("<img src=/img/hero.jpg alt=Hero>"), true)), ["Images only this Mac can load"]);
     }
 }

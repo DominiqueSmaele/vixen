@@ -209,7 +209,7 @@ pub const TOOLS: &[Tool] = &[
         description: "List the project's files (ignoring what git ignores) whose path matches a glob such as src/**/*.rs or *.md.",
         schema: || {
             json!({"type": "object", "properties": {
-                "pattern": {"type": "string", "description": "A glob: * matches within a folder, ** across folders."}
+                "pattern": {"type": "string", "description": "A glob: * matches within a folder, ** across folders, {a,b} either."}
             }, "required": ["pattern"]})
         },
     },
@@ -1349,6 +1349,12 @@ fn picture(root: &Path, path: &str, attachments: Option<&Path>) -> Outcome {
                 size.div_ceil(1024 * 1024)
             ));
         }
+        // One that isn't what its name says, such as a pointer to a file kept elsewhere, would make
+        // the provider refuse the conversation.
+        let bytes = std::fs::read(&file).map_err(|e| format!("Couldn't read {path}: {e}"))?;
+        if super::Attachment::type_of(&bytes).is_none() {
+            return Err(format!("{path} is named like a picture, but it holds none a model can read. Look at what it is with `file '{path}'`."));
+        }
         let Some(folder) = attachments else { return super::Attachment::from_path(&file).ok_or_else(|| format!("{path} isn't a picture Vixen can show.")) };
         let name = file.file_name().and_then(|name| name.to_str()).unwrap_or("picture");
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_nanos()).unwrap_or_default();
@@ -1468,9 +1474,55 @@ fn edit(root: &Path, path: &str, replacements: &[Replacement]) -> Result<String,
     Ok(format!("Edited {path} ({total} {}).", if total == 1 { "replacement" } else { "replacements" }))
 }
 
-/// Whether `path` matches a glob: `*` and `?` within a folder, `**` across folders.
-/// A pattern without a slash matches the file name anywhere.
-pub fn glob_match(pattern: &str, path: &str) -> bool {
+/// The most patterns one with braces may stand for; one that has more is taken as it is written.
+const MAX_GLOBS: usize = 256;
+
+/// The patterns `pattern` stands for: `*.{ts,tsx}` is `*.ts` and `*.tsx`. Braces without a comma
+/// in them are part of a name.
+fn globs(pattern: &str) -> Vec<String> {
+    let mut done = Vec::new();
+    let mut open = vec![pattern.to_string()];
+    while let Some(next) = open.pop() {
+        if done.len() + open.len() >= MAX_GLOBS {
+            return vec![pattern.to_string()];
+        }
+        match alternatives(&next) {
+            Some(more) => open.extend(more.into_iter().rev()),
+            None => done.push(next),
+        }
+    }
+    done
+}
+
+/// `pattern` once for each choice of its first braces that have any; None when no braces do.
+fn alternatives(pattern: &str) -> Option<Vec<String>> {
+    for (start, _) in pattern.match_indices('{') {
+        let (mut depth, mut from, mut choices) = (0, start + 1, Vec::new());
+        for (at, c) in pattern[start..].char_indices().map(|(at, c)| (start + at, c)) {
+            match c {
+                '{' => depth += 1,
+                ',' if depth == 1 => {
+                    choices.push(&pattern[from..at]);
+                    from = at + 1;
+                }
+                '}' if depth == 1 => {
+                    if choices.is_empty() {
+                        break;
+                    }
+                    choices.push(&pattern[from..at]);
+                    return Some(choices.into_iter().map(|choice| format!("{}{choice}{}", &pattern[..start], &pattern[at + 1..])).collect());
+                }
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Whether `path` matches a glob without choices in braces (`globs`): `*` and `?` within a folder,
+/// `**` across folders. A pattern without a slash matches the file name anywhere.
+fn glob_match(pattern: &str, path: &str) -> bool {
     fn matches(pattern: &[char], text: &[char]) -> bool {
         match (pattern.first(), text.first()) {
             (None, None) => true,
@@ -1503,7 +1555,8 @@ async fn glob(root: &Path, pattern: &str) -> Result<String, String> {
         .await
         .map_err(|e| e.to_string())?;
     let listing = String::from_utf8_lossy(&output.stdout);
-    let found: Vec<&str> = listing.split('\0').filter(|path| !path.is_empty() && glob_match(pattern, path)).collect();
+    let patterns = globs(pattern);
+    let found: Vec<&str> = listing.split('\0').filter(|path| !path.is_empty() && patterns.iter().any(|pattern| glob_match(pattern, path))).collect();
     if found.is_empty() {
         return Ok(format!("No files match {pattern}."));
     }
@@ -1549,8 +1602,7 @@ async fn grep_attached(folder: &Path, pattern: &str, file: &Path) -> Result<Stri
 
 async fn found_by_grep(folder: &Path, pattern: &str, args: &[String]) -> Result<String, String> {
     // Names as they are, also with other letters than ASCII's.
-    let settings = crate::agents::git::SAFE_SETTINGS.into_iter().chain(["-c", "core.quotePath=false"]);
-    let output = tokio::process::Command::new("git").args(settings).args(args).current_dir(folder).output().await.map_err(|e| e.to_string())?;
+    let output = tokio::process::Command::new("git").args(crate::agents::git::SAFE_SETTINGS).args(args).current_dir(folder).output().await.map_err(|e| e.to_string())?;
     match output.status.code() {
         Some(0) => Ok(cut(&String::from_utf8_lossy(&output.stdout))),
         Some(1) => Ok(format!("No matches for {pattern}.")),
@@ -1966,7 +2018,7 @@ mod tests {
         assert_eq!(image.media_type, "image/png");
         assert!(image.path.starts_with(&kept), "a copy is shown: {}", image.path.display());
         std::fs::remove_file(root.join("shot.PNG")).unwrap();
-        assert!(image.base64().is_some(), "the conversation keeps the picture once the file is gone");
+        assert!(image.data().is_some(), "the conversation keeps the picture once the file is gone");
 
         let in_place = run("Read", &json!({"file_path": "shot.PNG"}), &tools(&root)).await;
         assert!(in_place.is_error && in_place.output.contains("shot.PNG"), "{}", in_place.output);
@@ -2065,6 +2117,12 @@ mod tests {
         assert!(glob_match("**/*.md", "README.md"));
         assert!(glob_match("ma?n.rs", "src/main.rs"));
         assert!(!glob_match("*.md", "src/main.rs"));
+
+        assert_eq!(globs("src/**/*.{ts,tsx}"), ["src/**/*.ts", "src/**/*.tsx"]);
+        assert_eq!(globs("{a,b{c,d}}/{x,}.rs"), ["a/x.rs", "a/.rs", "bc/x.rs", "bc/.rs", "bd/x.rs", "bd/.rs"]);
+        assert_eq!(globs("routes/{id}/{a,b}.ts"), ["routes/{id}/a.ts", "routes/{id}/b.ts"], "a folder can be named so");
+        assert_eq!(globs("{a,b"), ["{a,b"]);
+        assert_eq!(globs(&"{a,b}".repeat(40)).len(), 1, "more than anyone means");
     }
 
     #[tokio::test]
@@ -2667,5 +2725,24 @@ mod tests {
         ] {
             assert!(is_risky(risky), "{risky}");
         }
+    }
+
+    #[tokio::test]
+    async fn read_refuses_a_file_that_is_only_named_like_a_picture() {
+        let root = project("not-a-picture");
+        std::fs::write(root.join("logo.png"), "version https://git-lfs.github.com/spec/v1\n").unwrap();
+        let read = run("Read", &json!({"file_path": "logo.png"}), &tools(&root).with_attachments(root.join("kept"))).await;
+        assert!(read.is_error && read.image.is_none() && read.output.contains("named like a picture"), "{}", read.output);
+    }
+
+    #[tokio::test]
+    async fn glob_finds_the_files_of_every_choice_in_braces() {
+        let root = project("glob-braces");
+        for name in ["a.ts", "b.tsx", "c.js"] {
+            std::fs::write(root.join(name), "x").unwrap();
+        }
+        std::process::Command::new("git").args(["init", "--quiet"]).current_dir(&root).status().unwrap();
+        let found = run("Glob", &json!({"pattern": "*.{ts,tsx}"}), &tools(&root)).await.output;
+        assert!(found.contains("a.ts") && found.contains("b.tsx") && !found.contains("c.js"), "{found}");
     }
 }

@@ -18,6 +18,7 @@ mod commands;
 mod continue_all;
 mod dev_servers;
 mod edit_file;
+mod engine_refusals;
 mod engine_replies;
 mod finish;
 mod hold;
@@ -6147,11 +6148,12 @@ fn real_api_options(mut options: AgentOptions) -> AgentOptions {
     let provider = config
         .providers
         .iter()
-        .filter(|provider| provider.enabled && !crate::providers::is_claude_code(&provider.id))
+        .filter(|provider| provider.enabled && !provider.kind().builtin)
         .find(|provider| wanted.as_ref().is_none_or(|wanted| provider.kind == *wanted || provider.name.to_lowercase() == *wanted))
         .expect("an API provider set up in Vixen's settings (or the one VIXEN_TEST_PROVIDER names)");
     let key = crate::secrets::get(&provider.id);
-    let endpoint = crate::providers::endpoint(provider, key.as_deref()).expect("the provider's key is in the Keychain");
+    assert!(key.is_some() || !provider.kind().needs_key(), "no key for {} in the Keychain: add it in the Settings of the Vixen this repository builds", provider.name);
+    let endpoint = crate::providers::endpoint(provider, key.as_deref()).expect("only coding CLIs have no endpoint");
     let model = std::env::var("VIXEN_TEST_MODEL").unwrap_or_else(|_| {
         match provider.kind.as_str() {
             "anthropic" => "claude-haiku-5-5",
@@ -6751,7 +6753,9 @@ async fn continues_after_vixen_is_killed_mid_turn(runtime: Runtime) {
 
     // Kill it once the first step is done and the second is running.
     let saved_agent = || {
-        let file = std::fs::read_dir(root.join("data/agents")).ok()?.flatten().find(|entry| entry.path().extension().is_some_and(|extension| extension == "json"))?;
+        // Not the conversation Vixen's engine keeps beside it, in `<id>.engine.json`.
+        let is_task = |name: &str| name.strip_suffix(".json").is_some_and(|id| !id.contains('.'));
+        let file = std::fs::read_dir(root.join("data/agents")).ok()?.flatten().find(|entry| entry.file_name().to_str().is_some_and(is_task))?;
         serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(file.path()).ok()?).ok()
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(300);
@@ -8918,8 +8922,10 @@ fn watching_gh(fixture: &Fixture) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let (bin, root) = (fixture.test.root.join("bin"), fixture.test.root.clone());
     std::fs::create_dir_all(&bin).unwrap();
-    let script =
-        format!("#!/bin/sh\necho \"$1 $2\" >> '{root}/gh.log'\ncase \"$1\" in\n  pr) cat '{root}/pr.json' ;;\n  api) cat '{root}/inline.json' ;;\nesac\n", root = root.display());
+    let script = format!(
+        "#!/bin/sh\necho \"$1 $2 $3\" >> '{root}/gh.log'\ncase \"$1\" in\n  pr) cat '{root}/pr.json' ;;\n  api) cat '{root}/inline.json' ;;\nesac\n",
+        root = root.display()
+    );
     std::fs::write(bin.join("gh"), script).unwrap();
     std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
     root
@@ -8958,7 +8964,7 @@ async fn an_agent_hears_once_about_failed_checks_and_comments_on_its_pull_reques
     assert!(sent.contains("[GitHub] News on your pull request https://github.com/acme/app/pull/7"), "{sent}");
     assert!(sent.contains("The check “tests” failed.") && sent.contains("ann commented on a.rs line 2: “Rename this.”"), "{sent}");
     let asked = std::fs::read_to_string(root.join("gh.log")).unwrap();
-    assert!(asked.contains("pr view") && asked.contains("api repos/acme/app/pulls/7/comments"), "{asked}");
+    assert!(asked.contains("pr view") && asked.contains("api repos/acme/app/pulls/7/comments?per_page=100 --paginate"), "{asked}");
 
     fixture.manager.check_pull_requests().await;
     let again = std::fs::read_to_string(root.join("claude.log.stdin")).unwrap();
@@ -10341,4 +10347,24 @@ fn what_the_spending_limit_held_in_an_older_vixen_still_loads() {
     assert!(held.unheard.is_empty());
     let empty: crate::agents::total_limit::HeldBack = serde_json::from_str("{}").unwrap();
     assert!(empty.unheard.is_empty());
+}
+
+#[tokio::test]
+async fn forking_from_before_an_update_shows_none_of_mains_newer_commits_as_undone() {
+    let fixture = Fixture::new("fork-update");
+    let id = fixture.manager.create(&fixture.project.id, "Look around").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.send(&id, "please-write a file").unwrap();
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    std::fs::write(fixture.test.repo.join("other.txt"), "main moved\n").unwrap();
+    git::run(&fixture.test.repo, &["add", "."]).unwrap();
+    git::run(&fixture.test.repo, &["commit", "--quiet", "-m", "Main moved"]).unwrap();
+    fixture.manager.update_from_base(&id).await.unwrap();
+
+    let entry = user_entries(&fixture, &id)[1];
+    let fork = fixture.manager.fork(&id, Some(entry)).unwrap().agent;
+    let fork = fixture.wait_for(&fork.id, AgentStatus::Idle).await.agent;
+    assert!(git::is_ancestor(&fork.worktree, &fork.base_commit, "HEAD"), "its changes count from a commit it has");
+    let files: Vec<String> = fixture.manager.diff(&fork.id).await.unwrap().files.into_iter().map(|file| file.path).collect();
+    assert!(files.is_empty(), "{files:?}");
 }

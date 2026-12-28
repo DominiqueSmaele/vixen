@@ -119,6 +119,28 @@ pub struct Open {
     /// Claude Code reports may have it in it.
     #[serde(default)]
     left: f64,
+    /// How much of `left` is in the agent's own cost already. Nothing for what an older Vixen left.
+    #[serde(default)]
+    in_cost: f64,
+}
+
+impl Open {
+    /// The turn that runs won't tell its cost anymore. What was counted of it, for the agent's own cost.
+    fn leave(&mut self) -> f64 {
+        let counted = std::mem::take(&mut self.counted);
+        self.left += counted;
+        self.in_cost += counted;
+        counted
+    }
+}
+
+/// What the end of a turn says about the agent's own cost, besides the turn's cost itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Settled {
+    /// The turn told no cost: what was counted while it ran.
+    pub unfinished: f64,
+    /// The turn's cost has this in it from an earlier one, which the agent's cost has already.
+    pub told_again: f64,
 }
 
 /// The stretch a spending limit is about.
@@ -438,17 +460,18 @@ impl Ledger {
     }
 
     /// Agent `id`'s turn ended, and cost `cost` in all: count what wasn't yet.
-    pub fn settle(&mut self, today: &str, id: &str, cost: &Turn) {
+    pub fn settle(&mut self, today: &str, id: &str, cost: &Turn) -> Settled {
         // An error that says nothing of the cost: what was counted stands, until a total has it.
         if cost.cost_usd <= 0.0 || !cost.cost_usd.is_finite() {
-            self.run_ended(id);
-            return;
+            return Settled { unfinished: self.run_ended(id), told_again: 0.0 };
         }
         let open = self.open.remove(id).unwrap_or_default();
         let mut rest = cost.cost_usd - open.counted;
         // More than this turn's requests told: Claude Code restored what an earlier one spent, which
         // counts already. Without a restored total there's next to nothing here.
+        let mut told_again = 0.0;
         if rest > 0.0 {
+            told_again = rest.min(open.in_cost);
             rest -= rest.min(open.left);
         }
         if rest > 0.0 {
@@ -456,21 +479,20 @@ impl Ledger {
         } else if open.estimate {
             self.take_back(today, &Turn { cost_usd: -rest, ..*cost });
         }
+        Settled { unfinished: 0.0, told_again }
     }
 
     /// Agent `id`'s process ended: what was counted of a turn it didn't finish stays spent.
-    pub fn run_ended(&mut self, id: &str) {
-        if let Some(open) = self.open.get_mut(id) {
-            open.left += std::mem::take(&mut open.counted);
-        }
+    /// Returns that, for the agent's own cost.
+    pub fn run_ended(&mut self, id: &str) -> f64 {
+        self.open.get_mut(id).map_or(0.0, Open::leave)
     }
 
-    /// Vixen opened again: no turn runs. `exists` tells the agents there still are.
-    pub fn settle_after_closing(&mut self, exists: impl Fn(&str) -> bool) {
+    /// Vixen opened again: no turn runs. `exists` tells the agents there still are. Returns what
+    /// was counted of the turn each didn't finish, for the agents' own costs.
+    pub fn settle_after_closing(&mut self, exists: impl Fn(&str) -> bool) -> Vec<(String, f64)> {
         self.open.retain(|id, _| exists(id));
-        for open in self.open.values_mut() {
-            open.left += std::mem::take(&mut open.counted);
-        }
+        self.open.iter_mut().map(|(id, open)| (id.clone(), open.leave())).filter(|(_, counted)| *counted > 0.0).collect()
     }
 
     /// Take back what was estimated too high, from the latest days it was counted on.
@@ -857,5 +879,27 @@ mod tests {
         let ledger: Ledger = serde_json::from_str(old).unwrap();
         assert!(ledger.open.is_empty() && ledger.lifted.is_empty());
         assert_eq!(total(&ledger), 0.25);
+    }
+
+    #[test]
+    fn a_turn_that_never_told_its_cost_counts_once_towards_its_tasks_own_cost() {
+        let mut ledger = Ledger::default();
+        ledger.charge(TODAY, "a", &turn(2.0), true);
+        assert_eq!(ledger.run_ended("a"), 2.0);
+        assert_eq!(ledger.run_ended("a"), 0.0, "ending twice, as a kill and its exit, adds it once");
+        // The next total has it in it: the task's cost has that part already.
+        assert_eq!(ledger.settle(TODAY, "a", &turn(3.0)), Settled { unfinished: 0.0, told_again: 2.0 });
+        assert_eq!(ledger.settle(TODAY, "a", &turn(1.0)), Settled::default());
+
+        ledger.charge(TODAY, "b", &turn(2.0), true);
+        assert_eq!(ledger.settle(TODAY, "b", &turn(0.0)), Settled { unfinished: 2.0, told_again: 0.0 }, "an error that tells no cost");
+    }
+
+    #[test]
+    fn a_turn_an_older_vixen_left_open_reads_back_as_not_in_its_tasks_cost() {
+        let old = r#"{"days":[],"open":{"a":{"counted":0.0,"estimate":true,"left":2.0}}}"#;
+        let mut ledger: Ledger = serde_json::from_str(old).unwrap();
+        assert_eq!(ledger.settle(TODAY, "a", &turn(3.0)), Settled::default(), "nothing to take off");
+        assert_eq!(total(&ledger), 1.0);
     }
 }

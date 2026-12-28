@@ -492,8 +492,8 @@ impl Hub {
                 let arguments = if params["arguments"].is_object() { params["arguments"].clone() } else { json!({}) };
                 let outcome = self.call_for(token, caller, &id, name, arguments).await;
                 let mut content = vec![json!({ "type": "text", "text": outcome.output })];
-                if let Some(data) = outcome.image.as_ref().and_then(crate::engine::Attachment::base64) {
-                    content.push(json!({ "type": "image", "data": data, "mimeType": outcome.image.as_ref().map(|image| image.media_type.as_str()) }));
+                if let Some((media_type, data)) = outcome.image.as_ref().and_then(crate::engine::Attachment::data) {
+                    content.push(json!({ "type": "image", "data": data, "mimeType": media_type }));
                 }
                 Ok(json!({ "content": content, "isError": outcome.is_error }))
             }

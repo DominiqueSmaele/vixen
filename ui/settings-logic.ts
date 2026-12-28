@@ -422,6 +422,17 @@ function withPreference<T extends object>(preferences: T, key: string, value: un
     return { ...preferences, [key]: value };
 }
 
+/**
+ * `now` once a save that would have turned `before` into `tried` failed: only what that save
+ * changed goes back, and not where it was changed again since.
+ */
+function withoutChange<T extends object>(now: T, before: T, tried: T): T {
+    const current = new Map<string, unknown>(Object.entries(now));
+    const old = new Map<string, unknown>(Object.entries(before));
+    const back = Object.entries(tried).filter(([key, value]) => value !== old.get(key) && current.get(key) === value);
+    return { ...now, ...Object.fromEntries(back.map(([key]) => [key, old.get(key)])) };
+}
+
 /** A valid SMTP port, or null. Ports below 1024 need root on macOS. */
 /** What a port field that holds no usable port says. */
 const PORT_PROBLEM = 'Use a port between 1024 and 65535.';
@@ -892,6 +903,7 @@ export {
     followsNewest,
     choiceKind,
     withPreference,
+    withoutChange,
     parsePort,
     PORT_PROBLEM,
     sections,

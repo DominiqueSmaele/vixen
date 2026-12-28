@@ -43,15 +43,7 @@ fn github(launch: &Launch, folder: &std::path::Path, endpoint: &str, fields: &[(
         let error = String::from_utf8_lossy(&output.stderr);
         return Err(format!("gh couldn't look on GitHub: {}", error.trim().lines().last().unwrap_or("it failed")));
     }
-    // Each page is a list of its own, unless gh joined them.
-    let mut found = Vec::new();
-    for page in serde_json::Deserializer::from_slice(&output.stdout).into_iter::<Value>() {
-        match page.map_err(|e| format!("gh answered in a way Vixen can't read: {e}"))? {
-            Value::Array(items) => found.extend(items),
-            other => found.push(other),
-        }
-    }
-    Ok(found)
+    pull_request::joined(&output.stdout)
 }
 
 /// The issues or pull requests in `list` whose author may start tasks, oldest first.

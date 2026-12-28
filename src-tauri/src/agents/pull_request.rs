@@ -353,13 +353,26 @@ pub(super) fn view(launch: &Launch, url: &str) -> Result<Value, String> {
     answer(&gh(launch)?, launch, &["pr", "view", url, "--json", fields], ANSWER_TIMEOUT)
 }
 
+/// The items of every page `gh api --paginate` printed. Each page is a list of its own, unless gh joined them.
+pub(super) fn joined(pages: &[u8]) -> Result<Vec<Value>, String> {
+    let mut found = Vec::new();
+    for page in serde_json::Deserializer::from_slice(pages).into_iter::<Value>() {
+        match page.map_err(|e| format!("gh answered in a way Vixen can't read: {e}"))? {
+            Value::Array(items) => found.extend(items),
+            other => found.push(other),
+        }
+    }
+    Ok(found)
+}
+
 /// The comments on lines of the pull request at `url`. Null when GitHub doesn't give them.
 pub(super) fn inline_comments(launch: &Launch, url: &str) -> Value {
     // https://github.com/OWNER/REPO/pull/N → repos/OWNER/REPO/pulls/N/comments
     let parts: Vec<&str> = url.trim_end_matches('/').rsplit('/').take(4).collect();
     let [number, "pull", repo, owner] = parts.as_slice() else { return Value::Null };
-    let path = format!("repos/{owner}/{repo}/pulls/{number}/comments");
-    gh(launch).and_then(|gh| answer(&gh, launch, &["api", &path], ANSWER_TIMEOUT)).unwrap_or(Value::Null)
+    // GitHub gives the oldest first, a page at a time: the new ones are on the last.
+    let path = format!("repos/{owner}/{repo}/pulls/{number}/comments?per_page=100");
+    gh(launch).and_then(|gh| run(&gh, launch, &["api", &path, "--paginate"], ANSWER_TIMEOUT)).and_then(|pages| joined(&pages)).map_or(Value::Null, Value::Array)
 }
 
 /// Ask `gh` about the pull request at `url` and the comments on its lines, as JSON.
@@ -623,5 +636,15 @@ mod tests {
         pushed["headRefOid"] = json!("def");
         let message = tell("u", read(&pushed, &Value::Null), &mut watch).unwrap();
         assert!(message.contains("“tests” failed") && !message.contains("Can this have a test?"), "{message}");
+    }
+
+    #[test]
+    fn comments_on_every_page_are_read_whether_or_not_gh_joined_the_pages() {
+        let ids = |pages: &str| joined(pages.as_bytes()).unwrap().iter().filter_map(|item| item["id"].as_i64()).collect::<Vec<_>>();
+        assert_eq!(ids(r#"[{"id":1},{"id":2}][{"id":3}]"#), [1, 2, 3]);
+        assert_eq!(ids("[{\"id\":1}]\n[{\"id\":2}]\n"), [1, 2]);
+        assert_eq!(ids(r#"[{"id":1},{"id":2}]"#), [1, 2]);
+        assert!(ids("[]").is_empty() && ids("").is_empty());
+        assert!(joined(br#"[{"id":1}][{"id""#).is_err(), "a page cut short isn't taken for all there is");
     }
 }

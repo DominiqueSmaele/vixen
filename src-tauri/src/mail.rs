@@ -458,7 +458,7 @@ pub fn links(html: &str) -> Vec<String> {
 pub fn text_links(text: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for word in text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"')) {
-        let Some(at) = word.find("http://").or_else(|| word.find("https://")) else { continue };
+        let Some(at) = ["http://", "https://"].into_iter().filter_map(|scheme| word.find(scheme)).min() else { continue };
         let link = word[at..].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '\'']);
         if link.len() > "https://".len() && !found.iter().any(|seen| seen == link) {
             found.push(link.to_string());
@@ -838,5 +838,11 @@ mod tests {
         let titles = |id: &str| store.peek(id).unwrap().issues.into_iter().map(|issue| issue.title).collect::<Vec<_>>();
         assert_eq!(titles(&html_only.id), ["No plain-text version"]);
         assert!(titles(&both.id).is_empty());
+    }
+
+    #[test]
+    fn a_link_that_holds_another_in_its_query_is_kept_whole() {
+        assert_eq!(text_links("Confirm: https://shop.test/go?to=http://blog.test/a."), ["https://shop.test/go?to=http://blog.test/a"]);
+        assert_eq!(text_links("(http://shop.test/go?to=https://blog.test)"), ["http://shop.test/go?to=https://blog.test"]);
     }
 }

@@ -768,7 +768,10 @@ enum Sender {
     /// The same for all such tasks at once: only while its turn is claimed, and not to one on hold.
     ContinueAll,
     /// Vixen, having a task the daily or weekly spending limit held go on: only while it still waits.
-    WithinTotal,
+    WithinTotal {
+        /// How many of the messages held back for it are in its words.
+        told: usize,
+    },
     /// Vixen, having a task the Claude limit stopped go on on the account the user picked.
     Moved,
     /// The user, asking again what the reply at `reply` answered: only while it is the last.
@@ -1163,7 +1166,8 @@ impl AgentManager {
         let usage = plan_usage::PlanUsage::load(data_dir.join(plan_usage::CLAUDE_FILE));
         let codex_usage = plan_usage::PlanUsage::load(data_dir.join(plan_usage::CODEX_FILE));
         let mut ledger: spending::Ledger = crate::config::read_or_set_aside(&data_dir.join(SPENDING_FILE)).unwrap_or_default();
-        ledger.settle_after_closing(|id| agents.contains_key(id));
+        let unfinished = ledger.settle_after_closing(|id| agents.contains_key(id));
+        count_unfinished_turns(&data_dir, &ledger, &mut agents, &unfinished);
         let code_maps = crate::code_map::CodeMaps::new(data_dir.join("code_maps"));
         let accounts = accounts::Accounts::load(&data_dir);
         let launch_slot = Arc::new(OnceLock::new());
@@ -2013,7 +2017,7 @@ impl AgentManager {
                 return Err(account_switch::MOVING);
             }
             // Only the user, or news for them, brings a task back from hold: the start below does.
-            if held && matches!(sender, Sender::AfterLimit | Sender::WithinTotal | Sender::ByItself | Sender::ContinueAll) {
+            if held && matches!(sender, Sender::AfterLimit | Sender::WithinTotal { .. } | Sender::ByItself | Sender::ContinueAll) {
                 return Err(hold::HELD);
             }
             if sender == Sender::Moved && !account_switch::take_off(&mut saved.agent) {
@@ -2028,7 +2032,7 @@ impl AgentManager {
             if sender == Sender::AfterLimit && saved.agent.limit_wait.is_none() {
                 return Err(limits::NOT_WAITING);
             }
-            if sender == Sender::WithinTotal && !saved.agent.limit_wait.is_some_and(|wait| wait.spending) {
+            if matches!(sender, Sender::WithinTotal { .. }) && !saved.agent.limit_wait.is_some_and(|wait| wait.spending) {
                 return Err(limits::NOT_WAITING);
             }
             // And for one that Vixen closed on: another click or message had it go on, or a hold
@@ -2063,8 +2067,11 @@ impl AgentManager {
                 saved.held_back.unheard = std::mem::take(&mut held_back.unheard);
             }
             let first = held_back.first.map(|first| (first, first_attached(&saved.transcript)));
-            // Its own words have them already when that's what it goes on with.
-            let missed = if sender == Sender::WithinTotal { Vec::new() } else { held_back.messages };
+            // Its own words have them already when that's what it goes on with, but for any that came since.
+            let missed = match sender {
+                Sender::WithinTotal { told } => held_back.messages.split_off(told.min(held_back.messages.len())),
+                _ => held_back.messages,
+            };
             let shown: Vec<usize> =
                 missed.iter().map(|text| saved.transcript.push(Entry::User { text: text.clone(), images: Vec::new(), files: Vec::new(), typed_by_user: Some(false) })).collect();
             Ok((
@@ -2860,7 +2867,7 @@ impl AgentManager {
         let process = self.running.lock().unwrap().remove(id);
         if let Some(process) = process {
             self.killed.lock().unwrap().insert(process.token);
-            self.spending.lock().unwrap().run_ended(id);
+            self.count_unfinished_turn(id);
             self.stopping.lock().unwrap().remove(id);
             if let Some(abort) = process.abort {
                 abort.abort();
@@ -3424,6 +3431,25 @@ fn without_denied(mut snapshot: crate::code_map::Snapshot, rules: &Rules, folder
             .retain(|file| !denied("Read", json!({ "file_path": file.path })) && !denied("Grep", json!({ "path": file.path })) && !denied("Glob", json!({ "path": file.path })));
     }
     snapshot
+}
+
+/// Add to each agent's cost what was counted of the turn it was in when Vixen closed (`unfinished`), and save
+/// both. The ledger first: should Vixen stop in between, nothing is ever added twice.
+fn count_unfinished_turns(data_dir: &Path, ledger: &spending::Ledger, agents: &mut HashMap<String, Saved>, unfinished: &[(String, f64)]) {
+    if unfinished.is_empty() {
+        return;
+    }
+    let ledger = serde_json::to_string(ledger).map_err(|e| e.to_string()).and_then(|json| write_atomically(&data_dir.join(SPENDING_FILE), &json));
+    if let Err(error) = &ledger {
+        eprintln!("{error}");
+    }
+    for (id, cost_usd) in unfinished {
+        let Some(saved) = agents.get_mut(id) else { continue };
+        saved.agent.cost_usd += cost_usd;
+        if let (Ok(()), Ok(json)) = (&ledger, serde_json::to_string(saved)) {
+            write_atomically_or_log(&data_dir.join("agents").join(format!("{id}.json")), &json);
+        }
+    }
 }
 
 pub(crate) fn write_atomically(path: &Path, contents: &str) -> Result<(), String> {

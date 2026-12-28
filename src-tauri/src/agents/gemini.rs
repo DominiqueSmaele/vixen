@@ -415,7 +415,7 @@ impl Protocol for Gemini {
 /// A message as ACP prompt blocks: its text, then its images.
 fn prompt_blocks(message: &Message) -> Vec<Value> {
     let mut blocks = vec![json!({ "type": "text", "text": message.text })];
-    blocks.extend(message.images.iter().filter_map(|image| image.base64().map(|data| json!({ "type": "image", "mimeType": image.media_type, "data": data }))));
+    blocks.extend(message.images.iter().filter_map(|image| image.data().map(|(media_type, data)| json!({ "type": "image", "mimeType": media_type, "data": data }))));
     blocks
 }
 

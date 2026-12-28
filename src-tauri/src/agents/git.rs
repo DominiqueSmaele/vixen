@@ -9,7 +9,8 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 /// Given to every git command Vixen runs. It runs them outside the sandbox, in worktrees that
 /// agents' commands change, so it never starts the file watcher a repository's settings name.
-pub const SAFE_SETTINGS: [&str; 2] = ["-c", "core.fsmonitor=false"];
+/// File names come as they are, `café.txt` rather than quoted with its letters as numbers.
+pub const SAFE_SETTINGS: [&str; 4] = ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false"];
 
 /// Also given to git in a worktree of an agent's, which may hold a repository the agent made,
 /// with settings of its own: git goes into such a submodule for none of these.
@@ -614,7 +615,7 @@ pub fn described_changes(worktree: &Path, from: &str) -> Result<(String, String)
 /// `diff::parse` reads them, whatever the user's git settings: `a/` and `b/` before them, no
 /// other program making the diff, and names outside ASCII as they are.
 pub fn diff_trees(worktree: &Path, options: &[&str], from: &str, tree: &str) -> Result<String, String> {
-    let mut args = vec!["-c", "core.quotePath=false", "--no-optional-locks", "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"];
+    let mut args = vec!["--no-optional-locks", "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"];
     args.extend_from_slice(options);
     args.extend_from_slice(&[from, tree]);
     run(worktree, &args)
@@ -1286,6 +1287,19 @@ pub mod tests {
         assert_eq!(conflicts(&first, &ours, "main").unwrap(), ["list.txt"]);
         assert_eq!(conflicts(&second, &theirs, "main").unwrap(), Vec::<String>::new());
         assert!(conflicts(&first, &ours, "no-such-branch").is_err(), "what git can't tell is an error, not a clean merge");
+    }
+
+    #[test]
+    fn a_conflict_names_its_file_as_it_is_written() {
+        let test = TestRepo::new("conflict-name");
+        let worktree = test.worktree("one");
+        create_worktree(&test.repo, &worktree, "vixen/one", "main").unwrap();
+        std::fs::write(worktree.join("café.txt"), "mine\n").unwrap();
+        std::fs::write(test.repo.join("café.txt"), "theirs\n").unwrap();
+        run(&test.repo, &["add", "."]).unwrap();
+        run(&test.repo, &["commit", "--quiet", "-m", "Theirs"]).unwrap();
+        let ours = snapshot(&worktree).unwrap();
+        assert_eq!(conflicts(&worktree, &ours, "main").unwrap(), ["café.txt"]);
     }
 
     #[test]
