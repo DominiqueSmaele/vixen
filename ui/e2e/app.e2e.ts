@@ -3781,6 +3781,42 @@ test('while the agent writes, the reader can scroll up and stay there, and its r
     await page.waitFor(`document.querySelectorAll('.message-assistant:last-child .message-copy').length === 1`, 'the finished reply to get its Copy button');
 });
 
+test('a conversation opens at its newest words, also once its pictures load, and an arrow leads back there from far up', async () => {
+    const shared = agent({ id: 'shared', project_id: 'shop', title: 'Fix the header', status: 'idle' });
+    const long = Array.from({ length: 80 }, (_, line) => `Line ${line} of the reply.`).join('\n\n');
+    const transcript: Entry[] = [
+        { kind: 'user', text: 'The header overlaps.', images: ['/attachments/shared/header.png'] },
+        { kind: 'assistant', text: long },
+        { kind: 'user', text: 'And here.', images: ['/attachments/shared/footer.png'] },
+    ];
+    const page = await open({ agents: [shared], transcripts: { shared: transcript } }, { width: 1000, height: 600 });
+    await openTask(page, 'shared');
+    const fromBottom = `(() => { const body = document.querySelector('#agent-body'); return body.scrollHeight - body.scrollTop - body.clientHeight; })()`;
+    const picturesLoaded = `[...document.querySelectorAll('.message-image')].length === 2 && [...document.querySelectorAll('.message-image')].every((image) => image.naturalWidth > 0)`;
+    await page.waitFor(picturesLoaded, 'the pictures');
+    await page.waitFor(`${fromBottom} < 2`, 'the newest words, under the pictures');
+    expect(await page.visible('#to-latest'), 'no arrow at the bottom').toBe(false);
+
+    // Less room, as when the finish bar appears.
+    await page.eval(`document.querySelector('#finish-bar').style.height = '90px'`);
+    await page.waitFor(`document.querySelector('#finish-bar').offsetHeight === 90 && ${fromBottom} < 2`, 'it to stay at the newest words');
+
+    await page.eval(`document.querySelector('#agent-body').scrollTop -= 100`);
+    await page.waitFor(`${fromBottom} > 90`, 'a short scroll up');
+    expect(await page.visible('#to-latest'), 'no arrow close to the bottom').toBe(false);
+    await page.eval(`document.querySelector('#agent-body').scrollTop = 0`);
+    await page.waitFor(`!document.querySelector('#to-latest').hidden`, 'the arrow');
+    // The room changing again leaves a reader who scrolled up where they are.
+    await page.eval(`new Promise((done) => {
+        document.querySelector('#finish-bar').style.height = '';
+        requestAnimationFrame(() => requestAnimationFrame(() => done(true)));
+    })`);
+    expect(await page.eval<number>(`document.querySelector('#agent-body').scrollTop`), 'the reader stays put').toBe(0);
+
+    await page.click('#to-latest');
+    await page.waitFor(`${fromBottom} < 2 && document.querySelector('#to-latest').hidden`, 'the newest words again');
+});
+
 test('a project’s check is set in its settings, says when it runs, and a failure reads as the check’s', async () => {
     const busy = agent({ id: 'busy', project_id: 'shop', title: 'Fix the cart', branch: 'vixen/fix-the-cart', base_commit: 'abc123', status: 'working', running: true });
     const check: Entry = { kind: 'tool', id: 'c1', name: 'Check', summary: 'npm test', input: { command: 'npm test' }, output: null, is_error: false };

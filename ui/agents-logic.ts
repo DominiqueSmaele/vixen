@@ -1384,6 +1384,11 @@ export function followsAfterScroll(following: boolean, previousTop: number, top:
     return following;
 }
 
+/** Whether the reader is far enough up to offer a way back to the newest text: more than a screenful, of `height` pixels. */
+export function isFarUp(fromBottom: number, height: number): boolean {
+    return height > 0 && fromBottom > height;
+}
+
 /** The tasks that go when `id` is discarded or deleted: it, and the agents it started, theirs too. */
 export function goingWith(agents: Pick<AgentView, 'id' | 'parent_id'>[], id: string): string[] {
     const going = [id];

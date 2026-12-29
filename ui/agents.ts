@@ -295,6 +295,7 @@ const agentIcons = {
     branch: '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M18 10c0 4-6 3-11.5 7.5"/></svg>',
     layers: '<svg viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/></svg>',
     send: '<svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>',
+    down: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12l7 7 7-7"/></svg>',
     pullRequest:
         '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="19" r="2"/><path d="M6 7v10M18 17V9a3 3 0 0 0-3-3h-4M13 3l-3 3 3 3"/></svg>',
     merge: '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="12" r="2"/><path d="M6 7v10M6 7c0 4 4 5 10 5"/></svg>',
@@ -661,6 +662,7 @@ function renderAgentMain(): void {
             <div class="agent-column">
                 <div class="agent-stage ${panel ? 'with-panel' : ''}">
                     <div class="agent-body" id="agent-body" data-files-of="${escapeHtml(agent.id)}"></div>
+                    ${agentState.view === 'chat' ? toLatestHtml() : ''}
                     ${panel ? `<aside class="side-panel" id="side-panel">${sidePanelHtml(agent)}</aside>` : ''}
                 </div>
                 ${agentState.view === 'chat' ? `<div class="composer-dock"><div id="status-line"></div>${composerHtml(agent)}</div>` : ''}
@@ -776,7 +778,7 @@ function renderArchivedMain(main: HTMLElement, task: ArchivedTask): void {
         </header>
         <div class="agent-split">
             <div class="agent-column">
-                <div class="agent-stage"><div class="agent-body" id="agent-body"></div></div>
+                <div class="agent-stage"><div class="agent-body" id="agent-body"></div>${toLatestHtml()}</div>
                 <div class="composer-dock">
                     <div class="archived-bar" id="archived-bar">${archivedBarHtml(task)}</div>
                 </div>
@@ -2574,6 +2576,7 @@ function renderTranscript(jumpToBottom = false): void {
     if (!list || list !== shownTranscript.list || !list.classList.contains('transcript')) {
         body.innerHTML = `<div class="transcript">${blocks.join('')}</div>`;
         shownTranscript.list = body.firstElementChild;
+        watchSize(body);
     } else {
         blocks.forEach((html, position) => {
             const shown = list.children[position];
@@ -2585,6 +2588,7 @@ function renderTranscript(jumpToBottom = false): void {
     shownTranscript.blocks = blocks;
     body.scrollTop = stick ? body.scrollHeight : previousScroll;
     following.top = body.scrollTop;
+    showToLatest(body);
     loadImages(body);
     // An archived task's worktree is gone, and its files with it.
     if (!archived) linkFiles(body, agent.id);
@@ -2605,8 +2609,51 @@ const following = { on: true, top: 0 };
 
 function noteScroll(body: HTMLElement): void {
     if (agentState.view !== 'chat') return;
-    following.on = Agents.followsAfterScroll(following.on, following.top, body.scrollTop, body.scrollHeight - body.scrollTop - body.clientHeight);
+    following.on = Agents.followsAfterScroll(following.on, following.top, body.scrollTop, fromBottom(body));
     following.top = body.scrollTop;
+    showToLatest(body);
+}
+
+/** How far the conversation is scrolled up from its newest words, in pixels. */
+function fromBottom(body: HTMLElement): number {
+    return body.scrollHeight - body.scrollTop - body.clientHeight;
+}
+
+/** Go to the conversation's newest words, and follow what comes after them. */
+function scrollToLatest(body: HTMLElement): void {
+    following.on = true;
+    body.scrollTop = body.scrollHeight;
+    following.top = body.scrollTop;
+    showToLatest(body);
+}
+
+/** The arrow back to the newest words, over the end of the conversation. */
+function toLatestHtml(): string {
+    return `<button type="button" class="icon-button to-latest" id="to-latest" data-to-latest title="Scroll to the latest message" aria-label="Scroll to the latest message" hidden>${agentIcons.down}</button>`;
+}
+
+/** Show the arrow only once the reader is far up. */
+function showToLatest(body: HTMLElement): void {
+    const button = $('#to-latest');
+    if (button) button.hidden = !Agents.isFarUp(fromBottom(body), body.clientHeight);
+}
+
+/**
+ * Keeps the conversation at its newest words when it, or the room it has, changes size after it was
+ * drawn: a picture that loads, the finish bar that appears, or its view that shows again.
+ */
+const conversationSize = new ResizeObserver(() => {
+    const body = $('#agent-body');
+    if (!body || agentState.view !== 'chat') return;
+    if (following.on) scrollToLatest(body);
+    else showToLatest(body);
+});
+
+/** Watch the size of the conversation just drawn in `body`, instead of the one before it. */
+function watchSize(body: HTMLElement): void {
+    conversationSize.disconnect();
+    conversationSize.observe(body);
+    if (body.firstElementChild) conversationSize.observe(body.firstElementChild);
 }
 
 /** Timers that look again once a step that just began has lasted long enough to show, by agent. */
@@ -4351,6 +4398,13 @@ function bindAgentEvents(): void {
         if (!target || target.disabled) return;
         const agent = selectedAgent();
 
+        if (target.dataset.toLatest !== undefined) {
+            const body = $('#agent-body');
+            if (body) scrollToLatest(body);
+            // The arrow goes away, and the keyboard's focus with it.
+            $('#agent-input')?.focus();
+            return;
+        }
         if (target.dataset.copyEntry !== undefined) {
             copyMessage(target);
             return;

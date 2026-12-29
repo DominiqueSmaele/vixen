@@ -4375,6 +4375,29 @@ svg.provider-icon.plain {
     padding-right: 280px;
 }
 
+/* Back to the newest words, once the reader is far up. */
+.to-latest {
+    position: absolute;
+    bottom: 12px;
+    left: 50%;
+    z-index: 5;
+    width: 32px;
+    height: 32px;
+    border: 1px solid var(--border-strong);
+    border-radius: 50%;
+    background: var(--surface-2);
+    box-shadow: var(--shadow-md);
+    transform: translateX(-50%);
+}
+
+.to-latest[hidden] {
+    display: none;
+}
+
+.agent-stage.with-panel .to-latest {
+    left: calc((100% - 280px) / 2);
+}
+
 .transcript {
     display: flex;
     flex-direction: column;
