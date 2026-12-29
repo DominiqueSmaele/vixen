@@ -1002,6 +1002,12 @@ test('scrolling up stops following new text, and scrolling back to the bottom fo
     expect(logic.followsAfterScroll(true, 800, 900, 200), 'Vixen scrolling down keeps following').toBe(true);
 });
 
+test('the arrow back to the newest text shows once the reader is more than a screenful up', () => {
+    expect(logic.isFarUp(601, 600)).toBe(true);
+    expect(logic.isFarUp(600, 600), 'still close').toBe(false);
+    expect(logic.isFarUp(0, 0), 'out of sight').toBe(false);
+});
+
 test('a new task builds only on a task of its project that changed something and is between turns', () => {
     const tasks = [
         agent({ id: 'done', project_id: 'shop', base_commit: 'abc', status: 'idle' }),
