@@ -1003,13 +1003,13 @@ test('a limit for all agents is found in Settings, takes an amount of your own, 
     await page.click('.settings-result');
     await page.click('[data-dropdown="daily_limit"]');
     await page.click('[data-pref="daily_limit"][data-value="custom"]');
-    await page.waitFor(`document.activeElement?.id === 'custom-limit'`, 'the field to type in');
+    await page.waitFor(`document.activeElement?.id === 'custom-limit-daily_limit'`, 'the field to type in');
     await page.type('0');
     await page.press('Enter');
     await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('Use an amount')`, 'what to type instead');
     await page.eval(`document.querySelector('.toast.error').remove()`);
     expect(await page.calls('save_preferences'), 'not an amount').toEqual([]);
-    await page.eval(`document.querySelector('#custom-limit').select()`);
+    await page.eval(`document.querySelector('#custom-limit-daily_limit').select()`);
     await page.type('$7,5');
     await page.press('Enter');
     await page.waitFor(`document.querySelector('[data-dropdown="daily_limit"]')?.innerText.trim() === '$7.50'`, 'the amount to show');
@@ -7746,4 +7746,136 @@ test('a task held by the limit for all agents that spent its own too offers more
     expect(line).toContain('Cancel');
     await page.click('[data-action="raise-budget"]');
     expect(await page.calls('raise_budget')).toEqual([{ id: 'held', more: 5 }]);
+});
+
+test('Enter in the file editor starts a new line, and the editor keeps filling its panel', async () => {
+    const { task, entries } = naming('edit', 'See `server.js`.');
+    const page = await open({ agents: [task], transcripts: { edit: entries } }, { width: 1240, height: 800 });
+    await openTask(page, 'edit');
+    await editNamed(page, 'server.js');
+    const height = (await page.box(EDITOR)).height;
+    expect(height).toBeGreaterThan(300);
+    await page.press('Enter');
+    await page.type('// mine');
+    expect(await typed(page)).toMatch(/^\n\/\/ mineconst express/);
+    expect((await page.box(EDITOR)).height).toBe(height);
+    expect(await page.calls('send_to_agent'), 'nothing goes to the agent').toEqual([]);
+});
+
+test('a task archived while its changes are open shows its conversation', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.click('.panel-row[data-agent-view="changes"]');
+    await page.waitFor(`document.querySelector('#agent-body')?.innerText.includes('server.js')`, 'the changes');
+    await page.click('[data-panel-menu="finish"]');
+    await page.clickText('.context-item', 'Archive…');
+    await page.clickText('#dialog-actions button', 'Archive');
+    await page.waitFor(`document.querySelector('#archived-bar')`, 'the task to show as archived');
+    await page.waitFor(`document.querySelector('#agent-body')?.innerText.includes('linked it from the signup mail')`, 'its conversation');
+});
+
+test('the status line, permission chip and changes follow the task as Vixen reports it', async () => {
+    const task = agent({ id: 'follow', project_id: 'shop', title: 'Follow me', base_commit: 'abc', permission_mode: 'plan' });
+    const page = await open({ agents: [task] });
+    await openTask(page, 'follow');
+    const chip = await page.text('#permission-slot');
+    await page.emit('agent-changed', { ...task, permission_mode: 'auto' });
+    await page.waitFor(`document.querySelector('#permission-slot').innerText !== ${JSON.stringify(chip)}`, 'the new permission mode');
+
+    const line = await page.text('#status-line');
+    const waiting = { ...task, permission_mode: 'auto', limit_wait: { until: Math.floor(Date.now() / 1000) + 3600, whole_plan: true, spending: true } };
+    await page.emit('agent-changed', waiting);
+    await page.waitFor(`document.querySelector('#status-line').innerText !== ${JSON.stringify(line)}`, 'what it waits for');
+
+    const loaded = (await page.calls('agent_diff')).length;
+    await page.emit('agent-changed', { ...waiting, base_commit: 'def' });
+    await page.waitFor(`window.vixenFake.callsOf('agent_diff').length > ${loaded}`, 'the changes from the new commit');
+});
+
+test('a page’s dialog leaves the keyboard where the user types, and keeps a half-typed answer', async () => {
+    const page = await open();
+    await openBrowserPane(page);
+    await page.click('#agent-input');
+    await page.type('Look at');
+    await page.eval(`window.vixenFake.page({ dialog: { kind: 'prompt', message: 'Your name?', text: '' } })`);
+    await page.waitFor(`document.querySelector('.browser-dialog input')`, 'the question');
+    expect(await page.eval(`document.activeElement?.id`)).toBe('agent-input');
+
+    await page.click('.browser-dialog input');
+    await page.type('Ada');
+    await page.eval(`window.vixenFake.page({ title: 'Another title' })`);
+    await page.emit('agent-entry', { agent_id: 'ready', index: 4, entry: { kind: 'assistant', text: 'Still here.' } });
+    await page.waitFor(`document.querySelector('#agent-body').innerText.includes('Still here.')`, 'the task to be drawn');
+    expect(await page.eval(`document.querySelector('.browser-dialog input').value`)).toBe('Ada');
+});
+
+test('while another Redis database loads, the previous one’s keys are gone', async () => {
+    const page = await open({ browsable: true });
+    await page.click('.nav-item[data-view="services"]');
+    await page.click('[data-browse="redis"]');
+    await page.waitFor(`getComputedStyle(document.querySelector('#browse-drawer')).transform === 'none'`, 'the drawer to slide in');
+    await page.waitFor(`document.querySelector('#browse-items')?.innerText.includes('greeting')`, 'the first database');
+    await page.eval(`window.vixenFake.hold('redis_keys')`);
+    await page.click('#browse-places [data-place="3"]');
+    await page.waitFor(`!document.querySelector('#browse-items').innerText.includes('greeting')`, 'its keys to go');
+    await page.eval(`window.vixenFake.release('redis_keys')`);
+    await page.waitFor(`document.querySelector('#browse-items').innerText.includes('jobs')`, 'the other’s keys');
+});
+
+test('what ngrok’s settings couldn’t save stays in its fields', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="webhooks"]');
+    await page.click('[data-tunnel-provider="ngrok"]');
+    await page.waitFor(`document.querySelector('#tunnel-form input[name="ngrok_domain"]')`, 'ngrok’s fields');
+    await page.click('#tunnel-form input[name="ngrok_domain"]');
+    await page.type('shop.ngrok-free.app');
+    await page.eval(`window.vixenFake.refuse('save_webhook_settings', 'The Keychain is locked.')`);
+    await page.click('#tunnel-form button[type="submit"]');
+    await page.waitFor(`document.querySelector('.toast.error')`, 'why it failed');
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+    await page.emit('mail-server-changed', { port: 2525, running: true, error: null });
+    await page.click('[data-section="mail"]');
+    await page.click('[data-section="webhooks"]');
+    await page.waitFor(`document.querySelector('#tunnel-form input[name="ngrok_domain"]')?.value === 'shop.ngrok-free.app'`, 'what was typed');
+});
+
+test('an amount typed for the daily limit never lands in the weekly one', async () => {
+    const page = await open();
+    await searchSettings(page, 'daily limit');
+    await page.click('.settings-result');
+    await page.click('[data-dropdown="daily_limit"]');
+    await page.click('[data-pref="daily_limit"][data-value="custom"]');
+    await page.waitFor(`document.activeElement?.id === 'custom-limit-daily_limit'`, 'the daily field');
+    await page.type('7');
+    await page.click('[data-dropdown="weekly_limit"]');
+    await page.click('[data-pref="weekly_limit"][data-value="custom"]');
+    await page.waitFor(`document.querySelector('#custom-limit-weekly_limit')`, 'the weekly field');
+    expect(await page.eval(`document.querySelector('#custom-limit-weekly_limit').value`)).toBe('');
+});
+
+test('what setup finds while its browser downloads stays once that is done', async () => {
+    const page = await open({ needsSetup: true, noBrowser: true });
+    await page.waitFor(`document.querySelector('[data-setup-action="get-browser"]')`, 'the offer');
+    await page.eval(`window.vixenFake.hold('install_browser')`);
+    await page.click('[data-setup-action="get-browser"]');
+    await page.waitFor(`window.vixenFake.callsOf('install_browser').length === 1`, 'the download');
+    const head = await page.text('.setup-head h1');
+    await page.eval(`window.vixenFake.setup({ claude: { installed: false, path: null, version: null, signed_in: false, plan: null } })`);
+    await page.eval(`window.dispatchEvent(new Event('focus'))`);
+    await page.waitFor(`document.querySelector('.setup-head h1').innerText !== ${JSON.stringify(head)}`, 'setup to look again');
+    const now = await page.text('.setup-head h1');
+    await page.eval(`window.vixenFake.release('install_browser')`);
+    await page.waitFor(`!document.querySelector('[data-setup-action="get-browser"]')`, 'the browser to be there');
+    expect(await page.text('.setup-head h1')).toBe(now);
+});
+
+test('⌥ types a character in the terminal, as it does everywhere else', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.press('j', { meta: true });
+    await page.waitFor(`document.activeElement?.closest('.xterm')`, 'the keyboard in the terminal');
+    await page.press('|', { alt: true, code: 'KeyL' });
+    await page.waitFor(`window.vixenFake.callsOf('write_terminal').length > 0`, 'the shell to get it');
+    expect((await page.calls('write_terminal')).map((call) => call.data).join('')).toBe('|');
 });

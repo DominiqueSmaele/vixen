@@ -65,3 +65,15 @@ async fn an_app_that_ends_as_it_starts_says_why() {
     let view = fixture.manager.dev_server(&agent.id).unwrap();
     assert!(!view.running && view.logs.iter().any(|line| line.contains("Cannot find module")), "and it can still be read later: {:?}", view.logs);
 }
+
+#[tokio::test]
+async fn another_programs_server_on_the_tasks_port_is_never_shown_as_its_app() {
+    let fixture = Fixture::new("app-port-taken");
+    let agent = with_app(&fixture, "sleep 300").await;
+    // On every address, as Docker listens.
+    let other = std::net::TcpListener::bind(("0.0.0.0", agent.env.port.unwrap())).unwrap();
+    let error = fixture.manager.preview(&agent.id).await.unwrap_err();
+    assert!(error.contains("Something else already answers on port"), "{error}");
+    assert!(!fixture.manager.dev_server(&agent.id).unwrap().running);
+    drop(other);
+}

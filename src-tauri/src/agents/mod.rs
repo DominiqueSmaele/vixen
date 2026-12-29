@@ -736,6 +736,8 @@ struct Running {
     /// Started for a side conversation, with the folder it reads: it changes nothing until it
     /// ends. None for every other agent.
     side: Option<PathBuf>,
+    /// The model it started on: what it spends counts there, also once the user picked another.
+    choice: Option<ModelChoice>,
     /// It's summarizing the conversation. Kept here so it ends with the process, however that ends.
     summarizing: bool,
 }
@@ -845,6 +847,8 @@ pub struct AgentManager {
     actions: Mutex<actions::Runs>,
     /// One setup at a time per agent that is only looking, while its first changes come in.
     setup_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Tasks whose setup scripts run, so they can be stopped. Never held while another lock is taken.
+    setups: Mutex<HashMap<String, Arc<worktree_setup::RunningSetup>>>,
     /// Checkouts tasks are merged into, by folder: the project's own, a lead's worktree, the
     /// worktree of the task below. One merge into each at a time, as git's steps there (rebase,
     /// fast-forward, push, merge) would otherwise trip over each other.
@@ -1207,6 +1211,7 @@ impl AgentManager {
             terminals: Mutex::new(HashMap::new()),
             actions: Mutex::default(),
             setup_gates: Mutex::new(HashMap::new()),
+            setups: Mutex::default(),
             checkouts: Mutex::new(HashMap::new()),
             checks: Mutex::new(HashMap::new()),
             check_slots: check_slots::CheckSlots::new(test_runner::DEFAULT_CHECKS_AT_ONCE),
@@ -2275,11 +2280,16 @@ impl AgentManager {
                 saved.agent.status = AgentStatus::Idle;
                 // Called back by the user, so the next message doesn't bring it along.
                 saved.held_back.unheard.clear();
+                saved.agent.unreported = saved.agent.reports;
                 saved.transcript.push(Entry::Notice { text: "Stopped before it started.".into(), is_error: false })
             })?;
             self.emit_entry(id, index);
             self.emit_agent(id);
             self.host.attention_changed();
+            // Its turn is over like any other: who waited on it goes on.
+            self.review_failed(id);
+            self.report_after_turn(id);
+            self.start_queued();
             return Ok(());
         }
         if !self.running.lock().unwrap().contains_key(id) {
@@ -2387,6 +2397,7 @@ impl AgentManager {
         for id in checks {
             self.stop_check(&id, true);
         }
+        self.quit_setups();
         // Last, as it waits for them to be gone.
         self.stop_all_actions(apps);
     }
@@ -3185,9 +3196,18 @@ fn environment_prompt(env: &AgentEnv) -> String {
     }
     if let Some(database) = &env.database {
         lines.push(format!(
-            "- It has its own {} database, `{}`, so migrations and tests can't disturb other agents or the main checkout. Feel free to migrate and seed it.",
+            "- It has its own {} database, `{}`, so migrations{} can't disturb other agents or the main checkout. Feel free to migrate and seed it.",
             if database.connection == "pgsql" { "PostgreSQL" } else { "MySQL" },
-            database.name
+            database.name,
+            if env.shared_test_database.is_none() { " and tests" } else { "" }
+        ));
+    }
+    if let Some(database) = &env.test_database {
+        lines.push(format!("- Its tests have a database of their own too: `{}`, in .env.testing.", database.name));
+    }
+    if let Some(name) = &env.shared_test_database {
+        lines.push(format!(
+            "- Its tests use the database `{name}` from .env.testing, which other agents and the main checkout share. A test that fails for no clear reason may have run at the same time as theirs."
         ));
     }
     if let Some(user) = &env.mail_user {

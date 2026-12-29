@@ -81,15 +81,23 @@ function closeBrowser(): void {
     if (!state.logServiceId && !need('#db-drawer').classList.contains('open')) need('#drawer-backdrop').hidden = true;
 }
 
+/** Say that `request` couldn't be read, unless the drawer moved on. What was read before stays. */
+function showUnread(request: number): void {
+    if (drawer.request !== request || !drawer.serviceId || drawer.items.length) return;
+    drawer.view = { kind: 'message', text: UNREAD };
+    render();
+}
+
 /** The databases, then the first one with something in it. */
 async function loadPlaces(): Promise<void> {
+    const request = drawer.request + 1;
     if (drawer.kind === 'redis') {
         const databases = await latest((id) => call<RedisDatabase[]>('redis_databases', { id }));
-        if (!databases) return;
+        if (!databases) return showUnread(request);
         drawer.places = Logic.redisPlaces(databases, Logic.redisOwners(agentState.agents));
     } else {
         const databases = await latest((id) => call<MongoDatabase[]>('mongo_databases', { id }));
-        if (!databases) return;
+        if (!databases) return showUnread(request);
         drawer.places = Logic.mongoPlaces(databases);
     }
     const kept = drawer.places.find((place) => place.id === drawer.place);
@@ -103,7 +111,11 @@ async function loadPlaces(): Promise<void> {
 }
 
 async function choosePlace(place: string): Promise<void> {
-    if (drawer.place !== place) drawer.item = null;
+    if (drawer.place !== place) {
+        // Another database's items are never listed, or opened, as this one's.
+        Object.assign(drawer, { item: null, items: [], more: false });
+        drawer.view = { kind: 'message', text: 'Loading…' };
+    }
     drawer.place = place;
     render();
     await loadItems();
@@ -112,14 +124,15 @@ async function choosePlace(place: string): Promise<void> {
 async function loadItems(): Promise<void> {
     const place = drawer.place;
     if (place === null) return;
+    const request = drawer.request + 1;
     if (drawer.kind === 'redis') {
         const keys = await latest((id) => call<RedisKeys>('redis_keys', { id, db: Number(place), pattern: drawer.pattern }));
-        if (!keys) return;
+        if (!keys) return showUnread(request);
         drawer.items = keys.keys.map((key) => ({ id: key.key, name: key.name, detail: [Logic.kindName(key.kind), Logic.ttlText(key.ttl)].filter(Boolean).join(' · ') }));
         drawer.more = keys.more;
     } else {
         const collections = await latest((id) => call<MongoCollection[]>('mongo_collections', { id, db: place }));
-        if (!collections) return;
+        if (!collections) return showUnread(request);
         drawer.items = collections.map((collection) => ({
             id: collection.name,
             name: collection.name,

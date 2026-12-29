@@ -740,7 +740,7 @@ impl Engine {
         }
         loop {
             let text_tools = self.text_tools;
-            let native = !text_tools && self.client.searches();
+            let native = !text_tools && self.searches_natively(&self.client);
             let mut tools = self.toolbox.tools(native);
             // Asked again each step, so an approved plan brings the edits back at once.
             if self.setup.read_only || self.planning() {
@@ -763,7 +763,7 @@ impl Engine {
             match sent {
                 Ok(mut reply) => {
                     (self.emit)(Event::Requested);
-                    self.measure(reply.usage);
+                    self.measure(&reply);
                     self.charge(&reply);
                     let mut shown = reply.text.clone();
                     if text_tools {
@@ -861,6 +861,12 @@ impl Engine {
         self.setup.compact_at.min(fits)
     }
 
+    /// Whether the provider may search the web by itself. Vixen never sees such a search before it
+    /// runs, so not when the user is asked first, nor when a rule never allows some.
+    fn searches_natively(&self, client: &Client) -> bool {
+        client.searches() && self.setup.permission_mode != "default" && !(self.setup.rules)().deny_some("WebSearch")
+    }
+
     fn window(&self) -> Option<u64> {
         self.setup.endpoint.windows.get(&self.client.model).copied()
     }
@@ -874,11 +880,15 @@ impl Engine {
     }
 
     /// Note how big the conversation is after a reply. A provider that doesn't count gives nothing.
-    fn measure(&mut self, usage: Tokens) {
+    /// With a web search of the provider's own, what it read counts again for each step of the
+    /// search, many times what the conversation holds: the next reply tells the size then.
+    fn measure(&mut self, reply: &Reply) {
+        let usage = reply.usage;
         if usage.prompt() == 0 {
             return;
         }
-        self.filled = usage.prompt() + usage.output;
+        let searched = reply.raw.as_array().is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "server_tool_use"));
+        self.filled = if searched { self.filled } else { usage.prompt() } + usage.output;
         self.after_summary.get_or_insert(self.filled);
         self.show_context(self.filled);
     }
@@ -1049,7 +1059,7 @@ impl Engine {
             // The effort was picked for the agent's model; another may not take it.
             client.effort = None;
         }
-        let native = client.searches() && self.setup.permission_mode != "default";
+        let native = self.searches_natively(&client);
         let specs: Vec<tools::Spec> = self
             .toolbox
             .tools(native)
@@ -1534,7 +1544,9 @@ pub fn system_prompt(root: &Path, instructions: &str) -> String {
     for name in PROJECT_FILES {
         let path = root.join(name);
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        included.extend(path.canonicalize());
+        // One may be a link to the other.
+        let Some(file) = path.canonicalize().ok().filter(|file| !included.contains(file)) else { continue };
+        included.push(file);
         let text = expand_imports(root, &text, &mut included);
         if text.trim().is_empty() || budget == 0 {
             continue;
@@ -1574,6 +1586,17 @@ fn expand_imports(root: &Path, text: &str, included: &mut Vec<PathBuf>) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instructions_linked_under_a_second_name_are_sent_once() {
+        let dir = std::env::temp_dir().join(format!("vixen-engine-linked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "Use tabs here.\n").unwrap();
+        std::os::unix::fs::symlink("AGENTS.md", dir.join("CLAUDE.md")).unwrap();
+        assert_eq!(system_prompt(&dir, "").matches("Use tabs here.").count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_system_prompt_includes_the_projects_own_instructions() {

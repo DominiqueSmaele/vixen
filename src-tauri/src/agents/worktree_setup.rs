@@ -2,12 +2,73 @@
 //! own and the project's setup scripts run; and the teardown scripts before it goes away.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
 
 use super::environment::{AgentEnv, Created};
 use super::setup::ProjectSettings;
 use super::stream::{Entry, Event};
-use super::{AgentManager, AgentStatus, DATABASE_TRIES, Project, archive, branches, environment, existing_branch, fork, git, new_token, setup, starting_point};
+use super::{AgentManager, AgentStatus, DATABASE_TRIES, DISCARDING, Project, archive, branches, environment, existing_branch, fork, git, new_token, setup, starting_point};
 use serde_json::json;
+
+/// How often what waits for setup scripts to be gone, or for a discard to end, looks again.
+const SETUP_POLL: Duration = Duration::from_millis(50);
+
+/// A task's setup scripts while they run, so discarding the task or quitting Vixen ends them.
+#[derive(Default)]
+pub(super) struct RunningSetup {
+    stopped: AtomicBool,
+    /// Stopped because Vixen quits: nothing comes after it.
+    quits: AtomicBool,
+    told: tokio::sync::Notify,
+    /// The process group of the script that runs now; 0 between scripts.
+    group: AtomicU32,
+}
+
+impl RunningSetup {
+    /// End what runs, and what would run after it. Here and now: when Vixen quits, the task
+    /// running the scripts may never run again.
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.end_script();
+        self.told.notify_one();
+    }
+
+    fn end_script(&self) {
+        let group = self.group.swap(0, Ordering::SeqCst);
+        if group != 0 {
+            crate::process::signal_group(group, libc::SIGKILL);
+        }
+    }
+
+    /// A script started. Stopped just before, `stop` didn't see it.
+    fn started(&self, group: u32) {
+        self.group.store(group, Ordering::SeqCst);
+        if self.is_stopped() {
+            self.end_script();
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+}
+
+/// Setup scripts under way for a task: no longer once this is dropped, also part-way, as when
+/// the engine's turn that asked for the worktree is stopped.
+struct SetupUnderWay<'a> {
+    manager: &'a AgentManager,
+    id: &'a str,
+    setup: Arc<RunningSetup>,
+}
+
+impl Drop for SetupUnderWay<'_> {
+    fn drop(&mut self) {
+        self.setup.end_script();
+        self.manager.setups.lock().unwrap().remove(self.id);
+    }
+}
 
 impl AgentManager {
     pub(super) async fn prepare(&self, id: &str, project: &Project) -> Result<(), String> {
@@ -70,13 +131,14 @@ impl AgentManager {
             self.emit_entry(id, index);
         }
         if self.agent(id).is_err() {
-            return Err(self.undo_discarded_setup(&project.path, &worktree, own_branch.as_deref(), None).await);
+            return Err(self.undo_discarded_setup(&project.path, &worktree, own_branch.as_deref(), Vec::new()).await);
         }
         let copied = copied?;
 
         // One from a setup that stopped part-way: a new one takes its place.
         self.release(id).await;
         let (env, problems) = self.give_environment(id, &worktree, &project.settings).await;
+        let mut made = env.clone();
         let index = self.update(id, |saved| {
             // The agent reports resolved paths (/private/var, not /var); match them in summaries.
             if let Ok(resolved) = std::fs::canonicalize(&saved.agent.worktree) {
@@ -100,7 +162,7 @@ impl AgentManager {
         });
         // Discarded while its database was made: the discard couldn't see it yet.
         let Ok(index) = index else {
-            return Err(self.undo_discarded_setup(&project.path, &worktree, own_branch.as_deref(), env.database).await);
+            return Err(self.undo_discarded_setup(&project.path, &worktree, own_branch.as_deref(), made.take_databases()).await);
         };
         self.emit_entry(id, index);
         for problem in problems {
@@ -124,8 +186,8 @@ impl AgentManager {
     /// The task was discarded while its worktree was being set up, so the discard couldn't
     /// remove what setup made after it: remove it now, with `branch` when it was made for the
     /// task. Returns why setup stopped.
-    pub(super) async fn undo_discarded_setup(&self, repo: &Path, worktree: &Path, branch: Option<&str>, database: Option<environment::Database>) -> String {
-        if let Some(database) = database {
+    pub(super) async fn undo_discarded_setup(&self, repo: &Path, worktree: &Path, branch: Option<&str>, databases: Vec<environment::Database>) -> String {
+        for database in databases {
             let _ = self.host.drop_database(&database).await;
         }
         let (repo, worktree, branch) = (repo.to_path_buf(), worktree.to_path_buf(), branch.map(str::to_string));
@@ -210,6 +272,9 @@ impl AgentManager {
         }
         env.mail_user = plan.mail_user;
         env.redis_db = plan.redis_db;
+        if settings.own_database {
+            self.give_test_database(worktree, &slug, &mut env, &mut problems).await;
+        }
         let folder = worktree.to_path_buf();
         env.env_in_git = tokio::task::spawn_blocking(move || git::run(&folder, &["ls-files", "--error-unmatch", "--", ".env"]).is_ok()).await.unwrap_or(false);
         if env.env_in_git {
@@ -226,6 +291,50 @@ impl AgentManager {
         (env, problems)
     }
 
+    /// Give the agent's tests a database of their own when `.env.testing` names one: agents that
+    /// test at once would otherwise wipe each other's tables. A file git tracks stays as it is, or
+    /// the change would be committed with the task's work.
+    async fn give_test_database(&self, worktree: &Path, slug: &str, env: &mut AgentEnv, problems: &mut Vec<String>) {
+        const FILE: &str = ".env.testing";
+        let file = worktree.join(FILE);
+        let Ok(text) = std::fs::read_to_string(&file) else { return };
+        let slug = format!("{slug}_test");
+        for database_try in 1..=DATABASE_TRIES {
+            let inputs = environment::Inputs { env: &text, slug: &slug, port: environment::FIRST_PORT, smtp_port: None, own_database: true, database_try, redis_db: None };
+            let mut plan = environment::plan(&inputs);
+            let Some(database) = plan.database.take() else { return };
+            let folder = worktree.to_path_buf();
+            let in_git = tokio::task::spawn_blocking(move || git::run(&folder, &["ls-files", "--error-unmatch", "--", FILE]).is_ok()).await.unwrap_or(true);
+            let shared = plan.original.take();
+            if in_git {
+                env.shared_test_database = shared;
+                return;
+            }
+            let error = match self.host.create_database(&database).await {
+                Ok(Created::Taken) if database_try < DATABASE_TRIES => continue,
+                Ok(Created::Taken) => "the names for it are taken. Delete the databases you no longer need in Services.".to_string(),
+                Err(error) => error,
+                Ok(Created::Made) => {
+                    // Only where the database is named: the rest of the file is the project's own.
+                    plan.changes.retain(|(_, value)| value.contains(&database.name));
+                    match std::fs::write(&file, environment::apply(&text, &plan.changes)) {
+                        Ok(()) => {
+                            env.test_database = Some(database);
+                            return;
+                        }
+                        Err(error) => {
+                            let _ = self.host.drop_database(&database).await;
+                            format!("{FILE} couldn't be changed: {error}")
+                        }
+                    }
+                }
+            };
+            env.shared_test_database = shared;
+            problems.push(format!("Couldn't give this agent's tests their own database, so they share the project's: {error}"));
+            return;
+        }
+    }
+
     /// Run the project's setup steps, then the project's own `.vixen/setup.sh`, in the worktree.
     pub(super) async fn run_setup_scripts(&self, id: &str, worktree: &Path, project: &Project) -> Result<(), String> {
         let scripts = setup::scripts("Project setup", &project.settings.setup_script, &project.path, setup::REPO_SCRIPT);
@@ -233,19 +342,63 @@ impl AgentManager {
             return Ok(());
         }
         let variables = self.script_env(id)?;
+        let setup = Arc::new(RunningSetup::default());
+        self.setups.lock().unwrap().insert(id.to_string(), setup.clone());
+        let under_way = SetupUnderWay { manager: self, id, setup: setup.clone() };
+        // Looked at after noting the setup, while a discard marks the task before it looks for
+        // one: of the two, one sees the other. One that is done already left no task.
+        if self.git_work_on(id) == Some(DISCARDING) || self.agent(id).is_err() {
+            setup.stop();
+        }
         for (n, (name, script, file)) in scripts.into_iter().enumerate() {
+            if setup.is_stopped() {
+                break;
+            }
             let timeout = self.options.lock().unwrap().script_timeout;
             let call = format!("setup-{n}");
             self.handle_event(id, Event::ToolUse { id: call.clone(), name: "Setup".into(), input: json!({ "name": name, "command": script }) });
-            let run = setup::run_script(&script, file, worktree, &variables, timeout).await;
+            let run = setup::run_script_until(&script, file, worktree, &variables, timeout, |group| setup.started(group), setup.told.notified()).await;
+            // Ended: its group may belong to something else soon.
+            setup.group.store(0, Ordering::SeqCst);
             self.handle_event(id, Event::ToolResult { tool_use_id: call, output: run.output, is_error: !run.ok });
-            if !run.ok {
+            if !run.ok && !setup.is_stopped() {
                 let index = self
                     .update(id, |saved| saved.transcript.push(Entry::Notice { text: format!("{name} failed. The agent starts anyway; it can look into it."), is_error: true }))?;
                 self.emit_entry(id, index);
             }
         }
-        Ok(())
+        if !setup.is_stopped() {
+            return Ok(());
+        }
+        // The discard waits for this before it tears the worktree down.
+        drop(under_way);
+        if setup.quits.load(Ordering::SeqCst) {
+            // Vixen goes away: the task is found half set up when it opens again.
+            std::future::pending::<()>().await;
+        }
+        // Gone after this, unless the discard fails: then the task says why it isn't set up.
+        while self.git_work_on(id) == Some(DISCARDING) {
+            tokio::time::sleep(SETUP_POLL).await;
+        }
+        Err("The setup was stopped before it was done. Discard the task and start it again.".into())
+    }
+
+    /// Stop the task's setup scripts, if any run, and wait until they're gone.
+    pub(super) async fn stop_setup(&self, id: &str) {
+        let running = || self.setups.lock().unwrap().get(id).cloned();
+        while let Some(setup) = running() {
+            setup.stop();
+            tokio::time::sleep(SETUP_POLL).await;
+        }
+    }
+
+    /// Vixen quits: end every task's setup scripts now.
+    pub(super) fn quit_setups(&self) {
+        let setups: Vec<Arc<RunningSetup>> = self.setups.lock().unwrap().values().cloned().collect();
+        for setup in setups {
+            setup.quits.store(true, Ordering::SeqCst);
+            setup.stop();
+        }
     }
 
     /// Run the project's teardown steps, then the project's own `.vixen/teardown.sh`, in the

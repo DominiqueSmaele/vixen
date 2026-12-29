@@ -61,7 +61,12 @@ impl Rules {
         let matching = |rule: &String, part: &Value| parse(rule).is_ok_and(|rule| rule.matches(name, part, root));
         // What's never allowed is refused however it's written: `git -C . push` pushes as well.
         // So does one behind `then`, `timeout 60` or `bash -c`.
-        let within = if name == "Bash" { tools::commands_within(command) } else { Vec::new() };
+        // Read with its long lines put together too, as `git -c a=b \` pushes with the line after it.
+        let within = if name == "Bash" {
+            [Some(command.to_string()), tools::put_together(command)].iter().flatten().flat_map(|line| tools::commands_within(line)).collect()
+        } else {
+            Vec::new()
+        };
         let plain: Vec<Value> = within.iter().filter_map(|part| tools::plain_git(part)).chain(within.iter().cloned()).map(|part| json!({ "command": part })).collect();
         let refuses = |rule: &String, part: &Value| matching(rule, part) || parse(rule).is_ok_and(|rule| rule.denies_too(name, part, root));
         if let Some(rule) = self.deny.iter().find(|rule| parts.iter().chain(&plain).any(|part| refuses(rule, part))) {
@@ -72,6 +77,11 @@ impl Rules {
         let hidden = name == "Bash" && ["$(", "`", ">", "<"].iter().any(|mark| command.contains(mark));
         let allowed = !hidden && !parts.is_empty() && parts.iter().all(|part| self.allow.iter().any(|rule| matching(rule, part)));
         allowed.then_some(Ruling::Allow)
+    }
+
+    /// Whether some rule never allows `tool`, with any input or only with some.
+    pub fn deny_some(&self, tool: &str) -> bool {
+        self.deny.iter().any(|rule| parse(rule).is_ok_and(|rule| rule.tool == tool))
     }
 
     /// The rules as Claude Code's --allowedTools and --disallowedTools take them, for an agent
@@ -152,7 +162,10 @@ impl Rule<'_> {
             "WebFetch" => {
                 let url = text("url");
                 match pattern.strip_prefix("domain:") {
-                    Some(domain) => host(&url).is_some_and(|host| host == domain || host.ends_with(&format!(".{domain}"))),
+                    Some(domain) => {
+                        let domain = domain.trim().to_ascii_lowercase();
+                        host(&url).is_some_and(|host| host == domain || host.ends_with(&format!(".{domain}")))
+                    }
                     None => glob(pattern, &url, false),
                 }
             }
@@ -379,5 +392,16 @@ mod tests {
         let allowed = rules(&["Bash(git push:*)", "Edit(src/**)"], &[]);
         assert_eq!(bash(&allowed, "git -C /elsewhere push"), None, "what's allowed is only what's written");
         assert_eq!(allowed.decide("Write", &json!({ "file_path": "src/a.rs" }), Path::new("/work")), None);
+    }
+
+    #[test]
+    fn a_denied_command_over_two_lines_and_a_domain_in_capitals_are_refused() {
+        let rules = rules(&[], &["Bash(git push:*)", "WebFetch(domain:GitHub.com)"]);
+        assert!(matches!(bash(&rules, "git -c http.postBuffer=5 \\\n  push origin main"), Some(Ruling::Deny(_))));
+        assert!(matches!(bash(&rules, "echo ok # see \\\ngit push"), Some(Ruling::Deny(_))), "a comment ends with its line");
+        assert_eq!(bash(&rules, "git -c a=b \\\n  status"), None);
+        let fetch = |url: &str| rules.decide("WebFetch", &json!({ "url": url }), Path::new("/work"));
+        assert!(matches!(fetch("https://api.github.com/x"), Some(Ruling::Deny(_))));
+        assert_eq!(fetch("https://example.com"), None);
     }
 }

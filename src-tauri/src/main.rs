@@ -9,6 +9,7 @@ mod engine;
 mod fonts;
 mod hub;
 mod instance;
+mod json;
 mod kept;
 mod lines;
 mod mail;
@@ -79,7 +80,12 @@ struct AppState {
 
 impl AppState {
     fn key_of(&self, provider_id: &str) -> Option<String> {
-        self.keys.lock().unwrap().entry(provider_id.to_string()).or_insert_with(|| secrets::get(provider_id)).clone()
+        self.keys
+            .lock()
+            .unwrap()
+            .entry(provider_id.to_string())
+            .or_insert_with(|| if provider_id == mail_relay::PASSWORD_ACCOUNT { secrets::get_password(provider_id) } else { secrets::get(provider_id) })
+            .clone()
     }
 }
 
@@ -232,7 +238,7 @@ fn save_relay(state: State<AppState>, relay: mail_relay::Relay, password: Option
             secrets::delete(mail_relay::PASSWORD_ACCOUNT);
             Ok(())
         }
-        Some(password) => secrets::set(mail_relay::PASSWORD_ACCOUNT, password),
+        Some(password) => secrets::set_password(mail_relay::PASSWORD_ACCOUNT, password),
         None => Ok(()),
     };
     if let Err(error) = kept {

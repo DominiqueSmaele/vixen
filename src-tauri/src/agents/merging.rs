@@ -16,7 +16,7 @@ impl AgentManager {
     /// `message`, a model writes the pull request's title and description.
     pub async fn open_pull_request(&self, id: &str, message: &str) -> Result<String, String> {
         let pushing = self.start_git_work(id, PUSHING).await?;
-        let opened = self.open_pull_request_held(id, message).await;
+        let opened = Box::pin(self.open_pull_request_held(id, message)).await;
         drop(pushing);
         // Merging when ready takes in what was pushed by hand.
         if opened.is_ok() {
@@ -246,7 +246,7 @@ impl AgentManager {
         let checkout = self.merging_into(&project.path).await;
         let (merged, replaced) = tokio::task::spawn_blocking(move || {
             let agent = merging;
-            let on_remote = git::pushed_work(&agent.worktree, &agent.branch).filter(|_| !agent.existing_branch);
+            let on_remote = git::pushed_work(&agent.worktree, &agent.branch, agent.restack.replaces.as_deref()).filter(|_| !agent.existing_branch);
             let merged = (|| -> Result<(String, bool), String> {
                 git::check_worktree(&agent.worktree, &agent.branch)?;
                 git::check_submodules(&agent.worktree, &agent.base_commit)?;
@@ -357,6 +357,7 @@ impl AgentManager {
         }
         let repo = self.project(&agent.project_id).map(|project| project.path).ok();
         self.kill(id);
+        self.stop_setup(id).await;
         self.let_go_of_sides(id, "discarded");
         self.stop_dev_server(id);
         self.close_terminal(id);
@@ -381,12 +382,13 @@ impl AgentManager {
         Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
     }
 
-    /// Give back what the agent's app was given: its database goes.
+    /// Give back what the agent's app was given: its databases go.
     pub(super) async fn release(&self, id: &str) {
         // Forgotten before it's dropped, so it's dropped once: by a second time, another
         // task or the user may have a database of that name.
-        let Ok(Some(database)) = self.update(id, |saved| saved.agent.env.database.take()) else { return };
-        let _ = self.host.drop_database(&database).await;
+        for database in self.update(id, |saved| saved.agent.env.take_databases()).unwrap_or_default() {
+            let _ = self.host.drop_database(&database).await;
+        }
     }
 }
 

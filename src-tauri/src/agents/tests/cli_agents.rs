@@ -501,6 +501,25 @@ async fn an_agent_stopped_while_its_cli_updates_doesnt_start_once_the_update_is_
     assert_eq!(turns_sent_to_codex(&fixture), ["Now go"]);
 }
 
+#[tokio::test]
+async fn stopping_a_reviewer_that_waits_for_its_cli_leaves_the_merge_to_the_user() {
+    let fixture = Fixture::new("codex-review-stopped");
+    install_codex(&fixture);
+    fixture.manager.launch_ready().await.unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.set_options(AgentOptions { reviewer: Some(codex("")), ..AgentOptions::default() });
+    let updating = fixture.manager.coding_tools.try_update(cli::CODEX.program).unwrap();
+    fixture.manager.set_merge_when_ready(&id, true, true).unwrap();
+    fixture.wait_until(|| fixture.manager.agent(&id).unwrap().merge_when_ready.reviewer.is_some()).await;
+    let reviewer = fixture.manager.agent(&id).unwrap().merge_when_ready.reviewer.unwrap();
+
+    fixture.manager.stop(&reviewer).unwrap();
+    let wish = fixture.manager.agent(&id).unwrap().merge_when_ready;
+    assert!(!wish.on && wish.reviewer.is_none(), "{wish:?}");
+    drop(updating);
+}
+
 /// A real Codex agent edits in its worktree, keeps its thread for a follow-up, and a Never
 /// allow rule still refuses a command in Allow all. Codex must be installed and signed in.
 #[tokio::test]

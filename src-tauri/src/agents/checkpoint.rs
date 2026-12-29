@@ -41,7 +41,7 @@ impl AgentManager {
     pub fn restore_checkpoint(&self, id: &str, entry: usize) -> Result<(), String> {
         // Not while the files are merged, committed or rebased: that would mix the two.
         let _restoring = self.start_git_work_now(id, super::RESTORING)?;
-        let (status, worktree, commit, message, (branch, base_commit, base_branch, existing_branch)) = self.with_agent(id, |saved| {
+        let (status, worktree, commit, message, (branch, base_commit, base_branch, existing_branch), known) = self.with_agent(id, |saved| {
             let commit = saved.agent.checkpoints.iter().find(|checkpoint| checkpoint.entry == entry).map(|checkpoint| checkpoint.commit.clone());
             let message = match saved.transcript.entries.get(entry) {
                 Some(Entry::User { text, .. }) => excerpt(text),
@@ -53,6 +53,7 @@ impl AgentManager {
                 commit,
                 message,
                 (saved.agent.branch.clone(), saved.agent.base_commit.clone(), saved.agent.base_branch.clone(), saved.agent.existing_branch),
+                saved.agent.restack.replaces.clone(),
             )
         })?;
         if self.is_archived(id) {
@@ -67,7 +68,7 @@ impl AgentManager {
         // How things are now, in case the user wants them back: git keeps it under the agent's
         // checkpoints. Without it, restoring would throw the work away for good.
         git::checkpoint(&worktree, id).map_err(|error| format!("{error} So nothing was restored, and the files are as they were."))?;
-        let pushed = git::pushed_work(&worktree, &branch);
+        let pushed = git::pushed_work(&worktree, &branch, known.as_deref());
         git::restore(&worktree, &commit)?;
         // Pushed commits it no longer has: the next push replaces them, unless others may have them.
         let replaced = git::left_behind(&worktree, pushed).filter(|_| !existing_branch);

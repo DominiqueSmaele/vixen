@@ -251,7 +251,10 @@ async function act(action: string, id: string): Promise<void> {
             openSettingsSection('mail');
             return;
         case 'get-browser':
-            setupState.view = setupState.view && { ...setupState.view, browser: await call<BrowserStatus>('install_browser') };
+            await call<BrowserStatus>('install_browser').then((browser) => {
+                // As it is by now: the rest was looked at again during the download.
+                setupState.view = setupState.view && { ...setupState.view, browser };
+            });
             return;
         case 'install-git':
             return call('open_url', { url: 'https://git-scm.com/download/mac' });

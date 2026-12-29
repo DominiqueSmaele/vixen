@@ -49,7 +49,7 @@
     };
     const text = (value) => {
         const string = typeof value === 'string' ? value : String(value);
-        return string.length > MAX_TEXT ? `${string.slice(0, MAX_TEXT)}…` : string;
+        return string.length > MAX_TEXT ? `${string.slice(0, MAX_TEXT).replace(/[\uD800-\uDBFF]$/, '')}…` : string;
     };
     const elapsed = (started) => Math.round((performance.now() - started) * 100) / 100;
     const add = (report, kind, entry) => {

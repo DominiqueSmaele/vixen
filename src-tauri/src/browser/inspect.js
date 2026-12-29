@@ -1,6 +1,6 @@
 function (x, y) {
     // Which element is at (x, y), told so an agent can find it in the code. Run by pane.rs.
-    const cut = (text, most) => (text.length > most ? text.slice(0, most) + '…' : text);
+    const cut = (text, most) => (text.length > most ? text.slice(0, most).replace(/[\uD800-\uDBFF]$/, '') + '…' : text);
     const tidy = (text) => (text || '').replace(/\s+/g, ' ').trim();
 
     let element = document.elementFromPoint(x, y);

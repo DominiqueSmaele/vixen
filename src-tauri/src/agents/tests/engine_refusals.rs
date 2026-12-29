@@ -143,3 +143,34 @@ async fn what_a_subagent_spent_counts_when_the_user_stops_it() {
     let agent = fixture.wait_for(&id, AgentStatus::Idle).await.agent;
     assert!((agent.cost_usd - 0.75).abs() < 1e-9, "{}", agent.cost_usd);
 }
+
+#[tokio::test]
+async fn the_providers_own_web_search_is_only_offered_when_no_rule_or_mode_needs_to_see_it() {
+    for (name, mode, deny, offered) in
+        [("free", "auto", None, true), ("asks", "default", None, false), ("denied", "auto", Some("WebSearch"), false), ("some", "auto", Some("WebSearch(*secret*)"), false)]
+    {
+        let api = MockApi::start(vec![(200, json!({ "model": "claude-test", "stop_reason": "end_turn", "content": [said("Done.")] }))]).await;
+        let fixture = Fixture::new(&format!("web-search-{name}"));
+        let mut options = anthropic(&api);
+        options.endpoints.get_mut("test").unwrap().kind = "anthropic";
+        fixture.manager.set_options(AgentOptions { permission_mode: mode.into(), ..options });
+        let rules = Rules { allow: vec![], deny: deny.into_iter().map(String::from).collect() };
+        fixture.manager.save_project_settings(&fixture.project.id, setup::ProjectSettings { rules, ..setup::ProjectSettings::default() }).unwrap();
+        ask(&fixture, "Look it up").await;
+        assert_eq!(api.request(0)["tools"].to_string().contains("web_search_2"), offered, "{name}: {}", api.request(0)["tools"]);
+    }
+}
+
+#[tokio::test]
+async fn what_a_web_search_read_over_and_over_isnt_taken_for_the_size_of_the_conversation() {
+    let searched = json!([{ "type": "server_tool_use", "id": "s", "name": "web_search", "input": {} }, said("Found it.")]);
+    let api = MockApi::start(vec![(
+        200,
+        json!({ "model": "claude-test", "stop_reason": "end_turn", "content": searched, "usage": { "input_tokens": 1000, "cache_read_input_tokens": 400_000, "output_tokens": 50 } }),
+    )])
+    .await;
+    let fixture = Fixture::new("web-search-size");
+    fixture.manager.set_options(anthropic(&api));
+    let id = ask(&fixture, "Look it up").await;
+    assert!(fixture.manager.agent(&id).unwrap().context.is_none_or(|context| context.used < 10_000));
+}

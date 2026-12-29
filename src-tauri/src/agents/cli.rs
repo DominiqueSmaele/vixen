@@ -227,6 +227,7 @@ impl AgentManager {
             mode_by_vixen: Some(launching.permission_mode),
             planning,
             side: launching.side,
+            choice: self.with_agent(id, |saved| saved.agent.choice.clone())?,
             summarizing: false,
         };
         self.running.lock().unwrap().insert(id.to_string(), running);

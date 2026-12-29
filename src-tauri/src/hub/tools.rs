@@ -351,6 +351,11 @@ fn environment(hub: &Hub, agent: &str) -> String {
                 Some(database) => lines.push(format!("Own database: {} ({} on port {})", database.name, database.connection, database.port)),
                 None => lines.push("Own database: none; it uses what the .env says".into()),
             }
+            if let Some(database) = &env.test_database {
+                lines.push(format!("Own database for tests: {}, in .env.testing", database.name));
+            } else if let Some(name) = &env.shared_test_database {
+                lines.push(format!("Database for tests: {name}, which .env.testing names and other agents share"));
+            }
             if let Some(user) = &env.mail_user {
                 lines.push(format!("Mail: caught by Vixen, tagged with SMTP username {user}"));
             }

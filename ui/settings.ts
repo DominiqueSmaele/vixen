@@ -259,7 +259,7 @@ function limitHtml(key: Limits.LimitKey, value: string): string {
     const label = key === 'daily_limit' ? 'Daily limit' : 'Weekly limit';
     return `
         <form class="inline-form" data-limit-form="${key}">
-            <input type="text" class="input input-port" id="custom-limit" name="amount" inputmode="decimal" aria-label="${label} in dollars" value="${escapeHtml(value)}" placeholder="$25" autocomplete="off" spellcheck="false">
+            <input type="text" class="input input-port" id="custom-limit-${key}" name="amount" inputmode="decimal" aria-label="${label} in dollars" value="${escapeHtml(value)}" placeholder="$25" autocomplete="off" spellcheck="false">
             <button class="button" type="submit">Save</button>
             <button class="link-button" type="button" data-cancel-limit>Cancel</button>
         </form>`;
@@ -1187,7 +1187,9 @@ async function saveRelay(form: HTMLFormElement): Promise<boolean> {
         last_to: view.relay.last_to,
     };
     // An empty password keeps the saved one, unless the server is cleared too.
-    const password = field('password') || (relay.host ? null : '');
+    // As typed: a space may belong to it.
+    const typed = form.elements.namedItem('password');
+    const password = (typed instanceof HTMLInputElement && typed.value) || (relay.host ? null : '');
     await call('save_relay', { relay, password });
     view.relay = relay;
     if (password !== null) view.relay_password = password !== '';
@@ -1692,6 +1694,15 @@ function keepTyped(): void {
     }
 }
 
+/** Note that `form` is being saved. What couldn't be saved stays in its fields, to correct. */
+function sending(form: HTMLFormElement, saving: Promise<unknown>): void {
+    sentForms.add(form);
+    saving.then(
+        (saved) => saved === false && sentForms.delete(form),
+        () => sentForms.delete(form),
+    );
+}
+
 /** Put back what was typed in the section, in the fields that show again. */
 function restoreTyped(content: Element): void {
     const kept = typedIn[settingsState.section];
@@ -2182,7 +2193,7 @@ function bindSettingsEvents() {
             if (Limits.isLimitKey(data.pref) && data.value === Limits.CUSTOM) {
                 settingsState.customLimit = data.pref;
                 redrawSettings();
-                $<HTMLInputElement>('#custom-limit')?.select();
+                $<HTMLInputElement>(`#custom-limit-${data.pref}`)?.select();
             } else if (data.pref === 'agent_budget' && data.value === Limits.CUSTOM) {
                 redrawSettings();
                 void pickCustomBudget(loaded().preferences.agent_budget);
@@ -2331,26 +2342,25 @@ function bindSettingsEvents() {
             return input instanceof HTMLInputElement ? input.value : '';
         };
         const key = field('key').trim();
-        // What it couldn't save is still unsaved: it stays in its fields, to correct.
-        const send = (saving: Promise<unknown>) => {
-            sentForms.add(form);
-            saving.then(
-                (saved) => saved === false && sentForms.delete(form),
-                () => sentForms.delete(form),
-            );
-        };
+        const send = (saving: Promise<unknown>) => sending(form, saving);
         if (form.id === 'smtp-port-form') send(applySmtpPort());
         if (form.id === 'branch-prefix-form') send(saveBranchPrefix(field('prefix')));
         if (form.id === 'relay-form') send(saveRelay(form));
         if (form.dataset.keyForm && key) send(saveProviderKey(form.dataset.keyForm, key));
         if (form.dataset.searchKeyForm && key) send(saveSearchKey(form.dataset.searchKeyForm, key));
+        if (form.dataset.phoneForm && !field('address').trim() && field('token').trim()) toast('Fill in the user key too.', 'error');
         if (form.dataset.phoneForm && field('address').trim()) send(savePhoneAddress(form.dataset.phoneForm, field('address'), field('token')));
         if (form.dataset.linearKeyForm !== undefined && key) send(saveLinearKey(key));
         if (form.dataset.sentryTokenForm !== undefined && key) send(saveSentryToken(key));
         // These draw Settings again before they answer.
-        sentForms.add(form);
-        if (Limits.isLimitKey(form.dataset.limitForm) && !saveLimit(form.dataset.limitForm, field('amount'))) sentForms.delete(form);
-        if (form.dataset.modelForm && !addCustomModel(form.dataset.modelForm, field('model'))) sentForms.delete(form);
+        if (Limits.isLimitKey(form.dataset.limitForm)) {
+            sentForms.add(form);
+            if (!saveLimit(form.dataset.limitForm, field('amount'))) sentForms.delete(form);
+        }
+        if (form.dataset.modelForm) {
+            sentForms.add(form);
+            if (!addCustomModel(form.dataset.modelForm, field('model'))) sentForms.delete(form);
+        }
     });
 
     root.addEventListener('input', (event) => {
@@ -2539,4 +2549,4 @@ ContextMenu.register('.provider-card[data-provider]', (card) => {
     ];
 });
 
-export { initSettings, keptRowHtml, openSettingsSection, renderSettingsMail, saveShortcuts, showRowOf, takeProviders, takeTemplates, wholeSectionHtml };
+export { initSettings, keptRowHtml, openSettingsSection, renderSettingsMail, saveShortcuts, sending, showRowOf, takeProviders, takeTemplates, wholeSectionHtml };

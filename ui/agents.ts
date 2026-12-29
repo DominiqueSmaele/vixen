@@ -3814,6 +3814,8 @@ async function mergeAgentNow(): Promise<void> {
     } catch {
         keepTyped(key, result.value, await written);
         renderSidePanel();
+        // Refused as the files changed since: the next try is about how they are now.
+        if (selectedAgent()?.id === agent.id) void loadDiff();
     }
 }
 
@@ -3952,6 +3954,7 @@ async function restoreFiles(agent: AgentView, entry: number): Promise<void> {
     if (!result) return;
     await call('restore_checkpoint', { id: agent.id, entry });
     toast('Files restored.');
+    if (selectedAgent()?.id === agent.id) void loadDiff();
 }
 
 /** Keep what the user made of the text `written` for them, for the next try at the action `key` of `typedToFinish`. */
@@ -4592,8 +4595,8 @@ function bindAgentEvents(): void {
             pickPermission(Agents.togglePlan(permissionOf(agent), defaultsOf(agent).permission)).catch(() => {});
             return;
         }
-        // A plan being edited takes Enter as a new line, whichever key sends.
-        if (target.dataset.planEdit !== undefined) return;
+        // A plan or a file being edited takes Enter as a new line, whichever key sends.
+        if (target.dataset.planEdit !== undefined || target.closest('.file-edit')) return;
         if (!(target instanceof HTMLTextAreaElement) || !sendsMessage(event)) return;
         event.preventDefault();
         if (target.dataset.planFeedback !== undefined) {
@@ -4631,7 +4634,8 @@ function bindAgentEvents(): void {
             return;
         }
         const target = event.target;
-        if (!(target instanceof HTMLTextAreaElement) || target.closest('.terminal-panel')) return;
+        // The file editor fills its panel, and keeps its own text.
+        if (!(target instanceof HTMLTextAreaElement) || target.closest('.terminal-panel, .file-edit')) return;
         autosize(target);
         if (target.id === 'new-agent-input') showLinkedPullRequest();
         // A plan's own boxes keep their text with the plan, not as the message draft.
@@ -4896,7 +4900,17 @@ async function listenToAgents(): Promise<void> {
         const contextHtml = contextMeterHtml(payload);
         if (contextSlot && contextHtml !== contextMeterHtml(previous ?? null)) contextSlot.innerHTML = contextHtml;
         // The first reply settles which models can continue the conversation.
-        if (previous?.runtime !== payload.runtime) renderPickers();
+        // Approving a plan moves the agent on to another permission mode.
+        if (
+            previous?.runtime !== payload.runtime ||
+            previous.permission_mode !== payload.permission_mode ||
+            previous.effort !== payload.effort ||
+            JSON.stringify(previous.choice) !== JSON.stringify(payload.choice)
+        )
+            renderPickers();
+        // What it says also depends on limits, holds and spending; it draws only when it reads differently.
+        renderStatusLine();
+        if (previous?.budget_usd !== payload.budget_usd) renderSidePanel();
         if (
             !previous ||
             previous.status !== payload.status ||
@@ -4906,7 +4920,6 @@ async function listenToAgents(): Promise<void> {
             previous.pull_request !== payload.pull_request ||
             previous.pull_request_watch?.state !== payload.pull_request_watch?.state
         ) {
-            renderStatusLine();
             renderSidePanel();
             // It may have made the files it names by now.
             if (finished || previous?.base_commit !== payload.base_commit) forgetMissingFiles(payload.id);
@@ -4914,7 +4927,8 @@ async function listenToAgents(): Promise<void> {
             const input = $<HTMLTextAreaElement>('#agent-input');
             if (input) input.placeholder = isBusy(payload) ? 'Add to this task…' : 'Ask a follow-up…';
         } else if (JSON.stringify(previous.ratings) !== JSON.stringify(payload.ratings)) renderTranscript();
-        if (finished || (!previous?.base_commit && payload.base_commit)) void loadDiff();
+        // Set up, or updated from its base branch: the changes count from another commit.
+        if (finished || (payload.base_commit && previous?.base_commit !== payload.base_commit)) void loadDiff();
         if (!previous?.base_commit && payload.base_commit) renderTerminalPanel(payload);
         markSeenIfLooking();
     });
@@ -4957,6 +4971,8 @@ async function listenToAgents(): Promise<void> {
             agentState.newTaskProjectId = payload.project_id;
             forgetConversation(payload.id);
         }
+        // An archived task only has its conversation to show.
+        if (shown) agentState.view = 'chat';
         if (shown) renderAgentMain();
         renderTaskList();
         void worktreeGone(payload.id);

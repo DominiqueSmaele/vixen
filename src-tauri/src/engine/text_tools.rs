@@ -44,12 +44,17 @@ pub struct Extracted {
     pub calls: Vec<Call>,
 }
 
+/// Where the first tool block opens: `<tool` as a whole word, so `<toolbar>` in the text is none.
+fn opening(text: &str) -> Option<usize> {
+    text.match_indices(OPEN).map(|(at, _)| at).find(|at| text[at + OPEN.len()..].chars().next().is_none_or(|next| next == '>' || next.is_whitespace()))
+}
+
 pub fn extract(reply: &str) -> Extracted {
     let mut calls = Vec::new();
     let mut shown = String::new();
     let mut rest = reply;
     let mut consumed = 0;
-    while let Some(start) = rest.find(OPEN) {
+    while let Some(start) = opening(rest) {
         let after = &rest[start + OPEN.len()..];
         let (Some(head_end), Some(close)) = (after.find('>'), after.find(CLOSE)) else { break };
         if head_end > close {
@@ -144,7 +149,7 @@ pub fn as_text(history: &[Item]) -> Vec<Item> {
 /// How much of a reply being written can be shown: everything before its first tool block,
 /// holding back an ending that may be the start of one.
 pub fn showable(text: &str) -> usize {
-    if let Some(start) = text.find(OPEN) {
+    if let Some(start) = opening(text) {
         return start;
     }
     let held = (1..OPEN.len()).rev().find(|length| text.ends_with(&OPEN[..*length])).unwrap_or(0);
@@ -219,5 +224,14 @@ mod tests {
         let tools: Vec<Spec> = crate::engine::tools::TOOLS.iter().map(crate::engine::tools::Tool::spec).collect();
         let text = instructions(&tools);
         assert!(text.contains("## Read") && text.contains("## Bash") && text.contains("file_path"));
+    }
+
+    #[test]
+    fn a_word_that_only_starts_like_a_tool_block_hides_no_call() {
+        let reply = "I'll fix the <toolbar> now.\n<tool name=\"Read\">\n{\"file_path\": \"a\"}\n</tool>";
+        let found = extract(reply);
+        assert_eq!((found.calls.len(), found.calls[0].name.as_str()), (1, "Read"));
+        assert_eq!(&reply[..showable(reply)], "I'll fix the <toolbar> now.\n");
+        assert_eq!(showable("Look <tool"), 5, "it may still become one");
     }
 }

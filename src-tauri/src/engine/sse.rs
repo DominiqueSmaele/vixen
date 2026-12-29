@@ -130,6 +130,10 @@ impl Assembler {
                 if !calls && matches!(reason, "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "TOO_MANY_TOOL_CALLS" | "MALFORMED_RESPONSE" | "OTHER") {
                     return Err(Broken::new(format!("Gemini stopped part-way ({reason})."), true));
                 }
+                // Gemini always says why it stopped: without that the connection closed part-way.
+                if !calls && reason.is_empty() && !self.body["promptFeedback"]["blockReason"].is_string() {
+                    return Err(Broken::new("The reply broke off before it finished.", true));
+                }
                 Ok(self.body)
             }
             Api::OpenAi | Api::ClaudeCode | Api::Codex | Api::GeminiCli => {
@@ -265,7 +269,10 @@ impl Assembler {
     fn openai(&mut self, data: &Value) -> Result<Option<String>, Broken> {
         if let Some(error) = data.get("error").filter(|error| !error.is_null()) {
             let message = error["message"].as_str().or(error.as_str()).unwrap_or("The provider reported an error.");
-            return Err(Broken::new(message, false));
+            // OpenRouter says so in the reply when the provider behind it dropped out.
+            let code = error["code"].as_u64().or_else(|| error["code"].as_str().and_then(|code| code.parse().ok()));
+            let passing = data["choices"][0]["finish_reason"] == "error" || code.is_some_and(|code| matches!(code, 408 | 429 | 500..=599));
+            return Err(Broken::new(message, passing && !super::says_overflow(message)));
         }
         for key in ["usage", "model"] {
             if let Some(value) = data.get(key).filter(|value| !value.is_null()) {
@@ -600,5 +607,22 @@ mod tests {
         assert_eq!((shown.as_str(), thinking.as_str()), ("Done.", "Two steps."));
         let reply = parse(Api::OpenAi, &body).unwrap();
         assert_eq!(crate::engine::wire::thinking(Api::OpenAi, &reply.raw).as_deref(), Some("Two steps."));
+    }
+
+    #[test]
+    fn a_reply_that_breaks_off_is_asked_again_only_when_that_can_help() {
+        let broken = |data: &str| Assembler::new(Api::OpenAi).take(&Event { name: String::new(), data: data.into() }).unwrap_err();
+        assert!(broken(r#"{"error":{"code":502,"message":"Provider disconnected"},"choices":[{"delta":{},"finish_reason":"error"}]}"#).retry);
+        assert!(broken(r#"{"error":{"code":"429","message":"Slow down"}}"#).retry);
+        assert!(!broken(r#"{"error":{"code":400,"message":"Bad request"}}"#).retry);
+        assert!(!broken(r#"{"error":{"code":502,"message":"maximum context length exceeded"},"choices":[{"finish_reason":"error"}]}"#).retry, "that needs a shorter conversation");
+
+        let gemini = |data: &str| {
+            let mut assembler = Assembler::new(Api::Google);
+            assembler.take(&Event { name: String::new(), data: data.into() }).unwrap();
+            assembler.finish()
+        };
+        assert!(gemini(r#"{"candidates":[{"content":{"parts":[{"text":"Half a"}]}}]}"#).unwrap_err().retry);
+        assert!(gemini(r#"{"candidates":[{"content":{"parts":[{"text":"All"}]},"finishReason":"STOP"}]}"#).is_ok());
     }
 }

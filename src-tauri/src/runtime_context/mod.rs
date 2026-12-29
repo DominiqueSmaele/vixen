@@ -148,7 +148,7 @@ impl RuntimeContext {
     /// Keep a report an app sent with `token`, under the task that holds it, dropping that
     /// task's oldest past `MAX_REPORTS`. Returns its id.
     pub fn take(&self, token: &str, body: &[u8]) -> Result<String, Refused> {
-        let mut report: Report = serde_json::from_slice(body).map_err(|e| Refused::Unreadable(format!("The report isn't JSON Vixen can read: {e}")))?;
+        let mut report: Report = crate::json::read(body).map_err(|e| Refused::Unreadable(format!("The report isn't JSON Vixen can read: {e}")))?;
         trim(&mut report);
         report.received_at = crate::clock::Stamp::now().to_string();
         if report.kind.is_empty() {

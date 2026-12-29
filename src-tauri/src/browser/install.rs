@@ -12,6 +12,8 @@ use tokio::io::AsyncWriteExt;
 pub const INDEX_URL: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
 /// The program inside the download.
 const PROGRAM: &str = "chrome-headless-shell";
+/// How long Google's list of versions may take: a small file, but a connection can go silent.
+const INDEX_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the whole download may take.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(30);
 /// How long the new browser gets to report its version.
@@ -79,6 +81,7 @@ pub async fn install(client: &reqwest::Client, dir: &Path, index_url: &str, in_u
     let platform = platform().ok_or("The browser is only available for Macs with Apple or Intel processors.")?;
     let index: Value = client
         .get(index_url)
+        .timeout(INDEX_TIMEOUT)
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
@@ -98,6 +101,7 @@ pub async fn install(client: &reqwest::Client, dir: &Path, index_url: &str, in_u
     let attempt = format!("{version}-{}-{}", std::process::id(), DOWNLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let zip = dir.join(format!(".download-{attempt}.zip"));
     let unpacked = dir.join(format!(".unpack-{attempt}"));
+    let _leftovers = Leftovers { zip: &zip, unpacked: &unpacked };
     let result = async {
         download(client, &url, &zip, &progress).await?;
         unpack(&zip, &unpacked).await?;
@@ -106,11 +110,7 @@ pub async fn install(client: &reqwest::Client, dir: &Path, index_url: &str, in_u
         Ok::<(), String>(())
     }
     .await;
-    let _ = std::fs::remove_file(&zip);
-    if let Err(error) = result {
-        let _ = std::fs::remove_dir_all(&unpacked);
-        return Err(error);
-    }
+    result?;
 
     let target = dir.join(&version);
     if program_in(&target).is_some() {
@@ -123,6 +123,19 @@ pub async fn install(client: &reqwest::Client, dir: &Path, index_url: &str, in_u
     remove_others(dir, &version, in_use);
     let program = program_in(&target).ok_or("The browser went missing right after it was unpacked. Try again.")?;
     Ok((version, program))
+}
+
+/// What a download leaves beside the browser: gone once this is dropped, also when it's stopped part-way.
+struct Leftovers<'a> {
+    zip: &'a Path,
+    unpacked: &'a Path,
+}
+
+impl Drop for Leftovers<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.zip);
+        let _ = std::fs::remove_dir_all(self.unpacked);
+    }
 }
 
 async fn download(client: &reqwest::Client, url: &str, to: &Path, progress: &impl Fn(u64, Option<u64>)) -> Result<(), String> {

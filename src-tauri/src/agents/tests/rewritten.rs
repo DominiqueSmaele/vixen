@@ -147,3 +147,62 @@ async fn a_repository_the_agent_made_in_its_worktree_keeps_the_task_until_its_wo
     std::fs::rename(&tool, fixture.test.root.join("x")).unwrap();
     fixture.manager.archive(&agent.id).await.unwrap();
 }
+
+#[tokio::test]
+async fn a_push_from_outside_vixen_between_two_updates_is_what_the_next_push_replaces() {
+    let fixture = Fixture::new("rewritten-outside");
+    let remote = with_remote(&fixture);
+    let agent = wrote(&fixture).await;
+    let main_moves = |file: &str| commit_file(&fixture.test.repo, file);
+    fixture.manager.push(&agent.id, "Add made.txt").await.unwrap();
+    main_moves("one.txt");
+    fixture.manager.update_from_base(&agent.id).await.unwrap();
+    git::run(&agent.worktree, &["push", "--quiet", "--force-with-lease", "origin", &agent.branch]).unwrap();
+    main_moves("two.txt");
+    fixture.manager.update_from_base(&agent.id).await.unwrap();
+
+    fixture.manager.push(&agent.id, "").await.unwrap();
+    assert_eq!(tip_of(&remote, &agent.branch), tip_of(&agent.worktree, "HEAD"));
+}
+
+#[tokio::test]
+async fn a_branch_rewritten_twice_before_a_push_still_replaces_what_was_pushed() {
+    let fixture = Fixture::new("rewritten-twice");
+    let remote = with_remote(&fixture);
+    let agent = wrote(&fixture).await;
+    fixture.manager.push(&agent.id, "Add made.txt").await.unwrap();
+    for file in ["one.txt", "two.txt"] {
+        commit_file(&fixture.test.repo, file);
+        fixture.manager.update_from_base(&agent.id).await.unwrap();
+    }
+    fixture.manager.push(&agent.id, "").await.unwrap();
+    assert_eq!(tip_of(&remote, &agent.branch), tip_of(&agent.worktree, "HEAD"));
+}
+
+#[tokio::test]
+async fn merging_when_ready_pushes_the_same_files_again_when_they_are_in_new_commits() {
+    let fixture = Fixture::new("rewritten-same-files");
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, archive_merged: true, ..AgentOptions::default() });
+    let (root, id, head) = green_pull_request(&fixture).await;
+    let agent = fixture.manager.agent(&id).unwrap();
+    // As when the task below it was squashed into main: the same files, in other commits.
+    git::run(&agent.worktree, &["commit", "--quiet", "--amend", "-m", "The same again"]).unwrap();
+    fixture.manager.update(&id, |saved| saved.agent.restack.replaces = Some(head.clone())).unwrap();
+
+    // GitHub still has the old commits: they aren't someone else's.
+    fixture.manager.check_pull_requests().await;
+    let remote = fixture.test.root.join("remote.git");
+    fixture.wait_until(|| tip_of(&remote, &agent.branch) == tip_of(&agent.worktree, "HEAD")).await;
+    fixture.wait_until(|| fixture.manager.agent(&id).unwrap().restack.replaces.is_none() && !fixture.manager.finishing.lock().unwrap().contains_key(&id)).await;
+    assert!(fixture.manager.agent(&id).unwrap().merge_when_ready.on);
+    assert!(merges_asked(&root).is_empty());
+
+    let now = std::fs::read_to_string(root.join("pr.json")).unwrap().replace(&head, &tip_of(&agent.worktree, "HEAD"));
+    std::fs::write(root.join("pr.json"), now).unwrap();
+    fixture.manager.check_pull_requests().await;
+    assert_eq!(merges_asked(&root).len(), 1);
+}
+
+fn tip_of(repo: &std::path::Path, name: &str) -> String {
+    git::run(repo, &["rev-parse", name]).unwrap().trim().to_string()
+}

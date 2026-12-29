@@ -1,6 +1,7 @@
 //! API keys in the macOS login Keychain, through `/usr/bin/security`.
 //! Keys are written over stdin (`security -i`), never as arguments, so they don't show in `ps`.
 
+use base64::Engine;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -34,6 +35,33 @@ pub fn get(account: &str) -> Option<String> {
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim_end_matches('\n').to_string()).filter(|key| !key.is_empty())
 }
 
+/// Marks a password kept encoded: it holds characters the `security` tool can't be given.
+const ENCODED: &str = "vixen-base64:";
+
+/// Store a password of the user's, which may hold any character, unlike a key.
+pub fn set_password(account: &str, password: &str) -> Result<(), String> {
+    set(account, &kept(password))
+}
+
+/// The password `set_password` stored; one from before it encoded any comes as it is.
+pub fn get_password(account: &str) -> Option<String> {
+    get(account).map(|kept| read(&kept))
+}
+
+/// A password as it's stored: encoded only when it has to be.
+fn kept(password: &str) -> String {
+    if crate::providers::validate_key(password).is_ok() && !password.starts_with(ENCODED) {
+        password.to_string()
+    } else {
+        format!("{ENCODED}{}", base64::engine::general_purpose::STANDARD.encode(password))
+    }
+}
+
+fn read(kept: &str) -> String {
+    let decoded = kept.strip_prefix(ENCODED).and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok()).and_then(|bytes| String::from_utf8(bytes).ok());
+    decoded.unwrap_or_else(|| kept.to_string())
+}
+
 pub fn delete(account: &str) {
     if check_account(account).is_ok() {
         let _ = Command::new(SECURITY).args(["delete-generic-password", "-a", account, "-s", SERVICE]).stdout(Stdio::null()).stderr(Stdio::null()).status();
@@ -53,5 +81,16 @@ mod tests {
         assert!(set("a b", "key").is_err());
         assert!(set("abc", "two words").is_err());
         assert_eq!(get("a b"), None);
+    }
+
+    #[test]
+    fn a_password_with_spaces_quotes_or_accents_is_kept_as_typed_and_an_old_one_still_reads() {
+        for password in ["abcd efgh ijkl", "it's-me", "pässword", "a\\b\"c", " edge ", "vixen-base64:odd"] {
+            let kept = kept(password);
+            assert_eq!(crate::providers::validate_key(&kept), Ok(()), "{password}");
+            assert_eq!(read(&kept), password);
+        }
+        assert_eq!(kept("plain-Pass1"), "plain-Pass1");
+        assert_eq!(read("saved-before"), "saved-before");
     }
 }

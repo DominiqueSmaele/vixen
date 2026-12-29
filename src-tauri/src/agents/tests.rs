@@ -31,6 +31,7 @@ mod pull_request_status;
 mod races;
 mod redo;
 mod rewritten;
+mod setup_scripts;
 mod side;
 mod title;
 mod total_limit;
@@ -10367,4 +10368,106 @@ async fn forking_from_before_an_update_shows_none_of_mains_newer_commits_as_undo
     assert!(git::is_ancestor(&fork.worktree, &fork.base_commit, "HEAD"), "its changes count from a commit it has");
     let files: Vec<String> = fixture.manager.diff(&fork.id).await.unwrap().files.into_iter().map(|file| file.path).collect();
     assert!(files.is_empty(), "{files:?}");
+}
+
+/// A task that wrote a file, with `reviewer` gone: no reviewer of its can start.
+async fn without_a_reviewers_model(name: &str) -> (Fixture, String) {
+    let fixture = Fixture::new(name);
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.set_options(AgentOptions { project_model_gone: true, ..AgentOptions::default() });
+    (fixture, id)
+}
+
+#[tokio::test]
+async fn a_reviewer_that_cant_start_leaves_the_merge_to_the_user_instead_of_starting_another() {
+    let (fixture, id) = without_a_reviewers_model("review-cant-start").await;
+    fixture.manager.set_merge_when_ready(&id, true, true).unwrap();
+    fixture.wait_until(|| !fixture.manager.agent(&id).unwrap().merge_when_ready.on).await;
+    fixture.wait_until(|| fixture.manager.advancing.lock().unwrap().is_empty()).await;
+    assert_eq!(fixture.manager.children(&id).len(), 1);
+    assert!(entry_texts(&fixture.manager.transcript(&id).unwrap()).contains("Merging is over to you."));
+}
+
+#[tokio::test]
+async fn a_reviewer_that_couldnt_start_still_hears_what_to_review_once_it_does() {
+    let (fixture, id) = without_a_reviewers_model("review-unheard").await;
+    let reviewer = fixture.manager.review(&id).unwrap().agent.id;
+    fixture.wait_for(&reviewer, AgentStatus::Failed).await;
+    fixture.manager.set_options(AgentOptions::default());
+    fixture.manager.continue_agent(&reviewer).unwrap();
+    fixture.wait_for(&reviewer, AgentStatus::Idle).await;
+    assert_eq!(told(&fixture).matches("Review the changes on this branch.").count(), 1, "{}", told(&fixture));
+}
+
+#[tokio::test]
+async fn a_plan_whose_answer_a_limit_refuses_can_be_answered_again() {
+    for approve in [true, false] {
+        let api = MockApi::start(vec![(200, tool_reply("", "ExitPlanMode", json!({ "plan": "1. Write made.txt" }))), (200, text_reply("Done."))]).await;
+        let fixture = Fixture::new(&format!("plan-refused-{approve}"));
+        fixture.manager.set_options(api.options());
+        let picks = Picks { choice: Some(on_test("gpt-test")), ..planning() };
+        let id = fixture.manager.create_picked(&fixture.project.id, "Make a file", picks).unwrap().agent.id;
+        fixture.wait_for(&id, AgentStatus::NeedsYou).await;
+        let (request, plan) = pending_plan(&fixture, &id).unwrap();
+        fixture.manager.stop(&id).unwrap();
+        fixture.wait_until(|| kinds(&fixture.manager.transcript(&id).unwrap()).contains(&"turn_ended")).await;
+        let before = fixture.manager.agent(&id).unwrap();
+        let answer = || {
+            if approve { fixture.manager.approve_plan(&id, &request, "acceptEdits", Some("1. Mine".into())) } else { fixture.manager.revise_plan(&id, &request, "Use a table.") }
+        };
+
+        let over = spending::Limits { day: Some(1.0), week: None };
+        fixture.manager.set_options(AgentOptions { total: over, ..api.options() });
+        let turn = spending::Turn { project_id: "other", provider: "test", model: "", task_id: "other", title: "Other", cost_usd: 1.0 };
+        fixture.manager.spending.lock().unwrap().add(&crate::clock::today(), &turn);
+        answer().unwrap_err();
+        assert_eq!(pending_plan(&fixture, &id).unwrap(), (request.clone(), plan), "as the agent wrote it");
+        let now = fixture.manager.agent(&id).unwrap();
+        assert_eq!((now.status, now.permission_mode), (before.status, before.permission_mode));
+
+        fixture.manager.set_options(api.options());
+        answer().unwrap();
+        fixture.wait_until(|| api.count() == 2).await;
+        fixture.wait_for(&id, AgentStatus::Idle).await;
+        let asked = api.request(1)["messages"].to_string();
+        assert!(asked.contains(if approve { "1. Mine" } else { "Use a table." }), "{asked}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_check_whose_agent_cant_start_again_leaves_it_failed_with_the_reason_once() {
+    let fixture = Fixture::new("check-cant-restart");
+    let settings = setup::ProjectSettings { check_command: "sleep 1; exit 1".into(), ..setup::ProjectSettings::default() };
+    fixture.manager.save_project_settings(&fixture.project.id, settings).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "please-write").unwrap().agent.id;
+    fixture.wait_until(|| fixture.manager.checks.lock().unwrap().contains_key(&id)).await;
+    std::fs::remove_file(fixture.test.root.join("fake-claude")).unwrap();
+    // Its process was let go of while the check ran, so the report has to start it again.
+    let process = fixture.manager.running.lock().unwrap().remove(&id).unwrap();
+    fixture.manager.killed.lock().unwrap().insert(process.token);
+    drop(process);
+    let error = fixture.wait_for(&id, AgentStatus::Failed).await.agent.error.expect("why");
+    fixture.wait_until(|| fixture.manager.checks.lock().unwrap().is_empty()).await;
+    assert_eq!(fixture.manager.agent(&id).unwrap().status, AgentStatus::Failed);
+    assert_eq!(entry_texts(&fixture.manager.transcript(&id).unwrap()).matches(&error).count(), 1);
+}
+
+#[tokio::test]
+async fn work_left_in_a_repository_inside_the_worktree_stays_when_a_merged_task_isnt_kept() {
+    let fixture = Fixture::new("merge-nested");
+    fixture.manager.set_options(AgentOptions { watch_pull_requests: true, archive_merged: false, ..AgentOptions::default() });
+    let (root, id, _) = green_pull_request(&fixture).await;
+    let nested = fixture.manager.agent(&id).unwrap().worktree.join("nested");
+    git::run(&fixture.test.root, &["init", "--quiet", nested.to_str().unwrap()]).unwrap();
+    std::fs::write(nested.join("only-here.txt"), "work\n").unwrap();
+    git::run(&nested, &["add", "-A"]).unwrap();
+    git::run(&nested, &["-c", "user.name=T", "-c", "user.email=t@t", "commit", "--quiet", "-m", "Only here"]).unwrap();
+    // As if it was there when the task was pushed.
+    fixture.manager.update(&id, |saved| saved.agent.merge_when_ready.pushed = git::fingerprint(&saved.agent.worktree).ok()).unwrap();
+    fixture.manager.check_pull_requests().await;
+    assert_eq!(merges_asked(&root).len(), 1);
+    assert!(nested.join("only-here.txt").exists());
+    let said = entry_texts(&fixture.manager.transcript(&id).unwrap());
+    assert!(said.contains("couldn't put the task away") && said.contains("“nested”"), "{said}");
 }
