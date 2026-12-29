@@ -213,13 +213,14 @@ impl AgentManager {
         let agent = self.agent(id)?;
         let (worktree, branch, local, existing, with_remote) =
             (agent.worktree.clone(), agent.branch.clone(), agent.base_branch.clone(), agent.existing_branch, follows_remote(&agent));
+        let known = agent.restack.replaces.clone();
         let (base, outcome) = tokio::task::spawn_blocking(move || -> Result<(String, Result<Updated, String>), String> {
             let base = if with_remote { git::freshest_known(&worktree, &local) } else { local };
             // A worktree off its branch isn't a conflict to resolve: that's said as it is.
             git::check_worktree(&worktree, &branch)?;
             if !existing {
                 // What was pushed of this branch, whose commits the rebase makes again as new ones.
-                let pushed = git::pushed_work(&worktree, &branch);
+                let pushed = git::pushed_work(&worktree, &branch, known.as_deref());
                 let rebased = git::rebase_onto(&worktree, &branch, &base).map(|commit| (commit, git::left_behind(&worktree, pushed)));
                 return Ok((base, rebased));
             }

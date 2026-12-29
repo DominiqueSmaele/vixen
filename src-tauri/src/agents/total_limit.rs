@@ -160,8 +160,15 @@ impl AgentManager {
         if cost_usd <= 0.0 {
             return;
         }
-        let Ok((project_id, choice)) = self.with_agent(id, |saved| (saved.agent.project_id.clone(), saved.agent.choice.clone())) else { return };
+        let Ok((project_id, picked)) = self.with_agent(id, |saved| (saved.agent.project_id.clone(), saved.agent.choice.clone())) else { return };
+        let choice = self.ran_on(id, picked.as_ref());
         self.record_as(id, &project_id, choice.as_ref(), cost_usd, |ledger, today, turn| ledger.charge(today, id, turn, estimate));
+    }
+
+    /// The model agent `id`'s process started on, or `picked` when none runs: the user may have
+    /// picked another since, for its next message.
+    fn ran_on(&self, id: &str, picked: Option<&ModelChoice>) -> Option<ModelChoice> {
+        self.running.lock().unwrap().get(id).map_or_else(|| picked.cloned(), |process| process.choice.clone())
     }
 
     /// Count what an ended turn cost in all, less what was counted while it ran.
@@ -170,7 +177,8 @@ impl AgentManager {
             return;
         }
         let mut settled = spending::Settled::default();
-        self.record_as(id, project_id, choice, cost_usd, |ledger, today, turn| settled = ledger.settle(today, id, turn));
+        let choice = self.ran_on(id, choice);
+        self.record_as(id, project_id, choice.as_ref(), cost_usd, |ledger, today, turn| settled = ledger.settle(today, id, turn));
         self.correct_cost(id, settled.unfinished - settled.told_again);
     }
 

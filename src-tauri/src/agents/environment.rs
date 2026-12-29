@@ -32,9 +32,21 @@ pub struct AgentEnv {
     /// the task's work: what runs in the worktree gets `changed` as environment variables instead.
     #[ts(skip)]
     pub env_in_git: bool,
+    /// The database Vixen made for its tests, named in the worktree's `.env.testing`; dropped with the other.
+    #[ts(skip)]
+    pub test_database: Option<Database>,
+    /// The database its tests share with the main checkout and other agents, when Vixen couldn't
+    /// give them their own: the agent is told so.
+    #[ts(skip)]
+    pub shared_test_database: Option<String>,
 }
 
 impl AgentEnv {
+    /// The databases Vixen made for the agent, no longer noted here, so each is dropped once.
+    pub fn take_databases(&mut self) -> Vec<Database> {
+        self.database.take().into_iter().chain(self.test_database.take()).collect()
+    }
+
     pub fn url(&self) -> Option<String> {
         self.port.map(|port| format!("http://127.0.0.1:{port}"))
     }
@@ -63,6 +75,8 @@ pub struct Plan {
     pub changes: Vec<(String, String)>,
     /// A database to create before the app can use it.
     pub database: Option<Database>,
+    /// The database the `.env` names, which `database` takes the place of.
+    pub original: Option<String>,
     pub redis_db: Option<u8>,
     pub mail_user: Option<String>,
 }
@@ -252,6 +266,7 @@ pub fn plan(inputs: &Inputs) -> Plan {
                 }
             }
             plan.database = Some(Database { connection: kind.into(), port, name });
+            plan.original = Some(original);
         }
     }
 
@@ -419,9 +434,16 @@ fn database_name(base: &str, token: &str) -> String {
     format!("{}_{token}", base.trim_end_matches('_'))
 }
 
+/// Whether something on this Mac answers on `port`. A server on every address, such as Docker's,
+/// leaves 127.0.0.1 free to listen on, so trying to listen there doesn't tell.
+pub fn answers_on(port: u16) -> bool {
+    let addresses = [std::net::SocketAddr::from(([127, 0, 0, 1], port)), std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))];
+    addresses.iter().any(|address| std::net::TcpStream::connect_timeout(address, std::time::Duration::from_millis(200)).is_ok())
+}
+
 /// A port no other agent has and nothing listens on.
 pub fn free_port(taken: &[u16]) -> Option<u16> {
-    (FIRST_PORT..=LAST_PORT).find(|port| !taken.contains(port) && TcpListener::bind(("127.0.0.1", *port)).is_ok())
+    (FIRST_PORT..=LAST_PORT).find(|port| !taken.contains(port) && TcpListener::bind(("127.0.0.1", *port)).is_ok() && !answers_on(*port))
 }
 
 /// The command that runs the app for a preview: the project's own, else a guess from its files.
@@ -450,8 +472,8 @@ pub fn dev_command(own: &str, worktree: &Path) -> Option<String> {
         .and_then(|package| serde_json::from_str::<serde_json::Value>(&package).ok())
         .map(|package| package["scripts"].clone())
     {
-        if scripts["dev"].is_string() {
-            return Some("PORT=$PORT npm run dev -- --host 127.0.0.1 --port $PORT".into());
+        if let Some(script) = scripts["dev"].as_str() {
+            return Some(format!("PORT=$PORT npm run dev{}", address_options(script)));
         }
         if scripts["start"].is_string() {
             return Some("PORT=$PORT npm start".into());
@@ -461,6 +483,21 @@ pub fn dev_command(own: &str, worktree: &Path) -> Option<String> {
         return Some("PORT=$PORT go run .".into());
     }
     None
+}
+
+/// What to add to `npm run dev` so the tool its `script` ends with, which gets it, listens on the
+/// agent's address. Nothing for a tool Vixen doesn't know, as many refuse an option they don't
+/// have: that one only gets `PORT`.
+fn address_options(script: &str) -> &'static str {
+    let last = script.rsplit(['&', '|', ';']).next().unwrap_or_default();
+    let tool = last.split_whitespace().find(|word| !word.contains('=') && !matches!(*word, "cross-env" | "npx" | "bunx" | "dotenv" | "--"));
+    match tool.map(|tool| tool.rsplit('/').next().unwrap_or(tool)) {
+        Some("next") => " -- --hostname 127.0.0.1 --port $PORT",
+        // Elsewhere than on its own port, Vite would answer where nobody looks.
+        Some("vite") => " -- --host 127.0.0.1 --port $PORT --strictPort",
+        Some("vp" | "astro" | "nuxt" | "nuxi" | "ng" | "webpack" | "webpack-dev-server" | "vue-cli-service" | "react-router") => " -- --host 127.0.0.1 --port $PORT",
+        _ => "",
+    }
 }
 
 #[cfg(test)]
@@ -641,5 +678,32 @@ mod tests {
         let unknown = changes("DATABASE_URL=postgresql://dev:${DB_PASSWORD}@localhost:5432/shop\n");
         assert_eq!(value(&unknown, "DATABASE_URL"), Some("postgresql://dev:${DB_PASSWORD}@localhost:5432/shop_fix_login"));
         assert_eq!(local_app_url("PORT=8001\nAPP_URL=http://localhost:${PORT}\n").unwrap().trim_end_matches('/'), "http://localhost:8001");
+    }
+
+    #[test]
+    fn the_guessed_dev_command_gives_each_tool_only_options_it_knows() {
+        let cases = [
+            ("next dev", " -- --hostname 127.0.0.1 --port $PORT"),
+            ("NODE_ENV=development next dev --turbo", " -- --hostname 127.0.0.1 --port $PORT"),
+            ("vite", " -- --host 127.0.0.1 --port $PORT --strictPort"),
+            ("npm run css && cross-env X=1 vite --open", " -- --host 127.0.0.1 --port $PORT --strictPort"),
+            ("astro dev", " -- --host 127.0.0.1 --port $PORT"),
+            ("node server.js", ""),
+            ("concurrently \"vite\" \"node api.js\"", ""),
+        ];
+        for (script, options) in cases {
+            assert_eq!(address_options(script), options, "{script}");
+        }
+    }
+
+    #[test]
+    fn a_port_a_server_on_every_address_has_isnt_free() {
+        let server = TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        assert!(answers_on(server.local_addr().unwrap().port()));
+        let port = free_port(&[]).unwrap();
+        let busy = TcpListener::bind(("0.0.0.0", port));
+        if let Ok(_busy) = busy {
+            assert_ne!(free_port(&[]), Some(port));
+        }
     }
 }

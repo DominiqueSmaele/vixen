@@ -33,9 +33,10 @@ impl Owed {
     }
 
     /// The branch was rewritten here, leaving `pushed` behind on the remote (`git::left_behind`).
-    /// Rewritten twice before a push, the oldest is what the remote still has.
+    /// Rewritten twice before a push, that's the same commit again; with a push from outside Vixen
+    /// in between, such as the agent's, the newer one is what the remote has now.
     pub(super) fn replaced(&mut self, pushed: Option<String>) {
-        if self.replaces.is_none() {
+        if pushed.is_some() {
             self.replaces = pushed;
         }
     }
@@ -374,8 +375,9 @@ impl AgentManager {
             let (worktree, base, branch) = (agent.worktree.clone(), agent.base_branch.clone(), agent.branch.clone());
             let title = dropped.title.clone();
             let handled = dropped.clone();
+            let known = agent.restack.replaces.clone();
             let (commit, replaced, tip) = tokio::task::spawn_blocking(move || -> Result<(String, Option<String>, String), String> {
-                let pushed = git::pushed_work(&worktree, &branch);
+                let pushed = git::pushed_work(&worktree, &branch, known.as_deref());
                 let commit = drop_discarded(&worktree, &branch, &base, &dropped)?;
                 let replaced = git::left_behind(&worktree, pushed);
                 let tip = git::run(&worktree, &["rev-parse", "HEAD"])?.trim().to_string();
@@ -514,7 +516,7 @@ fn take_merged(worktree: &Path, branch: &str, own: &str, merged: &str, replaces:
     let old = replaces.filter(|old| !git::is_ancestor(worktree, old, "HEAD") && git::is_ancestor(worktree, old, &tip));
     let taken = match &old {
         Some(old) => take_since(worktree, old, &tip, merged),
-        None => git::run(worktree, &["merge", "--no-edit", &remote]).map(|_| ()).inspect_err(|_| {
+        None => git::take_in(worktree, &remote).inspect_err(|_| {
             let _ = git::run(worktree, &["merge", "--abort"]);
         }),
     };

@@ -116,22 +116,29 @@ pub(super) fn handoff(review: &str) -> String {
 }
 
 /// Whether the review says the branch is ready to merge. The verdict line reviewers are asked
-/// to end with decides, and only an exact "ready to merge" there approves. Without one, the
-/// first time the review mentions merging counts.
+/// to end with decides, also when a remark follows it, and only an exact "ready to merge" there
+/// approves. Without one, the first time the review mentions merging counts, unless it says
+/// what has to happen first.
 pub(super) fn verdict(review: &str) -> Verdict {
     let markup = |c: char| matches!(c, '*' | '_' | '`');
-    let last = review.lines().rev().map(|line| line.trim().trim_matches(markup).trim()).find(|line| !line.is_empty()).unwrap_or_default().to_lowercase();
-    if let Some(said) = last.strip_prefix("verdict") {
+    let line = review.lines().rev().map(|line| line.trim().trim_start_matches(['#', '-', ' ']).trim_matches(markup).trim().to_lowercase()).find(|line| line.starts_with("verdict"));
+    if let Some(said) = line.as_deref().and_then(|line| line.strip_prefix("verdict")) {
         let said = said.trim_start_matches(|c: char| c == ':' || c == ' ' || markup(c));
         return if said.trim_end_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace()) == "ready to merge" { Verdict::Ready } else { Verdict::NotReady };
     }
     let lower = review.to_lowercase().replace('’', "'");
     let Some(at) = lower.find("ready to merge") else { return Verdict::Unsaid };
-    let before = lower[..at].trim_end();
+    let mut before = lower[..at].trim_end();
+    while let Some(rest) = ["quite", "yet", "fully", "really", "entirely"].iter().find_map(|word| before.strip_suffix(word)) {
+        before = rest.trim_end();
+    }
+    let after = lower[at + "ready to merge".len()..].trim_start();
+    let not_yet = ["once ", "after ", "when ", "if ", "as soon as "].iter().any(|word| after.starts_with(word));
     // A whole word: "knot ready to merge" isn't a no.
-    let denied =
-        ["not", "isn't", "aren't", "wouldn't", "won't", "never"].iter().any(|word| before.strip_suffix(word).is_some_and(|rest| !rest.ends_with(|c: char| c.is_alphanumeric())));
-    if denied { Verdict::NotReady } else { Verdict::Ready }
+    let denied = ["not", "isn't", "aren't", "wouldn't", "won't", "never", "almost", "nearly"]
+        .iter()
+        .any(|word| before.strip_suffix(word).is_some_and(|rest| !rest.ends_with(|c: char| c.is_alphanumeric())));
+    if denied || not_yet { Verdict::NotReady } else { Verdict::Ready }
 }
 
 fn clip(text: &str) -> String {
@@ -176,6 +183,9 @@ mod tests {
         assert_eq!(verdict("Ready to merge. It would not be ready to merge without the test."), Verdict::Ready, "the first mention counts");
         assert_eq!(verdict("Looks fine overall, the knot ready to merge"), Verdict::Ready, "a word ending in “not” isn't a no");
         assert_eq!(verdict("Some findings."), Verdict::Unsaid);
+        assert_eq!(verdict("It will be ready to merge once 1 and 2 are fixed."), Verdict::NotReady);
+        assert_eq!(verdict("This isn’t quite ready to merge."), Verdict::NotReady);
+        assert_eq!(verdict("Verdict: needs changes\n\nIt will be ready to merge after that."), Verdict::NotReady, "a remark after the verdict changes nothing");
     }
 
     #[test]

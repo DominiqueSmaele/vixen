@@ -58,7 +58,7 @@ pub fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Result<String,
 /// Whether something in the request went wrong.
 fn failed(report: &Report) -> bool {
     report.status.is_some_and(|status| status >= 400)
-        || report.logs.iter().any(|log| matches!(log.level.to_ascii_lowercase().as_str(), "error" | "critical" | "alert" | "emergency"))
+        || report.logs.iter().any(|log| matches!(log.level.to_ascii_lowercase().as_str(), "error" | "critical" | "fatal" | "alert" | "emergency"))
         || report.jobs.iter().any(|job| job.status == "failed")
         || report.http.iter().any(|call| !call.error.is_empty() || call.status.is_some_and(|status| status >= 500))
 }
@@ -198,5 +198,8 @@ mod tests {
         assert!(failed(&report));
         assert_eq!(line(&report), "r3  2026-12-21 12:00:01  POST /checkout → 500 in 87 ms  (1 query, 1 log line, 1 job, 1 HTTP call)");
         assert!(!failed(&Report { status: Some(200), ..Report::default() }));
+        // Ruby's name for the worst.
+        let logged = |level: &str| Report { status: Some(200), logs: vec![LogLine { level: level.into(), ..LogLine::default() }], ..Report::default() };
+        assert!(failed(&logged("fatal")) && !failed(&logged("warn")));
     }
 }

@@ -23,6 +23,9 @@ pub struct Event {
     pub params: Value,
 }
 
+/// What a command hears when its answer can't be read: at once, rather than after `CALL_TIMEOUT`.
+const UNREADABLE: &str = "The browser gave an answer Vixen can't read. Try again.";
+
 type Answer = Result<Value, String>;
 
 /// Cuts what the browser sends into messages at each NUL byte. It remembers how far it looked,
@@ -121,8 +124,10 @@ impl Connection {
                     let Some(connection) = reading.upgrade() else { return };
                     match piece {
                         Piece::Message(message) => {
-                            if let Ok(message) = serde_json::from_slice::<Value>(&message) {
+                            if let Ok(message) = crate::json::read::<Value>(&message) {
                                 connection.receive(message);
+                            } else if let Some(id) = answer_id(&message) {
+                                connection.answer(id, Err(UNREADABLE.into()));
                             }
                         }
                         Piece::TooBig(Some(id)) => connection.answer(id, Err(TOO_BIG.into())),
@@ -344,5 +349,29 @@ mod tests {
         assert!(connection.is_closed());
         assert!(events.recv().await.is_none(), "listeners end");
         assert_eq!(connection.call(None, "Browser.getVersion", json!({})).await.unwrap_err(), STOPPED);
+    }
+
+    #[tokio::test]
+    async fn an_answer_with_half_an_emoji_is_read_and_one_that_cant_be_fails_at_once() {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let (our_reader, our_writer) = tokio::io::split(ours);
+        let (_their_reader, mut their_writer) = tokio::io::split(theirs);
+        let connection = Connection::start(our_reader, our_writer);
+        let asking = |method: &'static str| {
+            let connection = connection.clone();
+            tokio::spawn(async move { connection.call(None, method, json!({})).await })
+        };
+        let first = asking("First");
+        while connection.waiting.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        their_writer.write_all(b"{\"id\":1,\"result\":{\"name\":\"cut \\ud83d\"}}\0").await.unwrap();
+        assert_eq!(first.await.unwrap().unwrap()["name"], "cut \u{fffd}");
+        let second = asking("Second");
+        while connection.waiting.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        their_writer.write_all(b"{\"id\":2,\"result\":nonsense}\0").await.unwrap();
+        assert_eq!(second.await.unwrap().unwrap_err(), UNREADABLE);
     }
 }

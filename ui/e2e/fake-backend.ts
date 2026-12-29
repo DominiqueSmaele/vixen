@@ -1519,6 +1519,10 @@ if (!page.__TAURI__) {
         },
         /** Change the page in the browser pane, as the page itself does. */
         page: changePage,
+        /** Change what setup finds on this Mac, as signing in elsewhere does. */
+        setup: (now: Partial<SetupView>) => {
+            scenario.setup = { ...scenario.setup, ...now };
+        },
         /** What a project's own .env holds now, or change it as another editor would. */
         env: (projectId: string, text?: string | null) => {
             if (text !== undefined) state.envs[projectId] = text;

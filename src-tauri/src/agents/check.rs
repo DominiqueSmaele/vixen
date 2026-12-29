@@ -118,12 +118,14 @@ impl AgentManager {
     /// the turn over, such as their message. False when none runs.
     pub(super) fn stop_check(&self, id: &str, superseded: bool) -> bool {
         let Some(running) = self.checks.lock().unwrap().remove(id) else { return false };
+        // Told before it's killed: one that ends by the signal never counts as failed.
+        let told = running.stop.send(superseded).is_ok();
         // Stopped here and now: when Vixen quits, the task running it may never run again.
         let group = running.group.swap(0, Ordering::SeqCst);
         if group != 0 {
             crate::process::signal_group(group, libc::SIGKILL);
         }
-        running.stop.send(superseded).is_ok()
+        told
     }
 
     /// Where the last message to the agent is in its conversation.
@@ -229,6 +231,8 @@ impl AgentManager {
                 let _ = self.change(id, false, |saved| saved.agent.status = AgentStatus::Idle);
                 if let Some(this) = self.this.upgrade()
                     && let Err(error) = this.send_or_hold_back(id, &failure_message(command, &output, failures, tries))
+                    // One that couldn't start said so itself, and stays failed for the user to try again.
+                    && !self.agent(id).is_ok_and(|agent| agent.status == AgentStatus::Failed)
                 {
                     self.finish_turn(id, Some((error, true)), "The check failed.");
                 }

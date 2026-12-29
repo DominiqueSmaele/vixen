@@ -317,13 +317,15 @@ pub async fn run_script_until(
         status
     };
     let finished = tokio::select! {
-        finished = tokio::time::timeout(timeout, ended) => finished,
+        // First, as a script killed to stop it has ended too.
+        biased;
         () = stop => {
             if let Some(pid) = pid {
                 crate::process::signal_group(pid, libc::SIGKILL);
             }
             return ScriptRun { ok: false, output: STOPPED.into() };
         }
+        finished = tokio::time::timeout(timeout, ended) => finished,
     };
     match finished {
         Ok(Ok(status)) => {

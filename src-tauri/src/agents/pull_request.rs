@@ -438,7 +438,7 @@ impl AgentManager {
             return;
         };
         // Closed, it's only watched for being reopened: the agent can't push to it meanwhile.
-        if state != "OPEN" || self.merge_if_green(id, url, &view).await {
+        if state != "OPEN" || Box::pin(self.merge_if_green(id, url, &view)).await {
             return;
         }
         let Some(message) = message else { return };

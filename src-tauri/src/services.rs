@@ -779,6 +779,11 @@ impl ServiceManager {
     /// Start a service if it's installed but stopped, and wait until it accepts connections.
     pub async fn ensure_running(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let instance = self.instance(id)?;
+        let started = Instant::now();
+        // Stopped just now, it starts once it's down: a start before that does nothing.
+        while self.status(&instance) == Status::Stopping && started.elapsed() <= self.patience.startup {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         if self.status(&instance) != Status::Running {
             self.start(id).await?;
         }
@@ -1391,6 +1396,25 @@ esac"#
         brew.manager.start("postgres").await.unwrap();
         brew.wait_until("the server to run", || brew.calls().contains(&"postgres".to_string())).await;
         assert_eq!(brew.status("postgres"), Status::Starting, "a later start isn't stopped by the earlier Stop");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_service_needed_while_it_still_stops_starts_once_it_is_down() {
+        let brew = FakeHomebrew::new("needed-again");
+        brew.listening_postgres();
+        let calls = brew.calls_file();
+        brew.program("postgresql@18", "initdb", &format!("echo initdb >> {calls}; sleep 0.3; mkdir -p \"$2\" && touch \"$2/PG_VERSION\""));
+        let manager = brew.manager.clone();
+        let start = tokio::spawn(async move { manager.start("postgres").await });
+        brew.wait_until("initdb to run", || brew.calls().contains(&"initdb".to_string())).await;
+        brew.manager.stop("postgres").unwrap();
+        assert_eq!(brew.status("postgres"), Status::Stopping);
+
+        brew.manager.ensure_running("postgres").await.unwrap();
+        start.await.unwrap().unwrap();
+        assert_eq!(brew.status("postgres"), Status::Running);
+        brew.manager.stop("postgres").unwrap();
+        brew.wait_for("postgres", |status| *status == Status::Stopped).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

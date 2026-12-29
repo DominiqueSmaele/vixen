@@ -246,11 +246,18 @@ impl AgentManager {
             }
             match self.start_review(id) {
                 Ok(reviewer) => {
+                    let reviewer = reviewer.agent.id;
                     let _ = self.update(id, |saved| {
                         let wish = &mut saved.agent.merge_when_ready;
-                        wish.reviewer = Some(reviewer.agent.id.clone());
+                        wish.reviewer = Some(reviewer.clone());
                         wish.reviewing = Some(files);
                     });
+                    // One that couldn't start failed before the task knew it was its reviewer:
+                    // looked at after noting it, so a failure is seen here or by `review_failed`.
+                    if self.agent(&reviewer).is_ok_and(|reviewer| reviewer.status == AgentStatus::Failed) {
+                        self.review_failed(&reviewer);
+                        return;
+                    }
                     self.say(id, "A reviewer looks at the changes before Vixen merges them.", false);
                 }
                 // The user started one since the check above: wait for it as above.
@@ -260,7 +267,9 @@ impl AgentManager {
             return;
         }
 
-        if git::has_remote(&project.path) && wish.pushed.as_ref() == Some(&files) {
+        // Rewritten since, as when the task below it was squashed, the same files are in new commits
+        // the pull request doesn't have yet.
+        if git::has_remote(&project.path) && wish.pushed.as_ref() == Some(&files) && agent.restack.replaces.is_none() {
             return;
         }
         // From here on nothing starts the task, and it's looked at again: a message may have
@@ -401,7 +410,7 @@ impl AgentManager {
     /// once its checks are green and it holds what the task has now. True when it was merged.
     pub(super) async fn merge_if_green(self: &Arc<Self>, id: &str, url: &str, view: &Value) -> bool {
         // Nothing starts the task while it's checked, merged and archived.
-        let Some(_finishing) = self.start_finishing(id) else { return false };
+        let Some(finishing) = self.start_finishing(id) else { return false };
         let Ok(agent) = self.agent(id) else { return false };
         let wish = agent.merge_when_ready.clone();
         if !wish.on || agent.status != AgentStatus::Idle || agent.limit_wait.is_some() || self.is_on_hold(id) || wish.pushed.is_none() || view["state"] != "OPEN" {
@@ -410,6 +419,12 @@ impl AgentManager {
         // Until its branch changed as its stack asks, the pull request may still hold a
         // discarded or squashed task's commits.
         if !agent.restack.is_empty() || self.is_settling(id) || self.waits_for_workers(&agent) {
+            return false;
+        }
+        // Vixen rewrote its branch and hasn't pushed that yet: the old commits there aren't someone else's.
+        if agent.restack.replaces.is_some() {
+            drop(finishing);
+            self.advance_soon(id);
             return false;
         }
         // GitHub took the merge already, and does it later: the watcher sees it merged.
@@ -481,7 +496,17 @@ impl AgentManager {
                 self.host.notify(Alert::Finished, &agent.title, "Its pull request was merged on its own.");
                 // Its work is in: the worktree, app and database go, and the conversation stays
                 // in the archive unless the user doesn't keep merged tasks.
-                let left = if self.options.lock().unwrap().archive_merged { self.archive_held(id).await } else { self.discard_with_children(id).await };
+                let archive = self.options.lock().unwrap().archive_merged;
+                let left = if archive {
+                    Box::pin(self.archive_held(id)).await
+                } else {
+                    // The merge has nothing of what's only in a repository inside the worktree.
+                    let (worktree, base) = (agent.worktree.clone(), agent.base_commit.clone());
+                    match tokio::task::spawn_blocking(move || git::check_submodules(&worktree, &base)).await.map_err(|e| e.to_string()).and_then(|checked| checked) {
+                        Ok(()) => Box::pin(self.discard_with_children(id)).await,
+                        Err(error) => Err(error),
+                    }
+                };
                 if let Err(error) = left {
                     self.say(id, &format!("The pull request was merged, but Vixen couldn't put the task away: {error}"), true);
                 }

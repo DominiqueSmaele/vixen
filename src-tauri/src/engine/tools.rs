@@ -713,6 +713,9 @@ pub fn is_risky(command: &str) -> bool {
 /// sandbox hides only SSH, GPG and cloud keys and the Keychain, and what a command reads goes
 /// to the model's provider.
 pub fn is_risky_in(command: &str, sandboxed: bool) -> bool {
+    if put_together(command).is_some_and(|line| is_risky_in(&line, sandboxed)) {
+        return true;
+    }
     let lower = command.to_lowercase();
     match wrapped_scripts(command) {
         Some(scripts) if scripts.iter().any(|script| is_risky_in(script, sandboxed)) => return true,
@@ -723,6 +726,13 @@ pub fn is_risky_in(command: &str, sandboxed: bool) -> bool {
         return true;
     }
     risky_wherever(&lower)
+}
+
+/// `command` with each line that ends in a backslash put together with the next, as the shell reads
+/// it; None without any. It's judged beside the command as written: in a comment such a line
+/// ends after all.
+pub(super) fn put_together(command: &str) -> Option<String> {
+    command.contains("\\\n").then(|| command.replace("\\\n", ""))
 }
 
 /// Whether a command names the home folder or /etc: outside the folder it runs in.
@@ -898,7 +908,9 @@ fn risky_wherever(lower: &str) -> bool {
     let moves = text.contains(" cd ");
     // Git takes options before its subcommand, as in `git -C . push`: looked at without them too.
     let git: String = text.split(['|', ';', '&', '(', ')', '`']).flat_map(git_commands).collect();
-    PATTERNS.iter().any(|pattern| text.contains(pattern) || git.contains(pattern))
+    // A command in parentheses or swapped in (`$(ssh …)`) starts right after them.
+    let inside: String = text.split(['(', ')', '`']).map(|part| format!(" {} ", part.trim())).collect();
+    PATTERNS.iter().any(|pattern| text.contains(pattern) || git.contains(pattern) || inside.contains(pattern))
         || text.split(['|', ';', '&', '(', ')', '`']).map(str::split_whitespace).any(|words| {
             let words: Vec<&str> = words.collect();
             (words.contains(&"git") && words.iter().any(|word| word.starts_with("--force")))
@@ -2744,5 +2756,16 @@ mod tests {
         std::process::Command::new("git").args(["init", "--quiet"]).current_dir(&root).status().unwrap();
         let found = run("Glob", &json!({"pattern": "*.{ts,tsx}"}), &tools(&root)).await.output;
         assert!(found.contains("a.ts") && found.contains("b.tsx") && !found.contains("c.js"), "{found}");
+    }
+
+    #[test]
+    fn a_risky_command_is_spotted_in_parentheses_swapped_in_or_over_two_lines() {
+        for risky in ["status=$(ssh prod uptime)", "(sudo make install)", "(npm publish)", "echo `ssh prod ls`", "git -c a=b \\\n  push origin main", "echo ok # see \\\ngit push"]
+        {
+            assert!(is_risky(risky), "{risky}");
+        }
+        for safe in ["(cd app; npm test)", "echo $(git status)", "npm test \\\n  --watch", "git commit -m 'explain (sudo ) use'"] {
+            assert!(!is_risky(safe), "{safe}");
+        }
     }
 }

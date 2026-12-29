@@ -457,3 +457,16 @@ async fn news_that_comes_just_as_a_held_task_goes_on_is_told_too() {
     assert_eq!((all.matches("The check failed.").count(), all.matches("Ann commented.").count()), (1, 1), "{all}");
     assert!(given(&fixture).contains("Ann commented."), "the agent gets it, not only the transcript");
 }
+
+#[tokio::test]
+async fn a_turn_counts_on_the_model_it_ran_on_when_the_user_picks_another_meanwhile() {
+    let fixture = Fixture::new("total-model-picked");
+    let id = start(&fixture, "please-work-hard");
+    fixture.wait_until(|| has_spent(&fixture, 2.0)).await;
+    let other = ModelChoice { provider: crate::providers::CLAUDE_CODE.into(), model: "another".into() };
+    fixture.manager.update(&id, |saved| saved.agent.choice = Some(other)).unwrap();
+    fixture.manager.stop(&id).unwrap();
+    fixture.wait_until(|| has_spent(&fixture, 1.5)).await;
+    let ledger = fixture.manager.spending.lock().unwrap();
+    assert!(ledger.days.iter().all(|spent| spent.model.is_empty()), "{:?}", ledger.days);
+}

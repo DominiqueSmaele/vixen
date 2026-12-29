@@ -101,6 +101,15 @@ impl Running {
     }
 }
 
+/// A download under way: over once this is dropped, however it ends.
+struct Downloading<'a>(&'a Browser);
+
+impl Drop for Downloading<'_> {
+    fn drop(&mut self) {
+        self.0.set_status(|status| status.downloading = None);
+    }
+}
+
 /// Numbers each launch and its profile folder, so two never share one.
 static PROFILES: AtomicU64 = AtomicU64::new(0);
 /// The folder in `dir` of the version `program` belongs to.
@@ -160,6 +169,8 @@ impl Browser {
             status.downloading = Some(0);
             status.error = None;
         });
+        // Dropped part-way when the agent that asked for it is stopped.
+        let _downloading = Downloading(self);
         let in_use = self.launched.lock().unwrap().as_ref().and_then(|launched| launched.version.clone());
         let result = install::install(&self.web, &self.dir, &self.index_url, in_use.as_deref(), |so_far, total| {
             let percent = total.filter(|total| *total > 0).map(|total| so_far.saturating_mul(100) / total).unwrap_or(0);
@@ -409,6 +420,21 @@ mod status_tests {
 
         browser.remove().await.unwrap();
         assert_eq!(browser.status(), BrowserStatus::default());
+    }
+
+    #[tokio::test]
+    async fn a_download_whose_agent_is_stopped_can_be_started_again() {
+        let dir = std::env::temp_dir().join(format!("vixen-browser-dropped-{}", std::process::id()));
+        // Takes the connection, and never answers.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let browser = Browser::with_index(dir, format!("http://{}/index.json", silent.local_addr().unwrap()), Arc::new(|_: &BrowserStatus| {}));
+        let asking = browser.clone();
+        let download = tokio::spawn(async move { asking.install().await });
+        let _connection = silent.accept().await.unwrap();
+        assert_eq!(browser.status().downloading, Some(0));
+        download.abort();
+        assert!(download.await.unwrap_err().is_cancelled());
+        assert_eq!(browser.status().downloading, None);
     }
 
     /// A browser that isn't downloaded, with a tab for `owner` open on a fake one.

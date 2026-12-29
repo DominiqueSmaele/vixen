@@ -38,8 +38,16 @@ impl AgentManager {
     pub async fn preview(self: &Arc<Self>, id: &str) -> Result<String, String> {
         // One that was stopped just now may still answer on this port.
         self.dev_server_gone(id).await;
+        let port = self.with_agent(id, |saved| saved.agent.env.port)?;
+        // Another program took the port while the app was stopped: its pages aren't the task's.
+        let runs = self.dev.lock().unwrap().contains_key(id);
+        if let Some(port) = port.filter(|_| !runs)
+            && tokio::task::spawn_blocking(move || environment::answers_on(port)).await.unwrap_or(false)
+        {
+            return Err(format!("Something else already answers on port {port}, which this task's app uses. Stop that program, then start the app again."));
+        }
         let url = self.start_dev_server(id)?;
-        let port = self.with_agent(id, |saved| saved.agent.env.port)?.ok_or("This agent has no port for its app.")?;
+        let port = port.ok_or("This agent has no port for its app.")?;
         let started = std::time::Instant::now();
         while started.elapsed() < DEV_START_TIMEOUT {
             if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {

@@ -9,8 +9,9 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 /// Given to every git command Vixen runs. It runs them outside the sandbox, in worktrees that
 /// agents' commands change, so it never starts the file watcher a repository's settings name.
-/// File names come as they are, `café.txt` rather than quoted with its letters as numbers.
-pub const SAFE_SETTINGS: [&str; 4] = ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false"];
+/// File names come as they are, `café.txt` rather than quoted with its letters as numbers, and
+/// a log holds only what was asked for, not what the user's settings add about signatures.
+pub const SAFE_SETTINGS: [&str; 6] = ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-c", "log.showSignature=false"];
 
 /// Also given to git in a worktree of an agent's, which may hold a repository the agent made,
 /// with settings of its own: git goes into such a submodule for none of these.
@@ -716,12 +717,13 @@ fn replay(worktree: &Path, branch: &str, base_branch: &str, rebase: &[&str], as_
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     check_worktree(worktree, branch)?;
     let merges = has_merges(worktree, base_branch)?;
-    // A message of its own, to tell the parked commit after the rebase: one left empty there, as
+    // An author of its own, to tell the parked commit after the rebase: one left empty there, as
     // when the base branch has the same changes, is dropped, and HEAD~1 is then a real commit.
-    let message = format!("Vixen: work in progress {}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    let parked = park_all(worktree, &message)?;
+    // Not its message: the project's `prepare-commit-msg` hook may change that, also in the rebase.
+    let address = format!("work-in-progress-{}-{}@vixen.invalid", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let parked = commit_everything(worktree, "Vixen: work in progress", &["--no-verify", "--author", &format!("Vixen <{address}>")])?;
     let unpark = || {
-        let on_top = run(worktree, &["log", "-1", "--format=%B", "HEAD"]).is_ok_and(|said| said.trim() == message);
+        let on_top = run(worktree, &["log", "-1", "--format=%ae", "HEAD"]).is_ok_and(|author| author.trim() == address);
         if parked && on_top {
             let _ = run(worktree, &["reset", "--mixed", "--quiet", "HEAD~1"]);
         }
@@ -805,11 +807,23 @@ pub fn uncommit(worktree: &Path, commit: &str, branch: &str) -> Option<String> {
     Some(format!("Its work is committed on {branch}, so nothing is lost."))
 }
 
+/// Merge `other` into the branch checked out in `dir`. A user who only wants fast-forwards
+/// (`merge.ff=only`) gets a merge commit here all the same: refused, it would look like a conflict.
+pub fn take_in(dir: &Path, other: &str) -> Result<(), String> {
+    let only_forward = run(dir, &["config", "--get", "merge.ff"]).is_ok_and(|value| value.trim() == "only");
+    let mut args = vec!["merge", "--no-edit"];
+    if only_forward {
+        args.push("--ff");
+    }
+    args.push(other);
+    run(dir, &args).map(|_| ())
+}
+
 /// Merge `base_branch` into the worktree's branch, for a branch whose commits others may have,
 /// which is never rebased. On a conflict nothing changes and the error names the files.
 /// Returns the commit of `base_branch` it took in.
 pub fn merge_base_in(worktree: &Path, base_branch: &str) -> Result<String, String> {
-    if let Err(error) = run(worktree, &["merge", "--no-edit", base_branch]) {
+    if let Err(error) = take_in(worktree, base_branch) {
         let conflicted = run(worktree, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
         let _ = run(worktree, &["merge", "--abort"]);
         let files: Vec<&str> = conflicted.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
@@ -830,7 +844,7 @@ pub fn merge(repo: &Path, worktree: &Path, branch: &str, target: &str, keep_comm
     // A branch with merges of its own, such as a lead's of its workers, takes `target` in with a
     // merge: rebasing would flatten them, losing what only a merge changed.
     if keep_commits || has_merges(worktree, target)? {
-        if let Err(error) = run(worktree, &["merge", "--no-edit", target]) {
+        if let Err(error) = take_in(worktree, target) {
             let _ = run(worktree, &["merge", "--abort"]);
             return Err(format!("The branch conflicts with '{target}'. Ask the agent to merge '{target}' into its branch and resolve it.\n\n{error}"));
         }
@@ -918,9 +932,13 @@ pub fn is_ancestor(dir: &Path, earlier: &str, later: &str) -> bool {
 
 /// What the remote has of the work on `branch`, asked before Vixen rewrites it: its copy, when
 /// that was on the branch here at some point. With commits someone else pushed on top, only what
-/// comes before those, so a push that replaces it (`push_branch_over`) is refused.
-pub fn pushed_work(worktree: &Path, branch: &str) -> Option<String> {
+/// comes before those, so a push that replaces it (`push_branch_over`) is refused. `replaces` is
+/// what an earlier rewrite left there, known to be the task's own.
+pub fn pushed_work(worktree: &Path, branch: &str, replaces: Option<&str>) -> Option<String> {
     let tip = remote_tip(worktree, branch)?;
+    if replaces == Some(tip.as_str()) {
+        return Some(tip);
+    }
     let was_here = || run(worktree, &["log", "--walk-reflogs", "--format=%H", &format!("refs/heads/{branch}")]).is_ok_and(|log| log.lines().any(|commit| commit == tip));
     if is_ancestor(worktree, &tip, "HEAD") || was_here() {
         return Some(tip);
@@ -1879,5 +1897,39 @@ pub mod tests {
         for address in ["/srv/git/app.git", "../app.git", "./a:b", "file:///srv/app.git", "git@gitlab.com:acme/app.git", "https://bitbucket.org/acme/app"] {
             assert!(!may(address), "{address}");
         }
+    }
+
+    /// A worktree with an uncommitted `mine.txt`, whose base branch moved on.
+    fn behind_main(name: &str) -> (TestRepo, PathBuf) {
+        let test = TestRepo::new(name);
+        let worktree = test.worktree("one");
+        create_worktree(&test.repo, &worktree, "vixen/one", "main").unwrap();
+        std::fs::write(test.repo.join("other.txt"), "main moved\n").unwrap();
+        run(&test.repo, &["add", "."]).unwrap();
+        run(&test.repo, &["commit", "--quiet", "-m", "Main moved"]).unwrap();
+        std::fs::write(worktree.join("mine.txt"), "uncommitted\n").unwrap();
+        (test, worktree)
+    }
+
+    #[test]
+    fn work_is_uncommitted_again_after_a_rebase_when_a_hook_writes_the_messages() {
+        use std::os::unix::fs::PermissionsExt;
+        let (test, worktree) = behind_main("message-hook");
+        let hook = test.repo.join(".git/hooks/prepare-commit-msg");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\necho 'ABC-1' > \"$1\"\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        rebase_onto(&worktree, "vixen/one", "main").unwrap();
+        assert_eq!(run(&worktree, &["log", "-1", "--format=%s"]).unwrap().trim(), "Main moved");
+        assert_eq!(run(&worktree, &["status", "--porcelain"]).unwrap().trim(), "?? mine.txt");
+    }
+
+    #[test]
+    fn a_user_who_only_fast_forwards_still_gets_the_base_branch_merged_in() {
+        let (test, worktree) = behind_main("only-forward");
+        run(&test.repo, &["config", "merge.ff", "only"]).unwrap();
+        commit_all(&worktree, "Mine").unwrap();
+        merge_base_in(&worktree, "main").unwrap();
+        assert!(worktree.join("mine.txt").exists() && worktree.join("other.txt").exists());
     }
 }

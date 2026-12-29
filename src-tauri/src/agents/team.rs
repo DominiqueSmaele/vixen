@@ -364,15 +364,19 @@ impl AgentManager {
             agents.insert(id.clone(), saved);
         }
         self.host.emit("agent-changed", json!(created));
-        let (reviewer, first) = (id.clone(), prompt.to_string());
-        let give = move |manager: &Arc<Self>| {
-            manager.emit_agent(&reviewer);
-            manager.write(&reviewer, Input::User(first.into()));
-        };
-        if !self.hold_first(&id, prompt)
-            && let Err(error) = self.start_then(&id, Box::new(give))
-        {
-            self.fail(&id, error);
+        if !self.hold_first(&id, prompt) {
+            let (reviewer, first, start) = (id.clone(), prompt.to_string(), super::new_token());
+            // Until it has them, in case it doesn't start: it still hears what to review once it does.
+            let unheard = super::total_limit::Unheard { start, text: first.clone(), images: Vec::new(), files: Vec::new() };
+            let _ = self.change(&id, false, |saved| saved.held_back.unheard = vec![unheard]);
+            let give = move |manager: &Arc<Self>| {
+                manager.heard(&reviewer, start);
+                manager.emit_agent(&reviewer);
+                manager.write(&reviewer, Input::User(first.into()));
+            };
+            if let Err(error) = self.start_then(&id, Box::new(give)) {
+                self.fail(&id, error);
+            }
         }
         self.agent(&id).map(|agent| AgentView { agent, ..created })
     }
@@ -427,7 +431,7 @@ impl AgentManager {
             git::check_worktree(&into, &lead_branch)?;
             let committed = git::commit_reviewed(&from, &message, reviewed.as_deref())?;
             let tip = git::run(&from, &["rev-parse", "HEAD"])?.trim().to_string();
-            if let Err(error) = git::run(&into, &["merge", "--no-edit", &branch]) {
+            if let Err(error) = git::take_in(&into, &branch) {
                 let _ = git::run(&into, &["merge", "--abort"]);
                 // Not merged: the commit made for it goes again, so the work is as it was.
                 let kept = committed.then(|| git::uncommit(&from, &tip, &branch)).flatten();

@@ -399,6 +399,10 @@ function drawNote(session: Session): void {
 /** The page's own dialog, which it waits on. */
 function drawDialog(session: Session): void {
     const form = part(session, 'dialog');
+    const shown = JSON.stringify((session.phase === 'ready' && session.view?.dialog) || null);
+    // Drawn already: an answer being typed stays.
+    if (form.dataset.shown === shown) return;
+    form.dataset.shown = shown;
     const dialog = session.phase === 'ready' ? session.view?.dialog : null;
     form.hidden = !dialog;
     if (!dialog) {
@@ -413,7 +417,9 @@ function drawDialog(session: Session): void {
             ${dialog.kind === 'alert' ? '' : `<button type="button" class="button" data-pane="dialog-cancel">${leaving ? 'Stay' : 'Cancel'}</button>`}
             <button type="submit" class="button button-primary">${leaving ? 'Leave' : 'OK'}</button>
         </div>`;
-    form.querySelector<HTMLElement>('input, [type="submit"]')?.focus();
+    // Not from under the user's hands: typing on elsewhere, the next space or Enter would answer it.
+    const active = document.activeElement;
+    if (!active || active === document.body || session.host.contains(active)) form.querySelector<HTMLElement>('input, [type="submit"]')?.focus();
 }
 
 /** The comments to send, and the one being written. */

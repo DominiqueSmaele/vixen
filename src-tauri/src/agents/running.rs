@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use super::stream::{Entry, Event, Tokens};
 use super::{
-    AgentManager, AgentStatus, CAREFUL_PROMPT, COMPACT_RESERVE, COMPACT_VARIABLE, MCP_TIMEOUT_MS, MCP_TIMEOUT_VARIABLE, Role, Running, Runtime, STDERR_LINES, VIXEN_TOOLS_PROMPT,
-    VixenTools, changes_unknown_files, claude_costs, cli, cli_updates, commands, environment_prompt, existing_branch, forget_process, looking_prompt, mcp_file, new_id, new_token,
-    plan, projects, remember_process, side, stream, system_prompt, total_limit,
+    AgentManager, AgentStatus, CAREFUL_PROMPT, COMPACT_RESERVE, COMPACT_VARIABLE, MCP_TIMEOUT_MS, MCP_TIMEOUT_VARIABLE, ModelChoice, Role, Running, Runtime, STDERR_LINES,
+    VIXEN_TOOLS_PROMPT, VixenTools, changes_unknown_files, claude_costs, cli, cli_updates, commands, environment_prompt, existing_branch, forget_process, looking_prompt, mcp_file,
+    new_id, new_token, plan, projects, remember_process, side, stream, system_prompt, total_limit,
 };
 use crate::config::Alert;
 use crate::engine;
@@ -207,7 +207,7 @@ impl AgentManager {
                 compact_at: options.compact_at,
                 set_up: looking.then(|| self.set_up_source(id)),
             };
-            self.start_engine(id, setup, side);
+            self.start_engine(id, setup, side, choice);
             return Ok(cli_updates::Started::Now);
         }
 
@@ -361,7 +361,10 @@ impl AgentManager {
         });
 
         let token = new_token();
-        self.running.lock().unwrap().insert(id.to_string(), Running { input, pid, token, abort: None, stale: false, vixen, mode_by_vixen, planning, side, summarizing: false });
+        self.running
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), Running { input, pid, token, abort: None, stale: false, vixen, mode_by_vixen, planning, side, choice, summarizing: false });
 
         let manager = self.clone();
         let id = id.to_string();
@@ -408,7 +411,7 @@ impl AgentManager {
     }
 
     /// Run the agent in Vixen's engine, on a provider's API.
-    pub(super) fn start_engine(self: &Arc<Self>, id: &str, setup: engine::Setup, side: Option<PathBuf>) {
+    pub(super) fn start_engine(self: &Arc<Self>, id: &str, setup: engine::Setup, side: Option<PathBuf>, choice: Option<ModelChoice>) {
         let mode = setup.permission_mode.clone();
         let (input, inbox) = mpsc::unbounded_channel::<Input>();
         let token = new_token();
@@ -421,7 +424,7 @@ impl AgentManager {
         self.running
             .lock()
             .unwrap()
-            .insert(id.to_string(), Running { input, pid: 0, token, abort, stale: false, vixen: None, mode_by_vixen: None, planning, side, summarizing: false });
+            .insert(id.to_string(), Running { input, pid: 0, token, abort, stale: false, vixen: None, mode_by_vixen: None, planning, side, choice, summarizing: false });
 
         // Watch the task, so a crash marks the agent failed instead of leaving it "working".
         let manager = self.clone();

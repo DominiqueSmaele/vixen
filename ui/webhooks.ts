@@ -13,7 +13,7 @@ import type { WebhookDetail } from './rust/WebhookDetail.ts';
 import type { WebhookStatus } from './rust/WebhookStatus.ts';
 import type { WebhookSummary } from './rust/WebhookSummary.ts';
 import { settingsRedrawn } from './settings-search.ts';
-import { keptRowHtml, openSettingsSection } from './settings.ts';
+import { keptRowHtml, openSettingsSection, sending } from './settings.ts';
 import { listKeyFor } from './shortcuts-logic.ts';
 import { currentShortcuts } from './shortcuts.ts';
 import * as Logic from './webhooks-logic.ts';
@@ -482,7 +482,9 @@ function bindEvents(): void {
         const form = event.target;
         if (form instanceof HTMLFormElement && form.id === 'tunnel-form') {
             event.preventDefault();
-            void submitTunnelForm(form).catch(() => {});
+            const saving = submitTunnelForm(form);
+            sending(form, saving);
+            saving.catch(() => {});
         }
     });
 

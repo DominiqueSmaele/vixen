@@ -58,7 +58,8 @@ function sessionFor(agentId: string): Session {
         lineHeight: 1.2,
         cursorBlink: true,
         scrollback: 5000,
-        macOptionIsMeta: true,
+        // ⌥ types characters, such as | and { on many keyboards.
+        macOptionIsMeta: false,
         theme: theme(),
     });
     const fit = new FitAddon();
@@ -181,7 +182,7 @@ async function initTerminals(): Promise<void> {
                 label: 'Paste',
                 shortcut: '⌘V',
                 run: async () => {
-                    session.term.paste(await navigator.clipboard.readText());
+                    session.term.paste(await call<string>('read_clipboard'));
                     session.term.focus();
                 },
             },
