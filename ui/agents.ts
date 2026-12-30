@@ -1257,6 +1257,32 @@ async function openDevLogs(agent: AgentView): Promise<void> {
     });
 }
 
+/** The sections of a project's settings, in the order of their menu. */
+const PROJECT_SECTIONS = [
+    { id: 'agents', label: 'Agents' },
+    { id: 'permissions', label: 'Permissions' },
+    { id: 'worktrees', label: 'Worktrees' },
+    { id: 'app', label: 'App' },
+    { id: 'git', label: 'Checks and Git' },
+    { id: 'actions', label: 'Actions' },
+];
+
+/** The section shown last, kept while Vixen runs, so settings that failed to save open where they were. */
+let projectSection = 'agents';
+
+/** Show one section of the open project settings. The others keep what was typed in them. */
+function showProjectSection(id: string): void {
+    projectSection = id;
+    for (const section of PROJECT_SECTIONS) {
+        const shown = section.id === id;
+        need(`#ps-section-${section.id}`).hidden = !shown;
+        const button = need(`[data-ps-section="${section.id}"]`);
+        button.classList.toggle('active', shown);
+        button.setAttribute('aria-current', shown ? 'page' : 'false');
+    }
+    need('.project-settings-panels').scrollTop = 0;
+}
+
 /**
  * How a project's worktrees are set up, its app is run, and the user's own actions in it. When
  * a save fails, the dialog opens again with what was typed, as `retry`.
@@ -1275,92 +1301,25 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
     const lines = (list: string[]) => escapeHtml(list.join('\n'));
     const dialog = showDialog({
         title: `${project.name} settings`,
+        wide: true,
         body: `
-            <div class="form-stack">
-                <label class="field">
-                    <span class="field-label">Files to copy</span>
-                    <textarea class="input mono" id="ps-files" rows="2" spellcheck="false">${lines(settings.copy_files)}</textarea>
-                    <span class="field-help">Copied into each new worktree, one per line, such as <code>.env</code>.</span>
-                </label>
-                <label class="field">
-                    <span class="field-label">Folders to copy</span>
-                    <textarea class="input mono" id="ps-folders" rows="2" spellcheck="false">${lines(settings.copy_folders)}</textarea>
-                    <span class="field-help">Cloned into each new worktree, such as <code>node_modules</code>.</span>
-                </label>
-                <label class="field">
-                    <span class="field-label">Setup script</span>
-                    <textarea class="input mono" id="ps-script" rows="4" spellcheck="false" placeholder="npm install&#10;npm run db:migrate">${escapeHtml(settings.setup_script)}</textarea>
-                    <span class="field-help">Runs in each new worktree before the agent starts, with <code>$PORT</code>, <code>$VIXEN_DATABASE</code> and <code>$VIXEN_PROJECT_PATH</code> set. ${repoScript ? 'Then <code>.vixen/setup.sh</code> runs.' : 'So does a <code>.vixen/setup.sh</code>.'}</span>
-                </label>
-                <label class="field">
-                    <span class="field-label">Teardown script</span>
-                    <textarea class="input mono" id="ps-teardown" rows="2" spellcheck="false" placeholder="docker compose down">${escapeHtml(settings.teardown_script)}</textarea>
-                    <span class="field-help">Runs before a worktree is removed. ${repoTeardown ? 'Then <code>.vixen/teardown.sh</code> runs.' : 'So does a <code>.vixen/teardown.sh</code>.'}</span>
-                </label>
-                <div class="field">
-                    <label class="field-label" for="ps-check">Check</label>
-                    <textarea class="input mono" id="ps-check" rows="2" spellcheck="false" placeholder="${escapeHtml(suggestedCheck ?? 'npm test')}">${escapeHtml(settings.check_command ?? '')}</textarea>
-                    <span class="field-help">Runs after each turn that changed files; failures go back to the agent. <code>$VIXEN_TEST_PROCESSES</code> is its share of the cores.</span>
-                    ${offer ? `<span class="field-help" id="ps-check-offer">Suggested: <code>${escapeHtml(offer)}</code> <button type="button" class="link-button" id="ps-check-use">Use Suggested</button></span>` : ''}
-                </div>
-                <div class="field">
-                    <span class="field-label">Tries</span>
-                    ${selectMenuHtml({
-                        id: 'ps-check-tries',
-                        name: 'Check tries',
-                        value: String(settings.check_tries ?? 3),
-                        options: Agents.CHECK_TRIES.map((tries) => ({ value: String(tries), label: tries === 1 ? 'Once' : `${tries} times` })),
-                    })}
-                    <span class="field-help">How often the check may fail in a row before Vixen hands it to you.</span>
-                </div>
-                <label class="field">
-                    <span class="field-label">Dev command</span>
-                    <input class="input mono" id="ps-dev" spellcheck="false" value="${escapeHtml(settings.dev_command)}" placeholder="Guessed from the project, such as npm run dev">
-                    <span class="field-help">How Preview runs the app on the agent's own <code>$PORT</code>.</span>
-                </label>
-                <div class="field">
-                    <span class="field-label">Start the app by itself</span>
-                    ${selectMenuHtml({
-                        id: 'ps-auto-start',
-                        name: 'Start the app by itself',
-                        value: Agents.autoStartChoice(settings.auto_start_dev_server),
-                        options: Agents.AUTO_START_CHOICES,
-                    })}
-                    <span class="field-help">When a task's worktree is ready, and when you open it.</span>
-                </div>
-                <div class="field">
-                    <span class="field-label">Merge pull requests</span>
-                    ${selectMenuHtml({
-                        id: 'ps-merge',
-                        name: 'Merge pull requests',
-                        value: settings.merge_method ?? '',
-                        options: Settings.projectMergeMethods,
-                    })}
-                    <span class="field-help">How Merge When Ready merges them on GitHub.</span>
-                </div>
-                <div class="field">
-                    <span class="field-label">Branch prefix</span>
-                    ${selectMenuHtml({
-                        id: 'ps-prefix-from',
-                        name: 'Branch prefix',
-                        value: settings.defaults.branch_prefix === null ? ProjectDefaults.FOLLOW : 'own',
-                        options: ProjectDefaults.prefixOptions,
-                    })}
-                    <input class="input mono" id="ps-prefix" aria-label="The project’s branch prefix" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" value="${escapeHtml(settings.defaults.branch_prefix ?? '')}" placeholder="No prefix" ${settings.defaults.branch_prefix === null ? 'hidden' : ''}>
-                    <span class="field-help">What new tasks' branches start with, such as <code>shop/</code>.</span>
-                </div>
-                <div class="field">
-                    <span class="field-label">Model</span>
+            <div class="project-settings">
+                <nav class="settings-nav" id="ps-nav" aria-label="Project settings sections">${PROJECT_SECTIONS.map(
+                    ({ id, label }) => `<button type="button" class="settings-nav-item" data-ps-section="${id}">${label}</button>`,
+                ).join('')}</nav>
+                <div class="project-settings-panels">
+                <section class="form-stack" id="ps-section-agents" hidden>
+                <div class="field-inline">
+                    <span class="field-text"><span class="field-label">Model</span><span class="field-help">For new tasks, unless you pick another.</span></span>
                     ${selectMenuHtml({
                         id: 'ps-model',
                         name: 'Model',
                         value: ProjectDefaults.modelMenuValue(settings.defaults.model),
                         options: ProjectDefaults.modelOptions(agentState.modelGroups, settings.defaults.model),
                     })}
-                    <span class="field-help">For this project's agents, unless you pick another in a task.</span>
                 </div>
-                <div class="field">
-                    <span class="field-label">Effort</span>
+                <div class="field-inline">
+                    <span class="field-text"><span class="field-label">Effort</span></span>
                     ${selectMenuHtml({
                         id: 'ps-effort',
                         name: 'Effort',
@@ -1368,35 +1327,30 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
                         options: ProjectDefaults.effortOptions,
                     })}
                 </div>
-                <div class="field">
-                    <span class="field-label">Permission mode</span>
-                    ${selectMenuHtml({
-                        id: 'ps-permission',
-                        name: 'Permission mode',
-                        value: ProjectDefaults.menuValue(settings.defaults.permission_mode),
-                        options: ProjectDefaults.permissionOptions,
-                    })}
-                    <span class="field-help">What agents may do without asking.</span>
-                </div>
-                <div class="field">
-                    <span class="field-label">Spending limit</span>
+                <div class="field-inline">
+                    <span class="field-text"><span class="field-label">Spending limit</span><span class="field-help">For each new agent.</span></span>
                     ${selectMenuHtml({
                         id: 'ps-budget',
                         name: 'Spending limit',
                         value: ProjectDefaults.menuValue(settings.defaults.agent_budget),
                         options: ProjectDefaults.budgetOptions,
                     })}
-                    <span class="field-help">For each new agent.</span>
                 </div>
                 <label class="field">
                     <span class="field-label">Instructions</span>
                     <textarea class="input" id="ps-instructions" rows="3" spellcheck="false" placeholder="For example: use pnpm, never npm.">${escapeHtml(settings.defaults.instructions)}</textarea>
                     <span class="field-help">Added to your instructions from Settings.</span>
                 </label>
-                <div class="field">
-                    <span class="field-label">Actions</span>
-                    <div class="action-list" id="ps-actions"></div>
-                    <span class="field-help">Your own commands, run in a task's worktree when you pick them.</span>
+                </section>
+                <section class="form-stack" id="ps-section-permissions" hidden>
+                <div class="field-inline">
+                    <span class="field-text"><span class="field-label">Permission mode</span><span class="field-help">What agents may do without asking.</span></span>
+                    ${selectMenuHtml({
+                        id: 'ps-permission',
+                        name: 'Permission mode',
+                        value: ProjectDefaults.menuValue(settings.defaults.permission_mode),
+                        options: ProjectDefaults.permissionOptions,
+                    })}
                 </div>
                 <label class="field">
                     <span class="field-label">Always allow</span>
@@ -1408,16 +1362,98 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
                     <textarea class="input mono" id="ps-deny" rows="2" spellcheck="false" placeholder="Bash(git push:*)&#10;Read(.env)">${lines(settings.rules?.deny ?? [])}</textarea>
                     <span class="field-help">Never run, even if allowed above.</span>
                 </label>
-                <label class="field-check">
-                    <input type="checkbox" id="ps-build" ${(settings.clone_build_output ?? true) ? 'checked' : ''}>
-                    <span><span class="field-label">Copy build output</span>
-                    <span class="field-help">Clone a Rust project's <code>target</code>, so first builds are quick.</span></span>
+                </section>
+                <section class="form-stack" id="ps-section-worktrees" hidden>
+                <label class="field">
+                    <span class="field-label">Files to copy</span>
+                    <textarea class="input mono" id="ps-files" rows="2" spellcheck="false">${lines(settings.copy_files)}</textarea>
+                    <span class="field-help">Copied into each new worktree, one per line, such as <code>.env</code>.</span>
                 </label>
-                <label class="field-check">
-                    <input type="checkbox" id="ps-db" ${settings.own_database ? 'checked' : ''}>
-                    <span><span class="field-label">Own database for each agent</span>
-                    <span class="field-help">Created on local MySQL or PostgreSQL, dropped when the task ends.</span></span>
+                <label class="field">
+                    <span class="field-label">Folders to copy</span>
+                    <textarea class="input mono" id="ps-folders" rows="2" spellcheck="false">${lines(settings.copy_folders)}</textarea>
+                    <span class="field-help">Cloned into each new worktree, such as <code>node_modules</code>.</span>
                 </label>
+                <label class="field-inline">
+                    <span class="field-text"><span class="field-label">Copy build output</span><span class="field-help">Clone a Rust project's <code>target</code>, so first builds are quick.</span></span>
+                    <input type="checkbox" role="switch" id="ps-build" ${(settings.clone_build_output ?? true) ? 'checked' : ''}>
+                </label>
+                <label class="field">
+                    <span class="field-label">Setup script</span>
+                    <textarea class="input mono" id="ps-script" rows="4" spellcheck="false" placeholder="npm install&#10;npm run db:migrate">${escapeHtml(settings.setup_script)}</textarea>
+                    <span class="field-help">Runs in each new worktree${repoScript ? ', then <code>.vixen/setup.sh</code>' : ', as does a <code>.vixen/setup.sh</code>'}. It can use <code>$PORT</code>, <code>$VIXEN_DATABASE</code> and <code>$VIXEN_PROJECT_PATH</code>.</span>
+                </label>
+                <label class="field">
+                    <span class="field-label">Teardown script</span>
+                    <textarea class="input mono" id="ps-teardown" rows="2" spellcheck="false" placeholder="docker compose down">${escapeHtml(settings.teardown_script)}</textarea>
+                    <span class="field-help">Runs before a worktree is removed${repoTeardown ? ', then <code>.vixen/teardown.sh</code>' : ', as does a <code>.vixen/teardown.sh</code>'}.</span>
+                </label>
+                </section>
+                <section class="form-stack" id="ps-section-app" hidden>
+                <label class="field">
+                    <span class="field-label">Dev command</span>
+                    <input class="input mono" id="ps-dev" spellcheck="false" value="${escapeHtml(settings.dev_command)}" placeholder="Guessed from the project, such as npm run dev">
+                    <span class="field-help">How Preview runs the app on the agent's own <code>$PORT</code>.</span>
+                </label>
+                <div class="field-inline">
+                    <span class="field-text"><span class="field-label">Start the app by itself</span><span class="field-help">When a task's worktree is ready, and when you open it.</span></span>
+                    ${selectMenuHtml({
+                        id: 'ps-auto-start',
+                        name: 'Start the app by itself',
+                        value: Agents.autoStartChoice(settings.auto_start_dev_server),
+                        options: Agents.AUTO_START_CHOICES,
+                    })}
+                </div>
+                <label class="field-inline">
+                    <span class="field-text"><span class="field-label">Own database for each agent</span><span class="field-help">Created on local MySQL or PostgreSQL, dropped when the task ends.</span></span>
+                    <input type="checkbox" role="switch" id="ps-db" ${settings.own_database ? 'checked' : ''}>
+                </label>
+                </section>
+                <section class="form-stack" id="ps-section-git" hidden>
+                <div class="field">
+                    <label class="field-label" for="ps-check">Check</label>
+                    <textarea class="input mono" id="ps-check" rows="2" spellcheck="false" placeholder="${escapeHtml(suggestedCheck ?? 'npm test')}">${escapeHtml(settings.check_command ?? '')}</textarea>
+                    <span class="field-help">Runs after each turn that changed files; failures go back to the agent. <code>$VIXEN_TEST_PROCESSES</code> is its share of the cores.</span>
+                    ${offer ? `<span class="field-help" id="ps-check-offer">Suggested: <code>${escapeHtml(offer)}</code> <button type="button" class="link-button" id="ps-check-use">Use Suggested</button></span>` : ''}
+                </div>
+                <div class="field-inline">
+                    <span class="field-text"><span class="field-label">Tries</span><span class="field-help">How often the check may fail in a row before Vixen hands it to you.</span></span>
+                    ${selectMenuHtml({
+                        id: 'ps-check-tries',
+                        name: 'Check tries',
+                        value: String(settings.check_tries ?? 3),
+                        options: Agents.CHECK_TRIES.map((tries) => ({ value: String(tries), label: tries === 1 ? 'Once' : `${tries} times` })),
+                    })}
+                </div>
+                <div class="field-inline">
+                    <span class="field-text"><span class="field-label">Branch prefix</span><span class="field-help">What new tasks' branches start with, such as <code>shop/</code>.</span></span>
+                    <span class="field-control">
+                    ${selectMenuHtml({
+                        id: 'ps-prefix-from',
+                        name: 'Branch prefix',
+                        value: settings.defaults.branch_prefix === null ? ProjectDefaults.FOLLOW : 'own',
+                        options: ProjectDefaults.prefixOptions,
+                    })}
+                    <input class="input mono" id="ps-prefix" aria-label="The project’s branch prefix" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" value="${escapeHtml(settings.defaults.branch_prefix ?? '')}" placeholder="No prefix" ${settings.defaults.branch_prefix === null ? 'hidden' : ''}>
+                    </span>
+                </div>
+                <div class="field-inline">
+                    <span class="field-text"><span class="field-label">Merge pull requests</span><span class="field-help">How Merge When Ready merges them on GitHub.</span></span>
+                    ${selectMenuHtml({
+                        id: 'ps-merge',
+                        name: 'Merge pull requests',
+                        value: settings.merge_method ?? '',
+                        options: Settings.projectMergeMethods,
+                    })}
+                </div>
+                </section>
+                <section class="form-stack" id="ps-section-actions" hidden>
+                <div class="field">
+                    <span class="field-help">Your own commands, to run in a task's worktree.</span>
+                    <div class="action-list" id="ps-actions"></div>
+                </div>
+                </section>
+                </div>
             </div>`,
         actions: [
             { label: 'Cancel', value: null },
@@ -1425,6 +1461,11 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
         ],
     });
     // The dialog's body is in place as soon as it opens.
+    showProjectSection(projectSection);
+    need('#ps-nav').onclick = (event) => {
+        const section = closest(event, '[data-ps-section]')?.dataset.psSection;
+        if (section) showProjectSection(section);
+    };
     const actions = editActions(need('#ps-actions'), settings.actions ?? []);
     const prefixFrom = need<HTMLInputElement>('#ps-prefix-from');
     const prefix = need<HTMLInputElement>('#ps-prefix');

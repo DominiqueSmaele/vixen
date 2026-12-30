@@ -7205,20 +7205,75 @@ a.panel-row {
     color: var(--amber);
 }
 
-.field-check {
+/* A menu or switch beside its label. */
+.field-inline {
     display: flex;
-    align-items: flex-start;
-    gap: 9px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
 }
 
-.field-check > span {
+.field-inline[hidden] {
+    display: none;
+}
+
+.field-text {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.field-inline > input[type='checkbox'],
+.field-inline > .select-menu,
+.field-control {
+    flex-shrink: 0;
+}
+
+.field-inline .select-menu {
+    width: 190px;
+}
+
+.field-control {
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 6px;
+    width: 190px;
 }
 
-.field-check input {
-    margin-top: 2px;
+/* Room for the menu, and for help beside a setting's own menu. */
+.dialog:has(.project-settings) {
+    width: min(720px, calc(100vw - 48px));
+}
+
+/* A project's settings: the sections' menu beside the one shown, as tall whichever that is. */
+.project-settings {
+    display: grid;
+    grid-template-columns: 132px minmax(0, 1fr);
+    gap: 20px;
+    height: min(460px, calc(100vh - 190px));
+    margin-top: 14px;
+}
+
+.project-settings-panels {
+    overflow-y: auto;
+}
+
+.project-settings .form-stack {
+    gap: 20px;
+    max-height: none;
+    margin: 0;
+    padding: 2px 4px;
+    overflow: visible;
+}
+
+.project-settings .form-stack[hidden] {
+    display: none;
+}
+
+.project-settings .field-label {
+    color: var(--text);
 }
 
 /* ---- Teams: leads, workers, reviewers ------------------------------------------- */

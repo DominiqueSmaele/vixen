@@ -340,6 +340,7 @@ test('an action is added in the project’s settings with a shortcut, and keys V
     await openTask(page, 'ready');
     expect(await page.visible('[data-run-action]'), 'none yet').toBe(false);
     await page.click('.side-panel [data-action="project-settings"]');
+    await page.click('[data-ps-section="actions"]');
     await page.click('[data-action-add]');
     await page.type('Run migrations');
     await page.click('[data-action-field="command"]');
@@ -368,10 +369,40 @@ test('an action is added in the project’s settings with a shortcut, and keys V
     expect(await page.visible('.terminal-panel .terminal-screen')).toBe(false);
 });
 
+test('a project’s settings show one section at a time, each in full, and keep what was typed in the others', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await openTask(page, 'ready');
+    await page.click('.side-panel [data-action="project-settings"]');
+    const sections = await page.eval<string[]>(`[...document.querySelectorAll('[data-ps-section]')].map((button) => button.dataset.psSection)`);
+    expect(sections).toEqual(['agents', 'permissions', 'worktrees', 'app', 'git', 'actions']);
+    await page.waitFor(`document.querySelector('.dialog').getAnimations().length === 0`, 'the dialog to finish opening');
+    const before = await page.box('.dialog');
+    for (const section of sections) {
+        await page.click(`[data-ps-section="${section}"]`);
+        expect(await page.eval<string[]>(`[...document.querySelectorAll('.project-settings section')].filter((part) => part.offsetParent).map((part) => part.id)`)).toEqual([
+            `ps-section-${section}`,
+        ]);
+        expect(await page.clipped('#dialog'), section).toEqual([]);
+        expect(await page.eval<boolean>(`(({ scrollWidth, clientWidth }) => scrollWidth > clientWidth)(document.querySelector('.project-settings-panels'))`), section).toBe(false);
+        expect(await page.box('.dialog'), 'the dialog keeps its size').toEqual(before);
+    }
+    await page.click('[data-ps-section="app"]');
+    await page.click('#ps-dev');
+    await page.type('make serve');
+    await page.click('[data-ps-section="worktrees"]');
+    await page.clickText('#dialog-actions button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('save_project_settings').length === 1`, 'the settings to be saved');
+    expect((await page.calls('save_project_settings'))[0]).toMatchObject({ settings: { dev_command: 'make serve' } });
+
+    await page.click('.side-panel [data-action="project-settings"]');
+    await page.waitFor(`document.querySelector('#ps-section-worktrees')?.offsetParent`, 'the section shown last');
+});
+
 test('settings that can’t be saved open again with the action as typed', async () => {
     const page = await open({ ...withActions(migrate) });
     await openTask(page, 'ready');
     await page.click('.side-panel [data-action="project-settings"]');
+    await page.click('[data-ps-section="actions"]');
     await page.click('[data-action-add]');
     await page.type('Seed');
     await page.eval(`window.vixenFake.refuse('save_project_settings', '“Seed” needs a command to run.', 1)`);
@@ -379,6 +410,7 @@ test('settings that can’t be saved open again with the action as typed', async
     await page.waitFor(`document.querySelector('.toast.error')`, 'why it couldn’t be saved');
     await page.eval(`document.querySelector('.toast.error').remove()`);
     await page.waitFor(`document.querySelectorAll('[data-action-row]').length === 2`, 'the settings to open again');
+    expect(await page.visible('[data-action-add]'), 'in the section they were in').toBe(true);
     expect(await page.eval<string>(`document.querySelectorAll('[data-action-field="name"]')[1].value`)).toBe('Seed');
 });
 
@@ -439,6 +471,7 @@ test('an action removed from the settings while it runs can still be stopped', a
     await page.waitFor(`document.querySelector('#log-output').innerText.includes('running make migrate')`, 'it to run');
     await page.press('Escape');
     await page.click('.side-panel [data-action="project-settings"]');
+    await page.click('[data-ps-section="actions"]');
     await page.click('[data-action-remove]');
     await page.clickText('#dialog-actions button', 'Save');
     await page.waitFor(`window.vixenFake.callsOf('save_project_settings').length === 1 && document.querySelector('#dialog').hidden`, 'it to be removed');
@@ -1704,6 +1737,7 @@ test('how pull requests merge is picked in Settings, and a project can pick its 
     await openTask(page, 'ready');
     await page.click('[data-action="project-settings"]');
     await page.waitFor(`!!document.querySelector('#ps-merge')`, 'the project settings to open');
+    await page.click('[data-ps-section="git"]');
     expect(await page.text('#ps-merge-label')).toBe('As in Settings');
     await page.pick('ps-merge', 'rebase');
     expect(await page.text('#ps-merge-label')).toBe('Rebase');
@@ -1731,12 +1765,20 @@ test('a project picks what its own agents start with, and the new-task box shows
     await openTask(page, 'ready');
     await page.click('[data-action="project-settings"]');
     await page.waitFor(`!!document.querySelector('#ps-model')`, 'the project settings to open');
-    for (const id of ['ps-model', 'ps-effort', 'ps-permission', 'ps-budget', 'ps-prefix-from']) expect(await page.text(`#${id}-label`), id).toBe('As in Settings');
+    const shown = async (section: string, ids: string[]) => {
+        await page.click(`[data-ps-section="${section}"]`);
+        for (const id of ids) expect(await page.text(`#${id}-label`), id).toBe('As in Settings');
+    };
+    await shown('permissions', ['ps-permission']);
+    await shown('git', ['ps-prefix-from']);
+    await shown('agents', ['ps-model', 'ps-effort', 'ps-budget']);
     expect(await page.eval(`document.querySelector('#ps-prefix').hidden`)).toBe(true);
     await page.pick('ps-model', 'claude_code|opus');
     await page.pick('ps-effort', 'low');
-    await page.pick('ps-permission', 'plan');
     await page.pick('ps-budget', '');
+    await page.click('[data-ps-section="permissions"]');
+    await page.pick('ps-permission', 'plan');
+    await page.click('[data-ps-section="git"]');
     await page.pick('ps-prefix-from', 'own');
     expect(await page.eval(`document.activeElement.id`), 'the prefix is typed right away').toBe('ps-prefix');
     await page.eval(`document.querySelector('#ps-prefix').value = 'shop/'; document.querySelector('#ps-instructions').value = 'Use pnpm.'`);
@@ -3981,6 +4023,7 @@ test('a project’s check is set in its settings, says when it runs, and a failu
 
     await page.click('[data-action="project-settings"]');
     await page.waitFor(`!!document.querySelector('#ps-check')`, 'the project settings to open');
+    await page.click('[data-ps-section="git"]');
     expect(await page.eval<string>(`document.querySelector('#ps-check-tries').value`), 'three tries unless changed').toBe('3');
     // The check guessed from the project's runner is offered, and taken with one click.
     expect(await page.text('#ps-check-offer')).toContain('npm test -- --run --maxWorkers=$VIXEN_TEST_PROCESSES');

@@ -200,7 +200,7 @@ function editActions(box: HTMLElement, actions: ProjectAction[]): Editor {
             </div>`;
     };
     const render = (focus?: string) => {
-        box.innerHTML = `${rows.map(rowHtml).join('')}<button type="button" class="link-button" data-action-add>Add Action</button>`;
+        box.innerHTML = `${rows.map(rowHtml).join('')}<button type="button" class="button" data-action-add>Add Action</button>`;
         if (focus) box.querySelector<HTMLElement>(focus)?.focus();
     };
     const rowSelector = (id: string, inside: string) => `[data-action-row="${CSS.escape(id)}"] ${inside}`;
