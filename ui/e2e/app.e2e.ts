@@ -2154,6 +2154,36 @@ test('a caught mail opens with its message and its links', async () => {
     expect(await page.clipped('#view-mail')).toEqual([]);
 });
 
+test('the list says who each mail is for, and the preview’s controls sit on one row, only over the preview', async () => {
+    const page = await open({ caught: { mails: 6, webhooks: 0 } }, { width: 1000, height: 700 });
+    await page.click('.nav-item[data-view="mail"]');
+    await page.click('.mail-item[data-id="m1"]');
+    await page.waitFor(`document.querySelector('.preview-frame')`, 'the preview');
+    expect(await page.text('.mail-item[data-id="m1"] .mail-item-from')).toBe('Shop to ada@example.com');
+    const tops = await page.eval<number[]>(`[...document.querySelectorAll('.preview-controls .segmented')].map((group) => group.getBoundingClientRect().top)`);
+    expect(tops, 'colours and width side by side').toHaveLength(2);
+    expect(tops[0]).toBe(tops[1]);
+    expect(await page.clipped('#view-mail'), 'every tab fits').toEqual([]);
+    for (const width of [1000, 1400]) {
+        await page.resize(width, 700);
+        const lefts = await page.eval<number[]>(
+            `['.detail-subject', '.avatar', '.detail-tabs .segmented', '.preview-controls .segmented', '.preview-frame'].map((part) => Math.round(document.querySelector('#mail-detail ' + part).getBoundingClientRect().left))`,
+        );
+        expect(new Set(lefts).size, `everything starts on one line at ${width} wide: ${lefts.join(', ')}`).toBe(1);
+    }
+    await page.resize(1000, 700);
+    const right = await page.eval<number[]>(`['.detail-tabs .segmented', '.mail-detail'].map((part) => document.querySelector(part).getBoundingClientRect().right)`);
+    expect(right[0], 'the tabs stay inside the window').toBeLessThanOrEqual(right[1] ?? 0);
+    await page.waitFor(`document.querySelector('#view-mail').getAnimations().length === 0`, 'the view to finish fading in');
+    expect(await page.hardToRead('#view-mail .mail-list-pane'), 'the selected mail is easy to read').toEqual([]);
+
+    await page.click('[data-tab="text"]');
+    await page.waitFor(`document.querySelector('#detail-body .code-view')`, 'the text');
+    expect(await page.visible('.preview-controls')).toBe(false);
+    await page.click('[data-tab="html"]');
+    await page.waitFor(`document.querySelector('.preview-frame')`, 'the preview again');
+});
+
 test('searching mail also finds words only its body says, and says so when nothing does', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="mail"]');
@@ -2276,6 +2306,29 @@ test('j and k step through the mail, and shortcuts held with ⌘ leave the selec
     await page.waitFor(`document.querySelector('.mail-item.selected')?.dataset.id === 'm2'`, 'k to select the mail above');
     await page.press('j');
     await page.waitFor(`document.querySelector('.mail-item.selected')?.dataset.id === 'm1'`, 'j to select the mail below');
+});
+
+test('deleting the last mail shows the .env lines for the stack picked, there and in Settings', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await page.click('.nav-item[data-view="mail"]');
+    await page.click('.mail-item[data-id="m1"]');
+    await page.waitFor(`document.querySelector('#delete-mail')`, 'the mail to open');
+    await page.click('#delete-mail');
+    await page.waitFor(`document.querySelector('#mail-detail .stack-env')`, 'the empty inbox');
+    expect(await page.text('#mail-detail .env-lines')).toBe('SMTP_URL=smtp://127.0.0.1:2525');
+
+    const picker = await page.eval<string>(`document.querySelector('#mail-detail .stack-picker > input').id`);
+    await page.openMenu(picker);
+    await page.click('.select-menu.open [data-select-value="rails"]');
+    await page.waitFor(`document.querySelector('#mail-detail .env-lines').innerText.includes('SMTP_ADDRESS=127.0.0.1')`, 'the lines for Rails');
+    expect(await page.eval<boolean>(`!!document.activeElement?.closest('#mail-detail .stack-picker')`), 'the picker keeps the keyboard').toBe(true);
+    expect(await page.eval<string>(`document.querySelector('#mail-detail [data-copy]').dataset.copy`)).toBe('SMTP_ADDRESS=127.0.0.1\nSMTP_PORT=2525\nSMTP_ENABLE_STARTTLS=false');
+    expect(await page.clipped('#mail-detail')).toEqual([]);
+
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="mail"]');
+    await page.waitFor(`document.querySelector('#settings-mail .env-lines')?.innerText.includes('SMTP_ADDRESS')`, 'the same stack in Settings');
+    expect(await page.clipped('#settings-mail')).toEqual([]);
 });
 
 test('Backspace pressed twice while a mail is being deleted deletes it once', async () => {
@@ -3351,7 +3404,7 @@ test('a caught mail previews dark the way Apple Mail and Gmail show it, at every
     expect(await page.eval<string>(`document.querySelector('[data-scheme="light"]').getAttribute('aria-pressed')`)).toBe('true');
     expect(await page.clipped('#view-mail')).toEqual([]);
     const tall = await page.eval<string[]>(
-        `[...document.querySelectorAll('.detail-tabs button')].filter((button) => button.scrollHeight > button.clientHeight + 1).map((button) => button.innerText)`,
+        `[...document.querySelectorAll(':is(.detail-tabs, .preview-controls) button')].filter((button) => button.scrollHeight > button.clientHeight + 1).map((button) => button.innerText)`,
     );
     expect(tall, 'every label on one line').toEqual([]);
 });

@@ -21,6 +21,7 @@ import { listKeyFor } from './shortcuts-logic.ts';
 import { currentShortcuts } from './shortcuts.ts';
 import { openBrowser } from './browse.ts';
 import { openDatabases } from './databases.ts';
+import { selectMenuHtml } from './select-menu.ts';
 import { sendsMessage } from './sending.ts';
 import { openSettingsSection, renderSettingsMail } from './settings.ts';
 import { openUsageHistory } from './usage.ts';
@@ -191,13 +192,6 @@ async function copyText(text: string, { quiet = false }: { quiet?: boolean } = {
     if (!quiet) toast('Copied to clipboard');
 }
 
-function envBlock(lines: EnvLine[]): string {
-    const text = lines.map(([key, value]) => `${key}=${value}`).join('\n');
-    const rows = lines.map(([key, value]) => `<div><span class="env-key">${escapeHtml(key)}</span>=<span class="env-value">${escapeHtml(value)}</span></div>`).join('');
-
-    return `<div class="env-block">${rows}<button class="icon-button env-copy" title="Copy" data-copy="${escapeHtml(text)}">${icons.copy}</button></div>`;
-}
-
 /** The stack the user last picked for .env lines: plain URLs, or a framework's own names. */
 function currentStack(): string {
     return EnvLogic.stackOf(localStorage.getItem('vixen.stack')).id;
@@ -214,18 +208,37 @@ function envLinesFor(source: string): EnvLine[] {
     return service ? EnvLogic.serviceLines(currentStack(), service.id, service.port, service.key) : [];
 }
 
-/** A stack picker over the `.env` lines for 'mail' or a service; every one on screen follows the pick. */
+/** How many stack pickers were drawn: each needs an id of its own, as Mail and Settings show the same lines. */
+let stackPickers = 0;
+
+/** A card with the `.env` lines for 'mail' or a service, under a stack picker and Copy; every one on screen follows the pick. */
 function stackEnvHtml(source: string): string {
-    const stack = currentStack();
-    const chips = EnvLogic.STACKS.map(
-        (choice) => `<button type="button" class="stack-chip ${choice.id === stack ? 'selected' : ''}" data-stack="${choice.id}">${escapeHtml(choice.label)}</button>`,
-    ).join('');
-    return `<div class="stack-env" data-stack-env="${escapeHtml(source)}"><div class="stack-picker">${chips}</div>${envBlock(envLinesFor(source))}</div>`;
+    const lines = envLinesFor(source);
+    const text = lines.map(([key, value]) => `${key}=${value}`).join('\n');
+    const rows = lines.map(([key, value]) => `<div><span class="env-key">${escapeHtml(key)}</span>=<span class="env-value">${escapeHtml(value)}</span></div>`).join('');
+    const options = EnvLogic.STACKS.map(({ id, label }) => ({ value: id, label }));
+    return `
+        <div class="stack-env" data-stack-env="${escapeHtml(source)}">
+            <div class="stack-env-head">
+                ${selectMenuHtml({ id: `stack-${++stackPickers}`, name: 'Stack', value: currentStack(), options, className: 'stack-picker' })}
+                <button type="button" class="button button-ghost" title="Copy all lines" data-copy="${escapeHtml(text)}">${icons.copy} Copy</button>
+            </div>
+            <div class="env-lines">${rows}</div>
+        </div>`;
 }
 
+/** Show every card's lines for `stack`; the keyboard's focus stays on the picker it was on. */
 function pickStack(stack: string): void {
     localStorage.setItem('vixen.stack', stack);
-    document.querySelectorAll<HTMLElement>('[data-stack-env]').forEach((element) => (element.outerHTML = stackEnvHtml(element.dataset.stackEnv ?? '')));
+    document.querySelectorAll<HTMLElement>('[data-stack-env]').forEach((element) => {
+        const focused = element.contains(document.activeElement);
+        const drawn = document.createElement('template');
+        drawn.innerHTML = stackEnvHtml(element.dataset.stackEnv ?? '').trim();
+        const card = drawn.content.firstElementChild;
+        if (!card) return;
+        element.replaceWith(card);
+        if (focused) card.querySelector<HTMLElement>('[data-select-toggle]')?.focus();
+    });
 }
 
 /**
@@ -613,11 +626,10 @@ function renderMailList() {
                     <button class="${classes}" data-id="${escapeHtml(mail.id)}">
                         ${mail.read ? '' : '<span class="mail-item-unread"></span>'}
                         <div class="mail-item-top">
-                            <span class="mail-item-from">${escapeHtml(displayName(mail.from))}</span>
+                            <span class="mail-item-from">${escapeHtml(displayName(mail.from))}<span class="mail-item-to"> to ${escapeHtml(mail.to.map(displayName).join(', '))}</span></span>
                             <span class="mail-item-meta">${inbox}${mail.has_attachments ? icons.paperclip : ''}${escapeHtml(relativeTime(mail.received_at))}</span>
                         </div>
                         <div class="mail-item-subject">${escapeHtml(mail.subject)}</div>
-                        <div class="mail-item-to">To ${escapeHtml(mail.to.map(displayName).join(', '))}</div>
                         <div class="mail-item-preview">${escapeHtml(mail.preview)}</div>
                     </button>`;
             })
@@ -638,7 +650,7 @@ function renderMailDetail() {
             <div class="empty" data-tauri-drag-region>
                 <div class="empty-icon">${icons.mail}</div>
                 <div class="empty-title">${noMail ? 'Waiting for mail' : 'No mail selected'}</div>
-                <div>${noMail ? 'Mail your app sends shows up here.' : 'Choose a mail from the list to read it.'}</div>
+                <div>${noMail ? 'Add this to your app’s .env to catch what it sends.' : 'Choose a mail from the list to read it.'}</div>
                 ${noMail ? stackEnvHtml('mail') : ''}
             </div>`;
         return;
@@ -688,7 +700,7 @@ function renderMailDetail() {
                     <div class="detail-from">${escapeHtml(mail.from || 'Unknown sender')}</div>
                     <div class="detail-recipients">${recipients.map(escapeHtml).join('<br>')}</div>
                 </div>
-                <div class="detail-date">${escapeHtml(fullDate(mail.received_at))}<br>${fileSize(mail.size)}</div>
+                <div class="detail-date"><span>${escapeHtml(fullDate(mail.received_at))}</span><span>${fileSize(mail.size)}</span></div>
             </div>
             ${attachments ? `<div class="attachments">${attachments}</div>` : ''}
         </div>
@@ -701,10 +713,10 @@ function renderMailDetail() {
                 ${tab('links', `Links${detail.links.length ? ` ${detail.links.length}` : ''}`)}
                 ${tab('apps', `Mail apps${detail.issues.length ? ` ${detail.issues.length}` : ''}`)}
             </div>
-            <div class="preview-controls" ${state.tab === 'html' ? '' : 'hidden'}>
-                <div class="segmented" role="group" aria-label="Colours: light, or dark the way a mail app makes it">${schemes}</div>
-                <div class="segmented" role="group" aria-label="Width">${device('desktop')}${device('tablet')}${device('mobile')}</div>
-            </div>
+        </div>
+        <div class="preview-controls" ${state.tab === 'html' ? '' : 'hidden'}>
+            <div class="segmented" role="group" aria-label="Colours: light, or dark the way a mail app makes it">${schemes}</div>
+            <div class="segmented" role="group" aria-label="Width">${device('desktop')}${device('tablet')}${device('mobile')}</div>
         </div>
         <div class="detail-body" id="detail-body"></div>`;
 
@@ -1297,8 +1309,11 @@ function bindEvents() {
     document.addEventListener('click', (event) => {
         const copy = closest(event, '[data-copy]');
         if (copy) void copyText(copy.dataset.copy ?? '');
-        const stack = closest(event, '[data-stack]');
-        if (stack) pickStack(stack.dataset.stack ?? '');
+    });
+
+    document.addEventListener('change', (event) => {
+        const picked = closest<HTMLInputElement>(event, '.stack-picker > input');
+        if (picked) pickStack(picked.value);
     });
 
     document.addEventListener('keydown', (event) => {
@@ -1551,7 +1566,7 @@ ContextMenu.register('.service-card[data-service]', (card) => {
     ];
 });
 
-ContextMenu.register('.env-block', (block) => [{ label: 'Copy All Lines', run: () => copyText(block.querySelector<HTMLElement>('[data-copy]')?.dataset.copy ?? '') }]);
+ContextMenu.register('.stack-env', (block) => [{ label: 'Copy All Lines', run: () => copyText(block.querySelector<HTMLElement>('[data-copy]')?.dataset.copy ?? '') }]);
 
 ContextMenu.register('#log-output', (output) => [
     { label: 'Copy Whole Log', disabled: !output.innerText.trim(), run: () => copyText(output.innerText) },
