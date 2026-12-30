@@ -365,8 +365,9 @@ impl MailStore {
     }
 
     pub fn delete(&self, id: &str) {
-        self.remove_files(id);
+        // Off the list first: marking it read meanwhile would write its summary back, and the next start would show it again.
         self.mails.lock().unwrap().retain(|mail| mail.id != id);
+        self.remove_files(id);
     }
 
     /// Remove a mail's files, its summary first: a crash in between leaves only the `.eml`,
@@ -699,6 +700,25 @@ mod tests {
         store.delete(&gone.id);
         assert_eq!(store.search_bodies("hello"), std::slice::from_ref(&stays.id));
         assert_eq!(store.bodies.lock().unwrap().keys().collect::<Vec<_>>(), [&stays.id]);
+    }
+
+    #[test]
+    fn a_mail_deleted_while_it_is_marked_read_stays_deleted_after_a_restart() {
+        let dir = folder("deleted-while-read");
+        let store = MailStore::open(dir.clone());
+        for _ in 0..200 {
+            let id = store.add(raw("Hello"), vec![], None).unwrap().id;
+            let together = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    together.wait();
+                    store.mark_all_read(None);
+                });
+                together.wait();
+                store.delete(&id);
+            });
+        }
+        assert!(MailStore::open(dir).list().is_empty());
     }
 
     #[test]
