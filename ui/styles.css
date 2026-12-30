@@ -1607,15 +1607,18 @@ h1 {
 
 /* ---- Services ------------------------------------------------------------ */
 
+#view-settings .page-header,
 #view-services .page-header {
     align-items: center;
     padding: 14px 28px 12px;
 }
 
+#view-settings .page-header h1,
 #view-services .page-header h1 {
     font-size: calc(20px * var(--text-scale));
 }
 
+#view-settings .page-body,
 #view-services .page-body {
     padding: 18px 28px 28px;
 }
@@ -1782,10 +1785,9 @@ h1 {
 
 .settings {
     display: grid;
-    grid-template-columns: 184px minmax(0, 700px);
-    gap: 36px;
+    grid-template-columns: 184px minmax(0, 740px);
+    gap: 28px;
     align-items: start;
-    justify-content: center;
 }
 
 .settings-side {
@@ -2019,10 +2021,14 @@ h1 {
 }
 
 .settings-intro {
-    margin: 0 4px 14px;
+    margin: 0 0 10px;
     color: var(--muted);
     font-size: calc(12.5px * var(--text-scale));
     line-height: 1.5;
+}
+
+.settings-section-head .settings-intro {
+    margin: 0;
 }
 
 .settings-empty {
@@ -2372,8 +2378,25 @@ h1 {
     max-height: 340px;
 }
 
+/* The open section's name, over its groups. */
+.settings-title {
+    margin: 0 0 -10px;
+    font-size: calc(17px * var(--text-scale));
+    font-weight: 650;
+    line-height: 32px;
+}
+
+.settings-section h2.repeated {
+    display: none;
+}
+
+/* Menus in the rows are one width, so they line up. */
+.settings-control .dropdown:not(.quiet-times .dropdown) .dropdown-button {
+    min-width: 200px;
+}
+
 .settings-section h2 {
-    margin: 0 0 8px 4px;
+    margin: 0 0 8px;
     color: var(--muted);
     font-size: calc(12px * var(--text-scale));
     font-weight: 650;
@@ -2387,19 +2410,25 @@ h1 {
 
 .settings-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 24px;
-    min-height: 52px;
-    padding: 12px 16px;
+    gap: 8px 24px;
+    min-height: 50px;
+    padding: 10px 14px;
 }
 
 .settings-row + .settings-row {
     border-top: 1px solid var(--border);
 }
 
+/* A wide control goes under its label once there's no room for both. */
+.settings-row:not(.settings-row-stack) > .settings-text {
+    flex: 1 1 180px;
+}
+
 .settings-row-stack {
-    flex-direction: column;
+    flex-flow: column nowrap;
     align-items: stretch;
     gap: 10px;
 }

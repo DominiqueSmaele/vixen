@@ -367,7 +367,7 @@ function webhooksSectionHtml(mailApi?: string): string {
     const tunnelHelp = chosen === 'cloudflared' ? 'Free, without an account. Addresses change at each start.' : 'Which service carries webhooks to Vixen.';
     return `
         <section class="settings-section" id="settings-webhooks">
-            <h2>Webhooks</h2>
+            <h2 class="repeated">Webhooks</h2>
             <p class="settings-intro">A tunnel lets services such as Mollie reach apps on this Mac.</p>
             <div class="settings-card">
                 <div class="settings-row" data-words="public address provider domain subdomain authtoken token">

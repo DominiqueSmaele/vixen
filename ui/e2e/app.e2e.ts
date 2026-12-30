@@ -6254,6 +6254,7 @@ test('text sizes from Settings apply at once, each to its own text, and are save
     expect([await size('.diff-table'), await size('.crumbs'), await size('.settings-label')], 'as it always was').toEqual([11.5, 13, 13]);
 
     await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="look"]');
     await resizeText(page, 'interface_size', 1, 2);
     expect(await size('.settings-label')).toBeCloseTo(14);
     expect(await size('.diff-table'), 'code keeps its own size').toBe(11.5);
@@ -6272,6 +6273,7 @@ test('text sizes from Settings apply at once, each to its own text, and are save
 test('a size that can’t be saved goes back to what it was', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="look"]');
     await page.eval(`window.vixenFake.refuse('save_preferences', 'The disk is full.', 1)`);
     await resizeText(page, 'interface_size', 1, 1);
     await page.waitFor(`document.querySelector('.toast.error')`, 'why it failed');
@@ -6312,6 +6314,7 @@ test('an open terminal takes its new size and font at once, and tells its shell'
 
     // Changed while its task is behind Settings: it fits as soon as it shows again.
     await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="look"]');
     await resizeText(page, 'terminal_size', 1, 11);
     await openTask(page, 'ready');
     await page.waitFor(`window.vixenFake.callsOf('resize_terminal').length > 0`, 'the shell to hear its new size');
@@ -6336,6 +6339,7 @@ test('the code font is picked from a menu, and code shows in it at once', async 
     await page.waitFor(`document.querySelector('.diff-table')`, 'the changes');
     const family = () => page.eval<string>(`getComputedStyle(document.querySelector('.diff-table')).fontFamily`);
     await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="look"]');
     await page.click('[data-dropdown="code_font"]');
     expect(await page.eval(`[...document.querySelectorAll('[data-pref="code_font"]')].map((option) => option.innerText.trim())`)).toEqual([
         'SF Mono (default)',
@@ -6362,6 +6366,7 @@ test('a saved code font this Mac doesn’t have stays picked, falls back, and ca
     expect(await page.eval(`getComputedStyle(document.body).display`)).toBe('block');
     expect(await page.eval<string>(`getComputedStyle(document.querySelector('.diff-table')).fontFamily`)).toContain('"SF Mono", ui-monospace');
     await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="look"]');
     await page.click('[data-dropdown="code_font"]');
     expect(await page.eval(`document.querySelector('[data-pref="code_font"].selected').dataset.value`)).toBe(nasty);
     expect(await page.eval(`document.querySelectorAll('#settings img').length`)).toBe(0);
@@ -6438,6 +6443,7 @@ test('hidden whitespace changes are counted, shown on request, and still merged'
     await page.press('Enter');
 
     await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="look"]');
     await page.click('[data-toggle-pref="diff_hide_whitespace"]');
     await openTask(page, 'worker');
     await page.click('[data-agent-view="changes"]');
@@ -6496,6 +6502,7 @@ for (const scheme of ['dark', 'light'] as const) {
         const green = await colour();
         expect(green).toBe(scheme === 'dark' ? 'rgba(52, 211, 153, 0.14)' : 'rgba(21, 145, 63, 0.12)');
         await page.click('.nav-item[data-view="settings"]');
+        await page.click('[data-section="look"]');
         await page.click('[data-pref="diff_colors"][data-value="blue_orange"]');
         expect(await colour()).not.toBe(green);
         await openTask(page, 'ready');
@@ -6528,6 +6535,7 @@ test('Settings hides successful tool calls or all of them, never what the user h
     const page = await open({ agents: [task], transcripts: { calls: transcript } });
     const pick = async (value: string) => {
         await page.click('.nav-item[data-view="settings"]');
+        await page.click('[data-section="look"]');
         await page.click(`[data-pref="tool_calls"][data-value="${value}"]`);
         await page.click('.task-card[data-agent="calls"]');
         await page.waitFor(`document.querySelector('.permission')?.offsetParent`, 'the conversation');
@@ -6717,7 +6725,8 @@ test('settings are found by words people use for them', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');
     const first: Record<string, string> = {
-        'dark mode': 'Appearance',
+        'dark mode': 'Theme',
+        appearance: 'Theme',
         keybinding: 'Keyboard shortcuts',
         'font size': 'Interface text',
         'force résumé': '',
@@ -7008,6 +7017,31 @@ test('a row found in Storage stays in view and lit while the tasks above it are 
     expect(await page.onTop('#settings-content .lit .dropdown-button')).toBe(true);
 });
 
+test('each section of Settings has its name on top once, and its rows fit a narrow window with their switches in line', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await page.click('.nav-item[data-view="settings"]');
+    for (const id of await page.eval<string[]>(`[...document.querySelectorAll('#settings-nav [data-section]')].map((item) => item.dataset.section)`)) {
+        await page.click(`#settings-nav [data-section="${id}"]`);
+        const name = await page.text('.settings-title');
+        expect(name).toBe(await page.eval<string>(`document.querySelector('#settings-nav .active span').innerText`));
+        const titles = await page.eval<string[]>(`[...document.querySelectorAll('#settings-content h2')].filter((title) => title.offsetParent).map((title) => title.innerText)`);
+        expect(
+            titles.filter((title) => title === name),
+            id,
+        ).toHaveLength(1);
+        const squeezed = await page.eval<string[]>(
+            `[...document.querySelectorAll('#settings-content .settings-text')].filter((text) => text.offsetParent && text.getBoundingClientRect().width < 170).map((text) => text.innerText)`,
+        );
+        expect(squeezed, id).toEqual([]);
+        expect(await page.overflowsSideways(), id).toBe(false);
+    }
+    await page.click('[data-section="notifications"]');
+    const rights = await page.eval<number[]>(
+        `[...document.querySelectorAll('#settings-content :is(.toggle, [role="switch"]):not([hidden])')].map((item) => Math.round(item.getBoundingClientRect().right))`,
+    );
+    expect(new Set(rights).size, rights.join(', ')).toBe(1);
+});
+
 test('⌘K finds settings too, after the tasks, and opens the one picked', async () => {
     const page = await open();
     await page.press('k', { meta: true });
@@ -7016,9 +7050,9 @@ test('⌘K finds settings too, after the tasks, and opens the one picked', async
     await page.press('Escape');
     await page.press('k', { meta: true });
     await page.type('dark mode');
-    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Appearance')`, 'the setting');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Theme')`, 'the setting');
     await page.press('Enter');
-    await page.waitFor(`${litRow} === 'Appearance'`, 'the row');
+    await page.waitFor(`${litRow} === 'Theme'`, 'the row');
     expect(await page.visible('#view-settings')).toBe(true);
     expect(await page.visible('#palette')).toBe(false);
 });
@@ -7606,6 +7640,7 @@ test('the Agents settings are in groups with room, and nothing in them is cut of
     const page = await open({}, { width: 1000, height: 700 });
     await openSettings(page, 'agents');
     expect(await page.eval(`[...document.querySelectorAll('#settings-content h2')].map((title) => title.innerText)`)).toEqual([
+        'Agents',
         'Model',
         'Permissions',
         'Starting tasks',

@@ -159,6 +159,7 @@ const settingsIcons = {
     external: '<svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
     search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
     sections: {
+        look: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M12 7h6.9M12 12h8.5M12 17h6.9"/></svg>',
         general: '<svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>',
         agents: '<svg viewBox="0 0 24 24"><path d="M12 3v3"/><rect x="4" y="7" width="16" height="13" rx="4"/><circle cx="9.5" cy="13.5" r="1.2"/><circle cx="14.5" cy="13.5" r="1.2"/></svg>',
         git: '<svg viewBox="0 0 24 24"><circle cx="7" cy="6" r="2.2"/><circle cx="7" cy="18" r="2.2"/><circle cx="17" cy="8" r="2.2"/><path d="M7 8.2v7.6M17 10.2c0 3.8-5 3-9.2 5.8"/></svg>',
@@ -268,7 +269,7 @@ function limitHtml(key: Limits.LimitKey, value: string): string {
 /** What a row can have besides its text and control. */
 type RowExtra = {
     className?: string;
-    /** Other words people search for it with, such as "dark mode" for Appearance. */
+    /** Other words people search for it with, such as "dark mode" for Theme. */
     words?: string;
     /** What it's known by when its label changes, such as with a version. */
     key?: string;
@@ -289,10 +290,14 @@ function rowHtml(label: string, help: string, control: string, { className = '',
 /** Help that shows something of the user's own, such as an address or a prompt: the search leaves it out. */
 const ownHelpHtml = (help: string) => `<span data-unsearched>${escapeHtml(help)}</span>`;
 
+/** Hides a group's title that repeats its section's. It stays in the page, as what the search reads. */
+const titleClass = (title: string) => (Settings.sections.some((section) => section.label === title) ? 'class="repeated"' : '');
+
+/** A group of settings under its title, which isn't said again when the page's own title says it. */
 function sectionHtml(title: string, rows: string, id = '', intro = ''): string {
     return `
         <section class="settings-section" ${id ? `id="${id}"` : ''}>
-            <h2>${title}</h2>
+            <h2 ${titleClass(title)}>${title}</h2>
             ${intro ? `<p class="settings-intro">${intro}</p>` : ''}
             <div class="settings-card">${rows}</div>
         </section>`;
@@ -343,8 +348,10 @@ function codingToolsHtml(view: SettingsView): string {
 }
 
 /** Text sizes, the code font, how changes are drawn and which tool calls show. */
-function lookRowsHtml(preferences: Preferences): string {
-    return (
+/** How Vixen looks: its colours and text, then what it shows of code and conversations. */
+function lookSectionHtml({ preferences }: SettingsView): string {
+    const text =
+        rowHtml('Theme', '', segmentedHtml('appearance', preferences.appearance, Settings.appearances), { words: 'appearance dark mode light mode night' }) +
         rowHtml('Interface text', '', sizeHtml('interface_size', preferences.interface_size, 'interface text'), { words: 'font size zoom bigger smaller' }) +
         rowHtml('Code text', 'Changes, code blocks and files.', sizeHtml('code_size', preferences.code_size, 'code text'), { words: 'font size zoom bigger smaller' }) +
         rowHtml('Terminal text', '', sizeHtml('terminal_size', preferences.terminal_size, 'terminal text'), { words: 'font size zoom bigger smaller' }) +
@@ -353,7 +360,8 @@ function lookRowsHtml(preferences: Preferences): string {
             'For code and the terminal.',
             dropdownHtml('code_font', preferences.code_font ?? '', Look.codeFonts(settingsState.codeFonts, preferences.code_font ?? '')),
             { words: 'monospace typeface family' },
-        ) +
+        );
+    const shown =
         rowHtml('Changes', 'Side by side needs a wide window.', segmentedHtml('diff_layout', preferences.diff_layout ?? 'stacked', Look.diffLayouts), {
             words: 'diff layout split unified',
         }) +
@@ -365,8 +373,8 @@ function lookRowsHtml(preferences: Preferences): string {
         }) +
         rowHtml('Tool calls', 'Questions and plans in conversations always show.', segmentedHtml('tool_calls', preferences.tool_calls ?? 'all', Look.toolCalls), {
             words: 'transcript commands output',
-        })
-    );
+        });
+    return sectionHtml('Theme and text', text) + sectionHtml('Code and conversations', shown);
 }
 
 function dictationRowsHtml(preferences: Preferences): string {
@@ -389,13 +397,12 @@ function generalSectionHtml(view: SettingsView): string {
     return (
         sectionHtml(
             'General',
-            rowHtml('Appearance', '', segmentedHtml('appearance', view.preferences.appearance, Settings.appearances), { words: 'dark mode light mode night theme' }) +
-                rowHtml(
-                    'Terminal position',
-                    'Where the built-in terminal opens in a task.',
-                    segmentedHtml('terminal_position', view.preferences.terminal_position ?? 'side', Settings.terminalPositions),
-                    { words: 'shell console panel' },
-                ) +
+            rowHtml(
+                'Terminal position',
+                'Where the built-in terminal opens in a task.',
+                segmentedHtml('terminal_position', view.preferences.terminal_position ?? 'side', Settings.terminalPositions),
+                { words: 'shell console panel' },
+            ) +
                 rowHtml('Open at login', 'Start Vixen in the menu bar.', toggleHtml('open_at_login', view.open_at_login), { words: 'startup launch boot autostart' }) +
                 rowHtml('Plan limits in the menu bar', 'Claude and Codex, as last reported.', toggleHtml('usage_in_menu_bar', view.preferences.usage_in_menu_bar ?? true), {
                     words: 'usage plan session weekly percent tray',
@@ -413,7 +420,6 @@ function generalSectionHtml(view: SettingsView): string {
                     words: 'onboarding welcome wizard install',
                 }),
         ) +
-        sectionHtml('Look', lookRowsHtml(view.preferences)) +
         sectionHtml(
             'Apps',
             rowHtml('Editor', 'Used by “Open in editor”.', dropdownHtml('editor', view.preferences.editor, options(view.editors)), { words: 'ide code editor' }) +
@@ -749,12 +755,12 @@ function gitSectionHtml({ preferences }: SettingsView): string {
 
 /** Tasks that start on their own, each with its switch, and one to add another. */
 function schedulesSectionHtml(schedules: ScheduleView[]): string {
-    return sectionHtml('Schedules', schedulesHtml(schedules, agentState.projects), 'settings-schedules');
+    return sectionHtml('At set times', schedulesHtml(schedules, agentState.projects), 'settings-schedules');
 }
 
 /** Tasks that start when something happens, each with its switch, and one to add another. */
 function triggersSectionHtml(triggers: TriggerView[]): string {
-    return sectionHtml('Triggers', triggersHtml(triggers, agentState.projects), 'settings-triggers');
+    return sectionHtml('When something happens', triggersHtml(triggers, agentState.projects), 'settings-triggers');
 }
 
 /** What agents work with besides their model: the web, a browser, other coding CLIs and services. */
@@ -927,7 +933,7 @@ function notificationsSectionHtml(view: SettingsView): string {
         '',
         'The end of a snooze notifies you whatever you pick.',
     );
-    return general + events + sectionHtml('Phone', phoneRowsHtml(view));
+    return general + events + sectionHtml('On your phone', phoneRowsHtml(view));
 }
 
 /** The switch for quiet hours, and once it's on, from when to when. */
@@ -954,9 +960,11 @@ function quietHoursRowsHtml(preferences: Preferences): string {
 
 /** One thing tasks notify about, with a switch for each device that can. */
 function eventRowHtml(preferences: Preferences, { event, label, help, words }: (typeof Settings.notifyEvents)[number]): string {
-    const boxes = Settings.notifyDevices(preferences.phone).map(
+    const devices = Settings.notifyDevices(preferences.phone);
+    const boxes = devices.map(
         (device) =>
-            `<label class="checkbox"><input type="checkbox" role="switch" data-events="${device.key}" data-event="${event}" ${preferences[device.key][event] ? 'checked' : ''}> ${device.label}</label>`,
+            // With only the Mac to notify, its name on every row would say nothing.
+            `<label class="checkbox">${devices.length > 1 ? device.label : ''} <input type="checkbox" role="switch" aria-label="${escapeHtml(`${label}: ${device.label}`)}" data-events="${device.key}" data-event="${event}" ${preferences[device.key][event] ? 'checked' : ''}></label>`,
     );
     return rowHtml(label, help, `<div class="control-group event-devices">${boxes.join('')}</div>`, { words });
 }
@@ -1430,12 +1438,10 @@ function providersSectionHtml(view: SettingsView): string {
     return `
         <section class="settings-section" id="settings-providers">
             <div class="settings-section-head" data-label="Add provider" data-words="api key new custom local">
-                <h2>AI providers</h2>
+                <h2 ${titleClass('AI providers')}>AI providers</h2>
+                <p class="settings-intro">Agents run on any provider you add. Keys stay in your macOS Keychain.</p>
                 ${addProviderMenuHtml(kinds)}
             </div>
-            <p class="settings-intro">
-                Agents run on any provider you add, with the same tools and permissions. Keys stay in your macOS Keychain.
-            </p>
             ${
                 cards
                     ? `<div class="provider-list">${cards}</div>`
@@ -1635,6 +1641,8 @@ function settingsNavHtml(view: SettingsView): string {
 
 function sectionContentHtml(view: SettingsView, section: string): string {
     switch (section) {
+        case 'look':
+            return lookSectionHtml(view);
         case 'agents':
             return agentsSectionHtml(view);
         case 'git':
@@ -1765,8 +1773,9 @@ function renderSettings() {
     }
     need('#settings-nav').innerHTML = settingsNavHtml(view);
     const hidden = need('#settings-content').hidden;
+    const title = Settings.sections.find((section) => section.id === settingsState.section)?.label ?? '';
     need('#settings-content').outerHTML =
-        `<div class="settings-content ${settingsState.entering.section ? 'entering' : ''}" id="settings-content" ${hidden ? 'hidden' : ''}>${sectionContentHtml(view, settingsState.section)}</div>`;
+        `<div class="settings-content ${settingsState.entering.section ? 'entering' : ''}" id="settings-content" ${hidden ? 'hidden' : ''}><h2 class="settings-title">${escapeHtml(title)}</h2>${sectionContentHtml(view, settingsState.section)}</div>`;
     restoreTyped(need('#settings-content'));
     settingsState.entering = { section: false, provider: null };
     markMixedCheckboxes(root);

@@ -101,7 +101,7 @@ function searchFieldHtml(): string {
         <div class="settings-search" role="search">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
             <input type="search" id="settings-search" role="combobox" aria-label="Search settings" aria-autocomplete="list" aria-expanded="false" aria-controls="settings-results"
-                placeholder="Search" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" ${shortcutTitle('Search settings', 'find-task')}>
+                placeholder="Search settings" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" ${shortcutTitle('Search settings', 'find-task')}>
         </div>`;
 }
 
