@@ -84,24 +84,37 @@ test('Add project offers the projects Claude Code worked in, or the folders of a
         { name: 'sites', path: '/Users/me/code/sites', repository: false },
     ];
     const typed = Palette.addItems(found, '~/code/s', folders);
-    expect(typed.map((item) => [item.label, item.shortcut])).toEqual([
-        ['shop', '↵ Add'],
-        ['sites', '↵ Open'],
-        ['Choose a folder…', ''],
+    expect(
+        typed.map((item) => [item.label, Palette.keyHints('add', item, '~/code/s')[1]?.does]),
+        'the foot says what Enter does',
+    ).toEqual([
+        ['shop', 'Add'],
+        ['sites', 'Open'],
+        ['Choose a folder…', 'Open'],
     ]);
     const fresh = Palette.addItems(found, '~/code/zoo', []);
     expect(
-        fresh.map((item) => [item.label, item.shortcut]),
+        fresh.map((item) => [item.label, Palette.keyHints('add', item, '~/code/zoo')[1]?.does]),
         'a name no folder starts with',
     ).toEqual([
-        ['Create “zoo”', '↵ Create'],
-        ['Choose a folder…', ''],
+        ['Create “zoo”', 'Create'],
+        ['Choose a folder…', 'Open'],
     ]);
     expect(fresh[0]?.target).toEqual({ kind: 'create', path: '~/code/zoo' });
     expect(
         Palette.addItems(found, '~/code/', []).map((item) => item.label),
         'not before a name is typed',
     ).toEqual(['Choose a folder…']);
+});
+
+test('the foot of ⌘K names only keys that do something now', () => {
+    const keys = (...given: Parameters<typeof Palette.keyHints>) => Palette.keyHints(...given).map(({ key }) => key);
+    const [task] = Palette.mainItems(shortcuts, projects, agents, 'explain');
+    expect(keys('main', task, 'explain')).toEqual(['↑↓', '↵', 'esc']);
+    expect(keys('main', undefined, 'zzz'), 'nothing to pick').toEqual(['esc']);
+    expect(keys('add', undefined, ''), 'back to the main list').toEqual(['⌫', 'esc']);
+    const [folder] = Palette.addItems([], '~/s', [{ name: 'shop', path: '/Users/me/shop', repository: false }]);
+    expect(keys('add', folder, '~/s')).toEqual(['↑↓', '↵', '⇥', 'esc']);
 });
 
 test('moving through the list wraps around at either end', () => {

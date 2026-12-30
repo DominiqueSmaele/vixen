@@ -4,6 +4,7 @@
 import { call, escapeHtml, invoke, need, setView } from './app.ts';
 import {
     addProjectAt,
+    agentIcons,
     agentState,
     continueAll,
     createProjectAt,
@@ -11,6 +12,7 @@ import {
     holdPaletteItems,
     interruptedCount,
     newProject,
+    projectBadgeHtml,
     selectAgent,
     showEntry,
     showNewTask,
@@ -21,6 +23,7 @@ import { type Item, Palette, type Target } from './palette-logic.ts';
 import type { ConversationHit } from './rust/ConversationHit.ts';
 import type { Folder } from './rust/Folder.ts';
 import type { FoundProject } from './rust/FoundProject.ts';
+import { markedPieces } from './settings-search-logic.ts';
 import { openSetting, paletteSettings } from './settings-search.ts';
 import { openSetup } from './setup.ts';
 import { openTaskActions, runInOpenTask } from './actions.ts';
@@ -80,11 +83,82 @@ function computeItems(): Item[] {
     return Palette.addItems(paletteState.found ?? [], paletteState.query, paletteState.folders);
 }
 
+const icons = {
+    webhooks:
+        '<svg viewBox="0 0 24 24"><path d="M9 17a3 3 0 1 1-4.5-2.6L8 8.5"/><path d="M15 17h-6"/><path d="M12 4.5a3 3 0 1 1 3.4 4.8L19 15.5"/><circle cx="18" cy="17" r="3"/></svg>',
+    keyboard: '<svg viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6.5 10h.01M10 10h.01M14 10h.01M17.5 10h.01M8 14h8"/></svg>',
+    usage: '<svg viewBox="0 0 24 24"><path d="M4 20h16M7 16v-5M12 16V5M17 16V9"/></svg>',
+};
+
+/** Made when asked for: agents.ts and this file load each other, so its icons may not be there yet at start. */
+const actionIcons = (): Record<Extract<Target, { kind: 'action' }>['action'], string> => ({
+    'new-task': agentIcons.compose,
+    'continue-all': agentIcons.play,
+    'add-project': agentIcons.folderPlus,
+    'new-project': agentIcons.plus,
+    mail: agentIcons.mail,
+    webhooks: icons.webhooks,
+    services: agentIcons.database,
+    settings: agentIcons.gear,
+    setup: agentIcons.checkCircle,
+    shortcuts: icons.keyboard,
+    'usage-history': icons.usage,
+});
+
+/** What an item is, at a glance: its project's badge, or an icon for its kind. */
+function iconHtml(target: Target): string {
+    const badge = (projectId: string | undefined) => {
+        const project = agentState.projects.find((candidate) => candidate.id === projectId);
+        return project ? projectBadgeHtml(project) : agentIcons.bot;
+    };
+    switch (target.kind) {
+        case 'action':
+            return actionIcons()[target.action];
+        case 'project':
+            return badge(target.id);
+        case 'task': {
+            const agent = agentState.agents.find((candidate) => candidate.id === target.id);
+            return agent ? badge(agent.project_id) : agentIcons.archive;
+        }
+        case 'entry':
+            return agentIcons.chat;
+        case 'run-action':
+            return agentIcons.play;
+        case 'hold':
+            return target.until instanceof Date ? agentIcons.clock : target.until === 'back' ? agentIcons.undo : agentIcons.pause;
+        case 'code-map':
+            return agentIcons.codeMap;
+        case 'setting':
+            return agentIcons.gear;
+        case 'create':
+            return agentIcons.plus;
+        case 'found':
+        case 'folder':
+        case 'choose-folder':
+            return agentIcons.folder;
+    }
+}
+
+/** Text with what was typed marked in it; a path is typed to browse, not to search. */
+function markedHtml(text: string): string {
+    if (paletteState.mode === 'add' && Palette.isPath(paletteState.query)) return escapeHtml(text);
+    return markedPieces(text, paletteState.query)
+        .map((piece) => (piece.hit ? `<mark>${escapeHtml(piece.text)}</mark>` : escapeHtml(piece.text)))
+        .join('');
+}
+
+function footHtml(): string {
+    return Palette.keyHints(paletteState.mode, paletteState.items[paletteState.index], paletteState.query)
+        .map(({ key, does }) => `<span><kbd class="palette-key">${key}</kbd>${does}</span>`)
+        .join('');
+}
+
 function itemHtml(item: Item, index: number): string {
     return `
-        <button type="button" class="palette-item ${index === paletteState.index ? 'active' : ''}" data-palette-index="${index}" role="option" aria-selected="${index === paletteState.index}">
-            <span class="palette-label">${escapeHtml(item.label)}</span>
-            ${item.hint ? `<span class="palette-hint">${escapeHtml(item.hint)}</span>` : ''}
+        <button type="button" tabindex="-1" class="palette-item ${item.target.kind === 'entry' ? 'with-snippet' : ''} ${index === paletteState.index ? 'active' : ''}" data-palette-index="${index}" role="option" aria-selected="${index === paletteState.index}">
+            <span class="palette-icon" aria-hidden="true">${iconHtml(item.target)}</span>
+            <span class="palette-label">${markedHtml(item.label)}</span>
+            ${item.hint ? `<span class="palette-hint">${markedHtml(item.hint)}</span>` : ''}
             ${item.shortcut ? `<kbd class="palette-key">${escapeHtml(item.shortcut)}</kbd>` : ''}
         </button>`;
 }
@@ -110,7 +184,10 @@ function renderList(): void {
     paletteState.index = Math.min(paletteState.index, Math.max(paletteState.items.length - 1, 0));
     const problem = paletteState.problem ? `<div class="palette-problem">${escapeHtml(paletteState.problem)}</div>` : '';
     need('#palette-list').innerHTML = problem + listHtml();
-    root().querySelector('.palette-item.active')?.scrollIntoView({ block: 'nearest' });
+    need('#palette-foot').innerHTML = footHtml();
+    // The first item comes with its group's name over it.
+    if (paletteState.index === 0) need('#palette-list').scrollTop = 0;
+    else root().querySelector('.palette-item.active')?.scrollIntoView({ block: 'nearest' });
 }
 
 function render(): void {
@@ -123,6 +200,7 @@ function render(): void {
                 <input id="palette-input" type="text" autocomplete="off" spellcheck="false" placeholder="${escapeHtml(placeholder())}" value="${escapeHtml(paletteState.query)}">
             </div>
             <div class="palette-list" id="palette-list" role="listbox"></div>
+            <div class="palette-foot" id="palette-foot"></div>
         </div>`;
     renderList();
     const box = input();
@@ -332,7 +410,11 @@ function bindPaletteEvents(): void {
         const index = Number(button?.dataset.paletteIndex ?? -1);
         if (index < 0 || index === paletteState.index) return;
         paletteState.index = index;
-        palette.querySelectorAll('.palette-item').forEach((item, at) => item.classList.toggle('active', at === index));
+        palette.querySelectorAll('.palette-item').forEach((item, at) => {
+            item.classList.toggle('active', at === index);
+            item.setAttribute('aria-selected', String(at === index));
+        });
+        need('#palette-foot').innerHTML = footHtml();
     });
 }
 

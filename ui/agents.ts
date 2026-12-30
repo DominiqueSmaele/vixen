@@ -5379,6 +5379,7 @@ export {
     agentState,
     holdFromPalette,
     holdPaletteItems,
+    projectBadgeHtml,
     initAgents,
     interruptedCount,
     renderSidePanel,

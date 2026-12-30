@@ -4513,6 +4513,10 @@ test('⌘K finds a task as you type and opens it with Enter', async () => {
     await page.type('checkout');
     await page.waitFor(`document.querySelectorAll('.palette-item').length === 1`, 'one task to match');
     expect(await page.text('.palette-item.active')).toContain('Explain how checkout works');
+    expect(await page.text('.palette-item.active mark'), 'what was typed is marked').toBe('checkout');
+    expect(await page.eval<number>(`document.querySelectorAll('.palette-item:not(:has(.palette-icon > *))').length`), 'every item has an icon').toBe(0);
+    expect((await page.text('#palette-foot')).replace(/\s+/g, ' '), 'the keys are named').toBe('↑↓ Move ↵ Open esc Close');
+    expect(await page.clipped('.palette-foot')).toEqual([]);
     await page.press('Enter');
     await page.waitFor(`document.querySelector('#palette').hidden`, 'the palette to close');
     await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Explain how checkout works')`, 'the task to open');
@@ -4527,8 +4531,8 @@ test('⌘K finds what was said or done inside conversations and opens the task r
     const found = await page.eval<string[]>(`[...document.querySelectorAll('.palette-item')].map((item) => item.innerText.replace(/\\s+/g, ' '))`);
     expect(found).toEqual([
         'Add a confirmation page after signing up Edit: server.js',
-        'Add a confirmation page after signing up Agent: I added a **confirmation page** at `/confirm` and linked it from the signup mail. The route is in `server.js`.',
-        'Explain how checkout works Agent: Checkout totals the cart in `cart.js` and charges in `server.js`.',
+        'Add a confirmation page after signing up Agent: I added a confirmation page at /confirm and linked it from the signup mail. The route is in server.js.',
+        'Explain how checkout works Agent: Checkout totals the cart in cart.js and charges in server.js.',
     ]);
     await page.press('Enter');
     await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Add a confirmation page')`, 'the task to open');
