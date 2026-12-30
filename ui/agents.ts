@@ -416,11 +416,13 @@ function cardStatus(agent: AgentView): string {
     return `<span class="card-status">${escapeHtml(relativeTime(agent.updated_at))}</span>`;
 }
 
+/** A task: its title, then its project and where it stands, and what it does while it works. Its branch is in the tooltip. */
 function taskCard(agent: AgentView): string {
     const project = projectOf(agent);
     const role = Agents.roleLabel(agent);
     return `
-        <button class="task-card ${agent.id === agentState.selectedAgentId ? 'selected' : ''} ${agentState.removing.has(agent.id) ? 'removing' : ''}" data-agent="${escapeHtml(agent.id)}">
+        <button class="task-card ${agent.id === agentState.selectedAgentId ? 'selected' : ''} ${agentState.removing.has(agent.id) ? 'removing' : ''}" data-agent="${escapeHtml(agent.id)}" title="${escapeHtml(`${agent.title}\n${Agents.branchLine(agent)}`)}">
+            <span class="task-title">${escapeHtml(agent.title)}</span>
             <span class="task-line">
                 ${project ? projectBadgeHtml(project) : badgeHtml('?')}
                 <span class="task-project">${escapeHtml(project?.name ?? 'Unknown project')}</span>
@@ -431,11 +433,10 @@ function taskCard(agent: AgentView): string {
                 ${sideHint(agent)}
                 ${cardStatus(agent)}
             </span>
-            <span class="task-title">${escapeHtml(agent.title)}</span>
             ${
                 agent.status === 'working' && agentState.activities[agent.id]
                     ? `<span class="task-line task-activity" title="${escapeHtml(agentState.activities[agent.id])}">${escapeHtml(agentState.activities[agent.id])}</span>`
-                    : `<span class="task-line task-branch">${agentIcons.branch}<span>${escapeHtml(Agents.branchLine(agent))}</span></span>`
+                    : ''
             }
         </button>`;
 }
@@ -498,27 +499,30 @@ function renderTaskList(): void {
     renderContinueAll();
     const list = need('#task-list');
     const groups = need('#task-groups');
+    const projects = need('#task-projects');
     groups.innerHTML = '';
+    projects.innerHTML = '';
     if (Agents.ownProjects(agentState.projects).length === 0 && agentState.agents.length === 0 && agentState.archived.length === 0) {
         list.innerHTML = `<div class="task-empty">Ask anything, or add a project to work on its code.<button class="button" data-action="add-project">${agentIcons.folderPlus} Add project</button><button class="button" data-action="new-project">${agentIcons.plus} New project</button></div>`;
         return;
     }
     const visible = Agents.filterAgents(agentState.agents, agentState.projects, agentState.search);
     // The archive and the projects always show, whatever the list holds.
-    const lastGroups = archiveGroupHtml() + projectsGroupHtml();
+    const archive = archiveGroupHtml();
+    projects.innerHTML = projectsGroupHtml();
     if (agentState.agents.length === 0) {
         list.innerHTML = '<div class="task-quiet">No agents yet.</div>';
-        groups.innerHTML = lastGroups;
+        groups.innerHTML = archive;
         return;
     }
     if (visible.length === 0) {
         list.innerHTML = '<div class="task-quiet">No agents match your search.</div>';
-        groups.innerHTML = lastGroups;
+        groups.innerHTML = archive;
         return;
     }
 
     const layout = Agents.sidebarLayout(Agents.sectionFamilies(visible), !!agentState.search.trim(), agentState.selectedAgentId, agentState.groupsOpen);
-    list.innerHTML = layout.top.length ? layout.top.map(familyHtml).join('') : '<div class="task-quiet">Nothing needs you right now.</div>';
+    list.innerHTML = layout.top.map(familyHtml).join('');
     const group = (key: 'working' | 'settled' | 'held', label: string, icon: string, families: Family[]) => {
         if (families.length === 0) return '';
         // The open task stays in sight on hold too, as in the archive.
@@ -537,7 +541,7 @@ function renderTaskList(): void {
         group('working', 'Working', agentIcons.bot, layout.working) +
         group('settled', 'Settled', agentIcons.checkCircle, layout.settled) +
         group('held', 'On hold', agentIcons.pause, layout.held) +
-        lastGroups;
+        archive;
 }
 
 /** The Archived group: closed unless opened, and open on its own for a search it has hits for. */
@@ -592,14 +596,14 @@ function archivedCard(task: ArchivedTask): string {
           ? `<span class="card-status">${escapeHtml(relativeTime(task.archived?.at ?? task.updated_at))}</span>`
           : `<span class="card-status error" title="Its branch is gone">${agentIcons.alert} No branch</span>`;
     return `
-        <button class="task-card archived-card ${task.id === agentState.selectedAgentId ? 'selected' : ''} ${agentState.removing.has(task.id) ? 'removing' : ''}" data-archived="${escapeHtml(task.id)}">
+        <button class="task-card archived-card ${task.id === agentState.selectedAgentId ? 'selected' : ''} ${agentState.removing.has(task.id) ? 'removing' : ''}" data-archived="${escapeHtml(task.id)}" title="${escapeHtml(`${task.title}\n${task.branch}`)}">
+            <span class="task-title">${escapeHtml(task.title)}</span>
             <span class="task-line">
                 ${project ? projectBadgeHtml(project) : badgeHtml('?')}
                 <span class="task-project">${escapeHtml(project?.name ?? 'Unknown project')}</span>
                 ${status}
             </span>
-            <span class="task-title">${escapeHtml(task.title)}</span>
-            ${snippet ? `<span class="task-snippet">${escapeHtml(snippet)}</span>` : `<span class="task-line task-branch">${agentIcons.branch}<span>${escapeHtml(task.branch)}</span></span>`}
+            ${snippet ? `<span class="task-snippet">${escapeHtml(snippet)}</span>` : ''}
         </button>`;
 }
 

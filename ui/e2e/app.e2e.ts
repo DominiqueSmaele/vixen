@@ -1059,7 +1059,7 @@ test('a task that only reads shows no branch and no worktree rows', async () => 
     expect(panel).not.toContain('vixen/explain-how-checkout-works');
     expect(panel).not.toContain('Changes');
     expect(await page.visible('#panel-code-map-saved'), 'the code map saved it nothing yet').toBe(false);
-    expect(await page.text('#task-pane')).toContain('No branch yet');
+    expect(await page.eval<string>(`document.querySelector('.task-card[data-agent="looking"]').title`)).toContain('No branch yet');
 });
 
 test('a task that used tokens says so while the code map saved it nothing', async () => {
@@ -4363,12 +4363,51 @@ test('a project without a .env gets one from the editor, and No project has none
     expect(await page.eval<string[]>(`[...document.querySelectorAll('.context-item')].map((item) => item.innerText)`)).not.toContain('Edit .env…');
 });
 
+test('the sidebar’s groups stay at the bottom, with a gap under each heading', async () => {
+    const page = await open();
+    await page.click('[data-toggle-group="settled"]');
+    await page.waitFor(`document.querySelector('.task-group-settled .task-card')`, 'the Settled group to open');
+    expect(await page.visible('#task-list'), 'no list while no task needs you').toBe(false);
+    const groups = await page.box('#task-groups');
+    const projects = await page.box('#task-projects');
+    expect(Math.abs(groups.y + groups.height - projects.y), 'right above the projects').toBeLessThan(2);
+    for (const [group, row] of [
+        ['settled', '.task-card'],
+        ['projects', '.project-row'],
+    ]) {
+        const heading = await page.box(`.task-group-${group} .task-group-head`);
+        const first = await page.box(`.task-group-${group} ${row}`);
+        expect(first.y - (heading.y + heading.height), `a gap under ${group}`).toBeGreaterThanOrEqual(3);
+    }
+    expect(await page.eval<string>(`document.querySelector('.task-card[data-agent="ready"]').title`), 'the tooltip names the branch').toContain('vixen/');
+});
+
+test('a long task list and long groups share the sidebar, and each scrolls', async () => {
+    const many = (status: 'needs_you' | 'working') =>
+        Array.from({ length: 30 }, (_, index) => agent({ id: `${status}-${index}`, project_id: 'shop', title: `Task ${index} that is ${status}`, status, base_commit: 'abc' }));
+    const page = await open({ agents: [...many('needs_you'), ...many('working')] }, { width: 1000, height: 700 });
+    const list = await page.box('#task-list');
+    const groups = await page.box('#task-groups');
+    const projects = await page.box('#task-projects');
+    expect(Math.abs(list.height - groups.height), 'half each').toBeLessThan(2);
+    expect(groups.y, 'the groups follow the list').toBeGreaterThanOrEqual(list.y + list.height - 1);
+    expect(groups.y + groups.height, 'above the projects').toBeLessThanOrEqual(projects.y + 1);
+    for (const part of ['#task-list', '#task-groups'])
+        expect(await page.eval<boolean>(`document.querySelector('${part}').scrollHeight > document.querySelector('${part}').clientHeight`), part).toBe(true);
+});
+
 test('the sidebar lists every project, to start an agent in or open its settings', async () => {
     const page = await open({ projects: [project({ id: 'blog', name: 'blog', path: '/Users/me/blog' })] });
     const rows = `[...document.querySelectorAll('[data-sidebar-project]')].map((row) => row.dataset.sidebarProject)`;
     expect(await page.eval<string[]>(rows), 'by name').toEqual(['blog', 'shop']);
     expect(await page.text('[data-sidebar-project="shop"] .project-row-count'), 'its tasks').toBe('2');
     expect(await page.eval<boolean>(`!!document.querySelector('[data-sidebar-project="shop"].selected')`), 'the composer is open for shop').toBe(true);
+    const projects = await page.box('#task-projects');
+    const footer = await page.box('.sidebar-footer');
+    expect(Math.abs(projects.y + projects.height - footer.y), 'at the bottom, right above the footer').toBeLessThan(2);
+    const heading = await page.box('.task-group-projects .task-group-head > span');
+    const badge = await page.box('[data-sidebar-project="shop"] .project-badge');
+    expect(Math.abs(badge.x - heading.x), 'indented to the heading’s text').toBeLessThan(2);
 
     await openTask(page, 'ready');
     await page.click('[data-new-agent-in="blog"]');
