@@ -2863,6 +2863,10 @@ svg.provider-icon.plain {
 }
 
 .action-row {
+    padding: 10px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface-2);
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -3088,9 +3092,8 @@ svg.provider-icon.plain {
     z-index: 20;
     display: flex;
     flex-direction: column;
-    gap: 12px;
-    width: 240px;
-    padding: 12px 14px;
+    width: 256px;
+    padding: 0 12px;
     border: 1px solid var(--border-strong);
     border-radius: 10px;
     background: var(--surface-2);
@@ -3101,14 +3104,27 @@ svg.provider-icon.plain {
     display: none;
 }
 
-.usage-card-title {
+.usage-card-title,
+.usage-group-title {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    color: var(--muted);
     font-size: calc(12px * var(--text-scale));
-    font-weight: 650;
+    font-weight: 600;
+}
+
+.usage-total {
+    color: var(--text);
+    font-size: calc(14px * var(--text-scale));
+    font-variant-numeric: tabular-nums;
 }
 
 .usage-text {
     display: flex;
-    justify-content: space-between;
+    align-items: baseline;
+    gap: 6px;
+    white-space: nowrap;
     margin-bottom: 5px;
     color: var(--text);
     font-size: calc(12px * var(--text-scale));
@@ -3137,9 +3153,15 @@ svg.provider-icon.plain {
     font-size: calc(11px * var(--text-scale));
 }
 
-/* A meter's reset time, after its name. */
+/* A meter's reset time, beside how full it is. */
 .usage-text .usage-reset {
-    margin-left: 2px;
+    margin: 0 0 0 auto;
+}
+
+.usage-percent {
+    min-width: 32px;
+    font-weight: 600;
+    text-align: right;
 }
 
 /* What agents spent in the last seven days, under the plan's usage. */
@@ -3147,10 +3169,10 @@ svg.provider-icon.plain {
     display: flex;
     flex-direction: column;
     gap: 10px;
+    padding: 12px 0;
 }
 
 .usage-card > .usage-section:not(:first-child) {
-    padding-top: 12px;
     border-top: 1px solid var(--border);
 }
 
@@ -3193,9 +3215,30 @@ svg.provider-icon.plain {
     font-size: calc(12px * var(--text-scale));
 }
 
+/* The card's last row, over its whole width. */
 .usage-history-link {
-    align-self: flex-start;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin: 0 -12px;
+    padding: 9px 12px;
+    border: 0;
+    border-top: 1px solid var(--border);
+    border-radius: 0 0 9px 9px;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
     font-size: calc(12px * var(--text-scale));
+}
+
+.usage-history-link:hover {
+    background: var(--surface-3);
+    color: var(--text);
+}
+
+.usage-history-link svg {
+    width: 13px;
+    height: 13px;
 }
 
 .dialog.wide {
@@ -3203,20 +3246,34 @@ svg.provider-icon.plain {
 }
 
 /* The usage history: a chart of each day's spending over the breakdowns. */
+.dialog:has(.usage-history) {
+    position: relative;
+}
+
+/* On the title's line, at the other end. */
 .select-menu.usage-range {
-    display: inline-block;
-    margin-bottom: 14px;
+    position: absolute;
+    top: 14px;
+    right: 20px;
 }
 
 .usage-range .dropdown-button {
     min-width: 150px;
 }
 
+/* It scrolls in a short window, so the range and Close stay in reach. */
 .usage-history {
     display: flex;
     flex-direction: column;
     gap: 10px;
-    min-height: 260px;
+    min-height: min(260px, calc(100vh - 170px));
+    max-height: calc(100vh - 170px);
+    margin-top: 14px;
+    overflow-y: auto;
+}
+
+.usage-history > * {
+    flex-shrink: 0;
 }
 
 .usage-history-head {
@@ -3252,7 +3309,7 @@ svg.provider-icon.plain {
 .usage-chart {
     display: flex;
     align-items: stretch;
-    gap: 1px;
+    gap: 2px;
     height: 96px;
     padding-bottom: 1px;
     border-bottom: 1px solid var(--border);
@@ -3285,20 +3342,46 @@ svg.provider-icon.plain {
 .usage-history-columns {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 18px;
-    max-height: 260px;
-    overflow-y: auto;
+    gap: 28px;
+    margin-top: 10px;
 }
 
 .usage-history-columns > div {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 20px;
     min-width: 0;
 }
 
+.usage-history .spending-group {
+    gap: 9px;
+}
+
+.usage-history .spending-row {
+    color: var(--text);
+}
+
+/* Quieter than the chart, which is what to look at first. */
+.usage-history .usage-bar span {
+    opacity: 0.6;
+}
+
+/* A task's project and how it ended, under its title. */
 .spending-detail {
+    display: block;
+    overflow: hidden;
     color: var(--muted);
+    font-size: calc(11px * var(--text-scale));
+    text-overflow: ellipsis;
+}
+
+.usage-history-foot {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 10px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
 }
 
 .usage-ring svg.usage-coin {

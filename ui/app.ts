@@ -125,6 +125,7 @@ const icons: Record<string, string> = {
     logs: '<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h13"/></svg>',
     folder: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>',
     more: '<svg viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="2.6"/></svg>',
+    chevron: '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
     plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
     code: '<svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4"/></svg>',
     redis: '<svg viewBox="0 0 24 24"><path d="m12 3 9 4.5-9 4.5-9-4.5Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></svg>',
@@ -1423,16 +1424,15 @@ function renderUsage() {
         ? `<svg viewBox="0 0 18 18"><circle class="usage-track" cx="9" cy="9" r="7"/><circle class="usage-fill" cx="9" cy="9" r="7" stroke-dasharray="${((ring.percent / 100) * 44).toFixed(1)} 44"/></svg>`
         : `<svg class="usage-coin" viewBox="0 0 18 18"><circle cx="9" cy="9" r="7"/><path d="M11 6.5H8.2a1.3 1.3 0 0 0 0 2.6h1.6a1.3 1.3 0 0 1 0 2.6H7M9 5v1.5M9 11.7v1.3"/></svg>`;
     const plan = meters.length
-        ? `<div class="usage-card-title">Claude plan</div>` +
-          meters
+        ? `<div class="usage-section"><div class="usage-card-title">Claude plan</div>${meters
               .map(
                   (item) => `
                 <div class="usage-row ${item.tone}">
-                    <div class="usage-text"><span>${item.label === 'Week' ? 'This week' : 'This session'} <span class="usage-reset">· ${escapeHtml(item.resetText)}</span></span><span>${item.percent}%</span></div>
+                    <div class="usage-text"><span>${item.label === 'Week' ? 'This week' : 'This session'}</span><span class="usage-reset">${escapeHtml(item.resetText)}</span><span class="usage-percent">${item.percent}%</span></div>
                     <div class="usage-bar"><span style="width:${item.percent}%"></span></div>
                 </div>`,
               )
-              .join('')
+              .join('')}</div>`
         : '';
     // Only names and costs: the usage history has the bars and the other breakdowns.
     const projectRows = (spent?.projects ?? [])
@@ -1444,11 +1444,11 @@ function renderUsage() {
     const more = spent?.moreProjects ? `<div class="usage-more">${spent.moreProjects} more ${spent.moreProjects === 1 ? 'project' : 'projects'} in the usage history</div>` : '';
     const spending = spent
         ? `<div class="usage-section" id="usage-spending">
-               <div class="usage-text usage-card-title"><span>Spent in the last 7 days</span><span>${escapeHtml(spent.total)}</span></div>
+               <div class="usage-card-title"><span>Spent in the last 7 days</span><span class="usage-total">${escapeHtml(spent.total)}</span></div>
                <div class="spending-group">${projectRows}${more}</div>
            </div>`
         : '';
-    const history = `<button type="button" class="link-button usage-history-link" data-usage-history>Usage history…</button>`;
+    const history = `<button type="button" class="usage-history-link" data-usage-history>Usage history…${icons.chevron}</button>`;
     need('#usage-card').innerHTML = plan + spending + history;
 }
 

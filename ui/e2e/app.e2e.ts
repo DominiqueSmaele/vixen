@@ -888,6 +888,21 @@ test('the usage history charts each day, lists the costliest tasks and models, s
     ]);
     expect(await page.eval<string>(`document.querySelector('#usage-chart .usage-chart-bar:last-child span').style.height`), 'the costliest day is the tallest').toBe('100%');
     expect(await page.clipped('.dialog')).toEqual([]);
+    expect(
+        await page.eval<number>(
+            `[...document.querySelectorAll('#usage-history .spending-group')].filter((group) => group.querySelectorAll('.spending-row').length === 1 && group.querySelector('.usage-bar')).length`,
+        ),
+        'no full bar beside a single row',
+    ).toBe(0);
+    expect(
+        await page.eval<boolean>(`document.querySelector('#usage-history').scrollHeight > document.querySelector('#usage-history').clientHeight`),
+        'all of it shows at once',
+    ).toBe(false);
+    await page.resize(1000, 480);
+    const dialog = await page.box('.dialog');
+    expect(dialog.y, 'a short window scrolls the history, not the dialog').toBeGreaterThanOrEqual(0);
+    expect(dialog.y + dialog.height).toBeLessThanOrEqual(480);
+    await page.resize(1240, 800);
 
     expect(await page.text('#usage-range-label'), 'the range opens on the month').toBe('Last 30 days');
     await page.pick('usage-range', '365');
@@ -937,7 +952,8 @@ test('opening the usage card keeps the window’s content', async () => {
     await page.click('#usage-ring');
     expect(await page.visible('#usage-card')).toBe(true);
     expect(await page.text('#usage-card')).toContain('This session');
-    expect(await page.text('#usage-card .usage-row .usage-text'), 'the reset time on the meter’s own line').toMatch(/This session · (resets in|just reset)/);
+    expect(await page.text('#usage-card .usage-row .usage-text'), 'the reset time on the meter’s own line').toMatch(/This session\s+(resets in .+|just reset)\s+\d+%/);
+    expect(await page.clipped('#usage-card')).toEqual([]);
     expect(await page.text('#usage-card'), 'no footnotes').not.toContain('Updated whenever');
     expect(await page.text('#usage-card')).not.toContain('API prices');
     expect(await page.visible('#view-agents')).toBe(true);

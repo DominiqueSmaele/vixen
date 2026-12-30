@@ -12,14 +12,16 @@ let shownDays = 30;
 /** A breakdown under its title, with a closing line when there is one. Nothing when it's empty. */
 function rowsHtml(title: string, rows: Row[], last: string | null = null): string {
     if (!rows.length && !last) return '';
+    // One row is all of it: a full bar would say nothing.
+    const bar = (row: Row) => (rows.length > 1 ? `<div class="usage-bar"><span style="width:${row.percent}%"></span></div>` : '');
     const closing = last ? `<div class="usage-before-tasks">${escapeHtml(last)}</div>` : '';
-    return `<div class="spending-group"><div class="usage-reset">${escapeHtml(title)}</div>${rows
+    return `<div class="spending-group"><div class="usage-group-title">${escapeHtml(title)}</div>${rows
         .map(
             (row) => `
             <div class="spending-row">
                 <span class="spending-name" title="${escapeHtml(row.label)}">${escapeHtml(row.label)}${row.detail ? ` <span class="spending-detail">${escapeHtml(row.detail)}</span>` : ''}</span>
                 <span class="spending-cost">${escapeHtml(row.cost)}</span>
-                <div class="usage-bar"><span style="width:${row.percent}%"></span></div>
+                ${bar(row)}
             </div>`,
         )
         .join('')}${closing}</div>`;
@@ -42,11 +44,13 @@ function historyHtml(summary: Summary): string {
         <div class="usage-chart" id="usage-chart">${bars}</div>
         <div class="usage-chart-axis"><span>${escapeHtml(first)}</span><span>${escapeHtml(last)}</span></div>
         <div class="usage-history-columns">
-            <div>${rowsHtml('Costliest tasks', summary.tasks, summary.beforeTasks)}</div>
-            <div>${rowsHtml('By project', summary.projects)}${rowsHtml('By provider', summary.providers)}${rowsHtml('By model', summary.models)}${rowsHtml('Rated replies', summary.ratings)}</div>
+            <div>${rowsHtml('Costliest tasks', summary.tasks, summary.beforeTasks)}${rowsHtml('By project', summary.projects)}</div>
+            <div>${rowsHtml('By provider', summary.providers)}${rowsHtml('By model', summary.models)}${rowsHtml('Rated replies', summary.ratings)}</div>
         </div>
+        <div class="usage-history-foot">
         ${summary.saved ? `<div class="usage-saved" id="usage-history-saved" title="Files agents didn’t read because a code map lookup told them enough.">${escapeHtml(summary.saved)}</div>` : ''}
-        <div class="usage-note">Claude plans show API prices. Codex and Gemini don’t report spending.</div>`;
+        <div class="usage-note">Claude plans show API prices. Codex and Gemini don’t report spending.</div>
+        </div>`;
 }
 
 /** Counts the asks for the history, so only the newest answer shows. */
