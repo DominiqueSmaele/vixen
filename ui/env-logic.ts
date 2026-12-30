@@ -233,4 +233,20 @@ function envEditorNote(onDisk: string | null, changedWhileEditing: boolean): { t
     return null;
 }
 
-export { STACKS, stackOf, mailLines, serviceLines, kindOf, envEditorNote };
+type EnvPiece = { kind: 'key' | 'value' | 'comment'; text: string };
+
+/** The text of a .env in pieces to colour, which together are exactly that text. */
+function envPieces(text: string): EnvPiece[] {
+    if (!text) return [];
+    return text.split(/(?<=\n)/).flatMap((line): EnvPiece[] => {
+        if (/^\s*#/.test(line)) return [{ kind: 'comment', text: line }];
+        const key = /^\s*(?:export\s+)?[\w.-]+(?=\s*=)/.exec(line)?.[0];
+        if (key === undefined) return [{ kind: 'value', text: line }];
+        return [
+            { kind: 'key', text: key },
+            { kind: 'value', text: line.slice(key.length) },
+        ];
+    });
+}
+
+export { STACKS, stackOf, mailLines, serviceLines, kindOf, envEditorNote, envPieces };

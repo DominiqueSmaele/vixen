@@ -8024,18 +8024,80 @@ a.panel-row {
 }
 
 /* The project's .env: long lines scroll sideways rather than wrap, so each stays one variable. */
-.field textarea.env-editor {
-    min-height: 260px;
-    max-height: 60vh;
-    white-space: pre;
-    overflow-wrap: normal;
-    overflow-x: auto;
+.env-editor {
+    overflow: hidden;
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
 }
 
-.field-label.mono {
+.env-editor:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.env-editor-path {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
     color: var(--muted);
-    font-weight: 400;
-    overflow-wrap: anywhere;
+    font-size: calc(11.5px * var(--text-scale));
+}
+
+.env-editor-path svg {
+    flex-shrink: 0;
+    width: 14px;
+    height: 14px;
+}
+
+.env-editor-path span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* As tall as the file, between these. The text box scrolls, and its colours follow. */
+.env-editor-body {
+    position: relative;
+    min-height: 180px;
+    max-height: min(52vh, 460px);
+    overflow: hidden;
+}
+
+.env-editor-body > * {
+    margin: 0;
+    padding: 10px 12px;
+    border: 0;
+    font-family: var(--mono);
+    font-size: calc(12px * var(--code-scale));
+    letter-spacing: normal;
+    line-height: 1.65;
+    tab-size: 4;
+    white-space: pre;
+}
+
+.env-editor-body textarea {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: auto;
+    outline: none;
+    background: transparent;
+    color: transparent;
+    caret-color: var(--text);
+    resize: none;
+}
+
+.env-editor-body textarea::placeholder {
+    color: var(--faint);
+}
+
+.env-comment {
+    color: var(--muted);
 }
 
 .env-editor-note {

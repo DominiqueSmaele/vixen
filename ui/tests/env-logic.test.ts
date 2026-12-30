@@ -60,3 +60,12 @@ test('the .env editor warns before saving over a change made while editing, and 
     expect(env.envEditorNote('A=1\n', true)?.warning).toBe(true);
     expect(env.envEditorNote(null, true)?.text, 'removed while editing is a change too').toContain('changed while you edited it');
 });
+
+test('a .env is coloured by names, values and comments, without changing a character', () => {
+    const text = '# Mail\nMAIL_HOST=127.0.0.1 # local\nexport A="b=c"\n\nnot a line\n';
+    const pieces = env.envPieces(text);
+    expect(pieces.map((piece) => piece.text).join('')).toBe(text);
+    expect(pieces.filter((piece) => piece.kind === 'key').map((piece) => piece.text)).toEqual(['MAIL_HOST', 'export A']);
+    expect(pieces.filter((piece) => piece.kind === 'comment').map((piece) => piece.text)).toEqual(['# Mail\n']);
+    expect(env.envPieces('')).toEqual([]);
+});

@@ -4780,6 +4780,22 @@ test('the project’s .env is edited in Vixen and never saved over a change made
     await page.press('Enter');
     expect(await page.eval<boolean>(dialogOpen), 'Enter is a new line, not Save').toBe(true);
 
+    // What is seen is the coloured text under the box: it has to follow every letter and scroll.
+    await page.eval(
+        `(() => { const box = ${editor}; box.value = Array.from({ length: 80 }, (_, n) => 'KEY_' + n + '=' + 'x'.repeat(n * 2)).join('\\n'); box.setSelectionRange(box.value.length, box.value.length); })()`,
+    );
+    await page.type('END');
+    const seen = `(() => {
+        const [box, text] = [${editor}, document.querySelector('.env-editor-body pre')];
+        const at = new DOMMatrix(getComputedStyle(text).transform);
+        return {
+            same: text.textContent === box.value + ' ',
+            together: at.e === -box.scrollLeft && at.f === -box.scrollTop,
+            scrolled: box.scrollTop > 500 && box.scrollTop + box.clientHeight > box.scrollHeight - 40,
+        };
+    })()`;
+    await page.waitFor(`Object.values(${seen}).every(Boolean)`, 'the colours to follow what is typed at the end of a long file');
+
     await setDraft('APP_ENV=local\nAPP_KEY=base64:abc\nSTRIPE_KEY=sk_test_1\n');
     await page.clickText('#dialog-actions .button', 'Save');
     await page.waitFor(`document.querySelector('#dialog').hidden`, 'the editor to close');

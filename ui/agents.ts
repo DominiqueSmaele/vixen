@@ -22,7 +22,7 @@ import { closeFind, openFind, refreshFind } from './find.ts';
 import { branchOf, forgetBranch, isUnreadable, lookAtBranch, renderFinishBar } from './finish-bar.ts';
 import * as Finish from './finish-logic.ts';
 import * as Title from './title-logic.ts';
-import { envEditorNote } from './env-logic.ts';
+import { envEditorNote, envPieces } from './env-logic.ts';
 import { $, appendLog, call, closest, copyText, escapeHtml, invoke, listen, need, openLogDrawer, relativeTime, setView, showDialog, state, toast } from './app.ts';
 import { closePalette, openPalette } from './palette.ts';
 import { type Item, Palette } from './palette-logic.ts';
@@ -1570,18 +1570,35 @@ async function editProjectEnv(projectId: string | undefined, retry?: { draft: st
         body: `
             <div class="form-stack">
                 ${note ? `<p class="env-editor-note ${note.warning ? 'warning' : ''}">${escapeHtml(note.text)}</p>` : ''}
-                <label class="field">
-                    <span class="field-label mono">${escapeHtml(env.path)}</span>
-                    <textarea class="input mono env-editor" id="env-text" rows="18" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="APP_ENV=local">${escapeHtml(retry?.draft ?? env.text ?? '')}</textarea>
-                    <span class="field-help">New tasks get a copy; running tasks keep theirs.</span>
-                </label>
+                <div class="env-editor">
+                    <div class="env-editor-path mono">${agentIcons.file}<span title="${escapeHtml(env.path)}">${escapeHtml(env.path)}</span></div>
+                    <div class="env-editor-body"><pre aria-hidden="true"></pre>
+                    <textarea id="env-text" aria-label="${escapeHtml(env.path)}" wrap="off" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="APP_ENV=local">${escapeHtml(retry?.draft ?? env.text ?? '')}</textarea></div>
+                </div>
+                <span class="field-help">New tasks get a copy; running tasks keep theirs.</span>
             </div>`,
         actions: [
             { label: 'Cancel', value: null },
             { label: 'Save', value: 'save', className: 'button-primary' },
         ],
     });
-    $<HTMLTextAreaElement>('#env-text')?.focus();
+    const area = $<HTMLTextAreaElement>('#env-text');
+    const colours = $('.env-editor-body pre');
+    if (area && colours) {
+        // The coloured text lies under the text box, whose own letters are see-through. It also
+        // gives the box its height, and needs a last line to be as tall when the text ends in one.
+        const colour = () => {
+            colours.innerHTML = `${envPieces(area.value)
+                .map(({ kind, text }) => `<span class="env-${kind}">${escapeHtml(text)}</span>`)
+                .join('')} `;
+        };
+        area.addEventListener('input', colour);
+        area.addEventListener('scroll', () => {
+            colours.style.transform = `translate(${-area.scrollLeft}px, ${-area.scrollTop}px)`;
+        });
+        colour();
+        area.focus();
+    }
     const result = await dialog;
     if (!result) return;
     const text = $<HTMLTextAreaElement>('#env-text')?.value ?? '';
