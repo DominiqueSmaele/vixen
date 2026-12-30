@@ -7831,6 +7831,48 @@ test('the bar stays in every view and with the panel closed, and an old answer a
     expect(await page.eval(top)).toBe(place);
 });
 
+test('Stop says at once that the agent is stopping, and asks it only once', async () => {
+    const page = await open({ agents: [agent({ id: 'busy', status: 'working', running: true, base_commit: 'abc' })], transcripts: { busy: [] } });
+    await openTask(page, 'busy');
+    await page.eval(`window.vixenFake.hold('stop_agent')`);
+    await page.click('#status-line [data-action="stop"]');
+    await page.waitFor(`document.querySelector('#status-line').innerText.trim() === 'Stopping…'`, 'it to say so before Rust answers');
+    await page.press('.', { meta: true });
+    await page.press('.', { meta: true });
+    await page.eval(`window.vixenFake.release('stop_agent')`);
+    // Still at work while it finishes up.
+    await page.eval(`window.vixenFake.emit('agent-changed', ${JSON.stringify(agent({ id: 'busy', status: 'working', running: true, base_commit: 'abc', cost_usd: 1 }))})`);
+    expect(await page.text('#status-line')).toBe('Stopping…');
+    expect(await page.calls('stop_agent')).toEqual([{ id: 'busy' }]);
+
+    await page.eval(`window.vixenFake.emit('agent-changed', ${JSON.stringify(agent({ id: 'busy', status: 'idle', base_commit: 'abc' }))})`);
+    await page.waitFor(`document.querySelector('#status-line').innerText.trim() === ''`, 'the line to go once it stopped');
+    // The next turn is an ordinary one, and a stop that fails can be tried again.
+    await page.eval(`window.vixenFake.emit('agent-changed', ${JSON.stringify(agent({ id: 'busy', status: 'working', running: true, base_commit: 'abc' }))})`);
+    await page.waitFor(`document.querySelector('#status-line [data-action="stop"]')`, 'Stop for the next turn');
+    await page.eval(`window.vixenFake.refuse('stop_agent', 'The agent isn’t running.', 1)`);
+    await page.click('#status-line [data-action="stop"]');
+    await page.waitFor(`document.querySelector('.toast.error') && document.querySelector('#status-line [data-action="stop"]')`, 'why, and Stop again');
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+});
+
+test('Stop in a side question says at once that it is stopping', async () => {
+    const side = { id: 'aside', project_id: 'shop', side_of: 'x', looking: true, running: true };
+    const page = await open({
+        agents: [agent({ id: 'x', status: 'working', running: true, base_commit: 'abc' }), agent({ ...side, status: 'working' })],
+        transcripts: { x: [], aside: [] },
+    });
+    await openTask(page, 'x');
+    await page.click('[data-action="side"]');
+    await page.waitFor(`document.querySelector('[data-side="stop"]')`, 'the side question at work');
+    await page.click('[data-side="stop"]');
+    await page.waitFor(`document.querySelector('#side-status').innerText.trim() === 'Stopping…'`, 'it to say so');
+    expect(await page.calls('stop_agent')).toEqual([{ id: 'aside' }]);
+    expect(await page.text('#status-line'), 'the task itself goes on').not.toContain('Stopping');
+    await page.eval(`window.vixenFake.emit('agent-changed', ${JSON.stringify(agent({ ...side, running: false, status: 'idle' }))})`);
+    await page.waitFor(`!document.querySelector('#side-status').innerText.includes('Stopping')`, 'the line to go once it stopped');
+});
+
 test('Ask Agent to Merge shows its message first, and sends it as changed', async () => {
     const page = await open({ agents: [withPullRequest(prTask, { ...green, conflicts: true })], branches: { pr: branch({ merge_method: 'squash' }) }, transcripts: { pr: [] } });
     await openTask(page, 'pr');

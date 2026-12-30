@@ -66,6 +66,7 @@ import { sendHint, sendsMessage } from './sending.ts';
 import * as ProjectDefaults from './project-defaults-logic.ts';
 import { openSettingsSection, takeTemplates } from './settings.ts';
 import { limitLine } from './spending-limit-logic.ts';
+import { doneStopping, isStopping, stopAgent } from './stopping.ts';
 import { providerIcon } from './provider-icons.ts';
 import { clearTerminal, focusTerminal, mountTerminal } from './terminal.ts';
 import { openCodeGraph } from './graph.ts';
@@ -946,6 +947,7 @@ function statusLineHtml(agent: AgentView): string {
     }
     // Held back by the limit for all agents too, which no longer stops it.
     if (ownLimit && cancel && !elsewhere && !isBusy(agent)) return ownLimitHtml(agent, cancel);
+    if (isStopping(agent.id) && isBusy(agent)) return '<div class="status-line"><span class="spinner"></span> Stopping…</div>';
     switch (agent.status) {
         case 'preparing':
             return '<div class="status-line"><span class="spinner"></span> Setting up the worktree…</div>';
@@ -4279,7 +4281,7 @@ function handleAction(action: string, agent: AgentView | null): void {
             if (agent) toggleSide(agent);
             break;
         case 'stop':
-            if (agent) void call('stop_agent', { id: agent.id });
+            if (agent) void stopAgent(agent.id, renderStatusLine);
             break;
         case 'merge':
             void mergeAgent();
@@ -4990,6 +4992,7 @@ async function listenToAgents(): Promise<void> {
         renderStatusLine();
     });
     await listen<AgentView>('agent-changed', ({ payload }) => {
+        if (!isBusy(payload)) doneStopping(payload.id);
         if (sideChanged(payload)) {
             renderTaskList();
             // What it spends counts towards its task.
@@ -5285,7 +5288,7 @@ ContextMenu.register('.task-card[data-agent]', (card, event) => {
         { label: 'Copy Worktree Path', icon: agentIcons.copy, disabled: !agent.base_commit, run: () => copyText(agent.worktree) },
         ContextMenu.SEPARATOR,
         { label: 'Fork', icon: agentIcons.fork, hidden: agent.role === 'reviewer', disabled: !Agents.canFork(agent), run: () => forkAgent(agent, null).catch(() => {}) },
-        { label: 'Stop', icon: agentIcons.stopSquare, hidden: !busy, run: () => call('stop_agent', { id: agent.id }) },
+        { label: 'Stop', icon: agentIcons.stopSquare, hidden: !busy, disabled: isStopping(agent.id), run: () => stopAgent(agent.id, renderStatusLine) },
         {
             label: 'Review Changes',
             icon: agentIcons.review,

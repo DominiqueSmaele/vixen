@@ -12,6 +12,7 @@ import type { AgentView } from './rust/AgentView.ts';
 import type { Entry } from './rust/Entry.ts';
 import { sendHint, sendsMessage } from './sending.ts';
 import * as Side from './side-logic.ts';
+import { isStopping, stopAgent } from './stopping.ts';
 
 const sideState = {
     /** The side conversations; the task list doesn't have them. */
@@ -359,7 +360,11 @@ function drawStatus(task: AgentView, side: AgentView | null): void {
     const limit = limitLine(side ?? task, state.spending?.reached, limitReached);
     const stop = side ? '<button type="button" class="link-button" data-side="stop">Stop</button>' : '';
     let html = '';
-    switch (Side.sideStanding(side, sideState.asking.has(task.id), limitReached || !!limit)) {
+    const standing = Side.sideStanding(side, sideState.asking.has(task.id), limitReached || !!limit);
+    switch (side && isStopping(side.id) && (standing === 'working' || standing === 'asks') ? 'stopping' : standing) {
+        case 'stopping':
+            html = '<div class="status-line"><span class="spinner"></span> Stopping…</div>';
+            break;
         case 'working':
             html = `<div class="status-line"><span class="spinner"></span> Looking into it…${stop}</div>`;
             break;
@@ -408,7 +413,7 @@ export function initSide(): void {
             const allow = button.dataset.allow === 'true';
             void answerOnce(`${side.id}:${requestId}`, () => call('answer_permission', { id: side.id, requestId, allow }));
         }
-        if (button.dataset.side === 'stop') call('stop_agent', { id: side.id }).catch(() => {});
+        if (button.dataset.side === 'stop') void stopAgent(side.id, renderSide);
         if (button.dataset.side === 'continue') call('continue_agent', { id: side.id }).catch(() => {});
         if (button.dataset.side === 'keep') void keep(side);
         if (button.dataset.side === 'delete') void remove(side);
