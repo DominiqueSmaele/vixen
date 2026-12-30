@@ -4849,7 +4849,8 @@ body:has(#view-agents.active #agent-composer) .toasts {
     width: auto;
     min-width: 40px;
     max-width: 120px;
-    height: 100%;
+    /* Not 100%: WebKit then keeps the span as narrow as before the picture loaded. */
+    height: 56px;
     border: 1px solid var(--border);
     border-radius: 8px;
     background: var(--surface-2);

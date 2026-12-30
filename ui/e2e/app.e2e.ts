@@ -3210,6 +3210,19 @@ test('Enter pressed twice sends a message and its image once, and an image attac
     const page = await open();
     await openTask(page, 'ready');
     await pasteImage(page, '#agent-composer');
+    // Chrome gets this right with any height; WebKit only with one in pixels, so both are checked.
+    expect(
+        await page.eval<number>(`(() => {
+            const right = (selector) => document.querySelector('#agent-composer ' + selector).getBoundingClientRect().right;
+            return Math.round(right('.attachment-remove') - right('.composer-image img'));
+        })()`),
+        'the cross sits on the corner',
+    ).toBe(6);
+    expect(
+        await page.eval<boolean>(
+            `[...document.styleSheets].flatMap((sheet) => [...sheet.cssRules]).some((rule) => rule.selectorText === '.composer-image img' && rule.style.height === '56px')`,
+        ),
+    ).toBe(true);
     await page.click('#agent-input');
     await page.type('Link it from the footer too.');
     await page.eval(`window.vixenFake.hold('send_to_agent')`);
