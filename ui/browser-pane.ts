@@ -75,6 +75,7 @@ const icons = {
     size: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="12" height="14" rx="2"/><rect x="17" y="9" width="4" height="10" rx="1.5"/></svg>',
     pick: '<svg viewBox="0 0 24 24"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8l-5 4v-4H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM12 8v6M9 11h6"/></svg>',
     outside: '<svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/></svg>',
+    globe: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z"/></svg>',
     cross: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>',
 };
 
@@ -92,10 +93,11 @@ function hostHtml(): string {
             ${button('back', icons.back, 'Back')}
             ${button('forward', icons.forward, 'Forward')}
             ${button('reload', icons.reload, 'Reload (⌘R)')}
-            <input class="input browser-address" data-part="address" aria-label="Address" placeholder="Address or /path" spellcheck="false" autocomplete="off">
+            <label class="browser-field">${icons.globe}<input class="browser-address" data-part="address" aria-label="Address" placeholder="Address or /path" spellcheck="false" autocomplete="off"></label>
             ${button('size', icons.size, 'Page width')}
             ${button('pick', icons.pick, 'Comment on an element')}
             ${button('outside', icons.outside, 'Open in your browser')}
+            <span class="browser-divider"></span>
             <button type="button" class="icon-button" data-action="toggle-browser" ${shortcutTitle('Hide the browser', 'browser')}>${icons.cross}</button>
         </header>
         <div class="browser-stage" data-part="stage">
@@ -355,6 +357,10 @@ function drawPage(session: Session): void {
         const button = session.host.querySelector<HTMLButtonElement>(`[data-pane="${action}"]`);
         if (button) button.disabled = session.phase !== 'ready' || !view?.url;
     }
+    const size = session.host.querySelector<HTMLElement>('[data-pane="size"]');
+    size?.classList.toggle('active', session.width !== null);
+    if (size) size.title = `Page width: ${Pane.WIDTHS.find(({ width }) => width === session.width)?.label ?? ''}`;
+    page.classList.toggle('sized', session.width !== null);
     const pick = session.host.querySelector('[data-pane="pick"]');
     pick?.classList.toggle('active', session.picking);
     pick?.setAttribute('aria-pressed', String(session.picking));
@@ -560,7 +566,8 @@ function openSizes(session: Session, button: HTMLElement): void {
         box.left,
         box.bottom + 4,
         Pane.WIDTHS.map(({ label, width }) => ({
-            label: `${session.width === width ? '✓ ' : ''}${label}`,
+            label,
+            checked: session.width === width,
             run: () => {
                 session.width = width;
                 drawPage(session);

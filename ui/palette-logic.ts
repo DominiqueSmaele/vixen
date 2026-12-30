@@ -114,6 +114,33 @@ function speaker(who: string): string {
     return who;
 }
 
+/** A message's snippet without the marks its writer styled it with, which only get in the way on one line. */
+function plainSnippet(snippet: string): string {
+    return snippet.replaceAll(/\*\*|`/g, '');
+}
+
+/** What the keys at the foot of the palette do now; nothing to pick leaves only closing it. */
+function keyHints(mode: 'main' | 'add', item: Item | undefined, query: string): { key: string; does: string }[] {
+    const hints: { key: string; does: string }[] = [];
+    if (item) {
+        const kind = item.target.kind;
+        const does =
+            kind === 'run-action'
+                ? 'Run'
+                : kind === 'hold'
+                  ? 'Do it'
+                  : kind === 'create'
+                    ? 'Create'
+                    : kind === 'found' || (kind === 'folder' && item.target.repository)
+                      ? 'Add'
+                      : 'Open';
+        hints.push({ key: '↑↓', does: 'Move' }, { key: '↵', does });
+        if (kind === 'folder') hints.push({ key: '⇥', does: 'Complete' });
+    }
+    if (mode === 'add' && !query) hints.push({ key: '⌫', does: 'Back' });
+    return [...hints, { key: 'esc', does: 'Close' }];
+}
+
 /** Putting the open task on hold, snoozing it, or bringing it back; nothing while it's busy. */
 function holdItems(id: string, held: boolean, canHold: boolean, shortcut: string, now = new Date()): Item[] {
     const item = (key: string, label: string, hint: string, keys: string, until: Date | null | 'back'): Item => ({
@@ -203,7 +230,7 @@ function mainItems(
                 key: `entry:${hit.id}:${hit.entry}`,
                 group: 'In conversations',
                 label: title || 'Untitled task',
-                hint: `${speaker(hit.who)}: ${hit.snippet}`,
+                hint: `${speaker(hit.who)}: ${plainSnippet(hit.snippet)}`,
                 shortcut: '',
                 target: { kind: 'entry', id: hit.id, entry: hit.entry },
             },
@@ -249,7 +276,7 @@ function addItems(found: FoundProject[], query: string, folders: Folder[]): Item
             group: 'Folders',
             label: folder.name,
             hint: folder.repository ? 'git' : '',
-            shortcut: folder.repository ? '↵ Add' : '↵ Open',
+            shortcut: '',
             target: { kind: 'folder', path: folder.path, repository: folder.repository },
         }));
         // Only when no folder starts with the typed name, so it doesn't crowd the folders.
@@ -262,7 +289,7 @@ function addItems(found: FoundProject[], query: string, folders: Folder[]): Item
                           group: 'New project',
                           label: `Create “${prefix}”`,
                           hint: 'A new folder with git',
-                          shortcut: '↵ Create',
+                          shortcut: '',
                           target: { kind: 'create', path: query },
                       },
                   ]
@@ -286,4 +313,4 @@ function move(index: number, step: number, count: number): number {
     return (((index + step) % count) + count) % count;
 }
 
-export const Palette = { addItems, holdItems, isPath, mainItems, move, narrow, score, speaker, splitPath };
+export const Palette = { addItems, holdItems, isPath, keyHints, mainItems, move, narrow, score, speaker, splitPath };

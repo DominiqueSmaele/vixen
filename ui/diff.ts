@@ -71,7 +71,8 @@ export function diffTableHtml({ file, hidden }: Diff.ShownDiff, sideBySide: bool
     if (hidden && !file.hunks.length) return note('Only whitespace changed.');
     const rows = file.hunks.map((hunk) => {
         const lines = sideBySide ? Diff.sideBySide(hunk.lines).map((pair) => pairHtml(pair, extras)) : hunk.lines.map((line) => stackedHtml(line, extras));
-        return `<tr class="diff-hunk"><td colspan="${columns}">${escapeHtml(hunk.header)}</td></tr>${lines.join('')}`;
+        const label = Diff.hunkLabel(hunk.header);
+        return `${label === null ? '' : `<tr class="diff-hunk"><td colspan="${columns}">${escapeHtml(label)}</td></tr>`}${lines.join('')}`;
     });
     // Both sides get the same room, however long their lines are.
     const half = '<col class="diff-number-column"><col class="diff-sign-column"><col>';

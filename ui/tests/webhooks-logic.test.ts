@@ -93,8 +93,9 @@ test('a body starting with @ is copied as text, never as a file for curl to read
     expect(Logic.curlCommand(detail, 'http://127.0.0.1:8101')).toBe("curl -X 'POST' 'http://127.0.0.1:8101/webhooks/mollie' --data-raw '@/Users/me/.ssh/id_ed25519'");
 });
 
-test('gives Mollie’s webhook address on an app’s own address', () => {
-    expect(Logic.exampleUrl('https://x.trycloudflare.com/abc')).toBe('https://x.trycloudflare.com/abc/webhooks/mollie');
+test('what stands between backticks in help shows as code', () => {
+    expect(Logic.withCode('Install it with `brew install ngrok`.')).toBe('Install it with <code>brew install ngrok</code>.');
+    expect(Logic.withCode('A lone ` stays')).toBe('A lone ` stays');
 });
 
 test('a hostile method stays one quoted word in the curl command', () => {

@@ -34,8 +34,11 @@
                     </button>
                 </div>
                 <div class="continue-all" id="continue-all" hidden></div>
-                <div class="task-list" id="task-list"></div>
-                <div class="task-groups" id="task-groups"></div>
+                <div class="task-area">
+                    <div class="task-list" id="task-list"></div>
+                    <div class="task-groups" id="task-groups"></div>
+                </div>
+                <div class="task-projects" id="task-projects"></div>
 
                 <div class="update-notice" id="update-notice" hidden></div>
                 <div class="sidebar-footer">
@@ -151,10 +154,22 @@
                                     <button type="button" class="icon-button" id="webhooks-clear" title="Delete all webhooks">
                                         <svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3" /></svg>
                                     </button>
-                                    <button type="button" class="toggle" id="webhooks-switch" role="switch" aria-checked="false" title="Switch the tunnel on"><span></span></button>
                                 </div>
                             </header>
-                            <div class="webhooks-tunnel" id="webhooks-tunnel"></div>
+                            <div class="webhooks-bar">
+                                <div class="webhooks-tunnel" id="webhooks-tunnel"></div>
+                                <button type="button" class="icon-button" data-webhook-settings title="Tunnel settings">
+                                    <svg viewBox="0 0 24 24">
+                                        <path d="M4 7h9M17 7h3M4 17h3M11 17h9" />
+                                        <circle cx="15" cy="7" r="2" />
+                                        <circle cx="9" cy="17" r="2" />
+                                    </svg>
+                                </button>
+                                <button type="button" class="toggle" id="webhooks-switch" role="switch" aria-checked="false" aria-label="Tunnel" title="Switch the tunnel on">
+                                    <span></span>
+                                </button>
+                                <div class="webhooks-problem" id="webhooks-problem" hidden></div>
+                            </div>
                             <div class="search">
                                 <svg viewBox="0 0 24 24">
                                     <circle cx="11" cy="11" r="7" />
@@ -189,7 +204,7 @@
                         </div>
                     </header>
                     <div class="page-body">
-                        <div class="service-grid" id="service-grid"></div>
+                        <div class="service-groups" id="service-groups"></div>
                     </div>
                 </section>
 
@@ -245,8 +260,8 @@
                     <div class="drawer-subtitle" id="db-subtitle"></div>
                 </div>
                 <div class="toolbar">
-                    <button type="button" class="button" id="db-new">New Database</button>
-                    <button type="button" class="button" id="db-open-server" title="Open the server in TablePlus or another database app">Open</button>
+                    <button type="button" class="button" id="db-open-server" title="Open the server in TablePlus or another database app">Open in App</button>
+                    <button type="button" class="button button-primary" id="db-new">New Database</button>
                     <button type="button" class="icon-button" id="db-close" title="Close">
                         <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" /></svg>
                     </button>
@@ -265,7 +280,7 @@
                 </div>
                 <div class="toolbar">
                     <button type="button" class="button" id="browse-refresh">Refresh</button>
-                    <button type="button" class="button" id="browse-open" title="Open it in TablePlus or another database app">Open</button>
+                    <button type="button" class="button" id="browse-open" title="Open it in TablePlus or another database app">Open in App</button>
                     <button type="button" class="icon-button" id="browse-close" title="Close">
                         <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" /></svg>
                     </button>

@@ -5,7 +5,19 @@ const SEPARATOR = '-' as const;
 const CHECK = '<svg viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>';
 
 /** Something a menu offers. */
-export type MenuItem = { label: string; run: () => unknown; shortcut?: string; danger?: boolean; disabled?: boolean; hidden?: boolean; checked?: boolean };
+export type MenuItem = {
+    label: string;
+    run: () => unknown;
+    shortcut?: string;
+    danger?: boolean;
+    disabled?: boolean;
+    hidden?: boolean;
+    checked?: boolean;
+    /** Vixen's own SVG, before the label. */
+    icon?: string;
+    /** What it does, in a few words under the label. */
+    help?: string;
+};
 
 /** A few words of explanation, wrapped over as many lines as they need. */
 export type MenuNote = { label: string; note: true; hidden?: boolean };
@@ -53,6 +65,8 @@ let restoreFocus: HTMLElement | null = null;
 let clicking: Element | null = null;
 /** The button the open menu was opened from, if any. */
 let opener: Element | null = null;
+/** Whether the open menu marked its button as open, to take that away again. */
+let lit = false;
 /** A button whose press just closed its own menu: its click mustn't open the menu again. */
 let swallow: Element | null = null;
 
@@ -76,6 +90,8 @@ function close(): void {
     if (!menu) return;
     menu.remove();
     menu = null;
+    if (lit) opener?.removeAttribute('aria-expanded');
+    lit = false;
     opener = null;
     document.removeEventListener('keydown', onKey, true);
 }
@@ -103,15 +119,33 @@ function onKey(event: KeyboardEvent): void {
     event.stopPropagation();
 }
 
-/** Show a menu of items at a point in the window. */
-function open(x: number, y: number, items: MenuEntry[]): void {
+/** Show a menu of items over a button, or under it when there's no room above. */
+function openOver(button: Element, items: MenuEntry[]): void {
+    const box = button.getBoundingClientRect();
+    open(box.left, box.bottom + 4, items, box.top - 6);
+}
+
+/** Show a menu of items under a box, such as a split button, their right edges in line; at least as wide with `fill`. */
+function openUnder(box: DOMRect, items: MenuEntry[], fill = false): void {
+    open(box.left, box.bottom + 4, items);
+    if (!menu) return;
+    if (fill) menu.style.minWidth = `${box.width}px`;
+    menu.style.left = `${Math.max(6, box.right - menu.offsetWidth)}px`;
+    // With no room under it, over it, rather than on top of it.
+    const over = box.top - 4 - menu.offsetHeight;
+    if (box.bottom + menu.offsetHeight + 10 > window.innerHeight && over >= 6) menu.style.top = `${over}px`;
+}
+
+/** Show a menu of items at a point in the window; with `above`, ending there instead if it fits. */
+function open(x: number, y: number, items: MenuEntry[], above = 0): void {
     close();
     const list = tidy(items);
     if (!list.length) return;
 
     const shown = document.createElement('div');
     menu = shown;
-    menu.className = 'context-menu';
+    const icons = list.some((item) => item !== SEPARATOR && 'icon' in item && item.icon);
+    menu.className = `context-menu ${icons ? 'with-icons' : ''}`;
     menu.setAttribute('role', 'menu');
     menu.innerHTML = list
         .map((item, index) =>
@@ -119,8 +153,8 @@ function open(x: number, y: number, items: MenuEntry[]): void {
                 ? '<div class="context-separator" role="separator"></div>'
                 : 'note' in item
                   ? `<p class="context-note">${escapeHtml(item.label)}</p>`
-                  : `<button class="context-item ${item.danger ? 'danger' : ''}" role="${item.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}" ${item.checked === undefined ? '' : `aria-checked="${item.checked}"`} data-index="${index}" ${item.disabled ? 'disabled' : ''}>
-                       <span>${escapeHtml(item.label)}</span>${item.shortcut ? `<span class="context-shortcut">${escapeHtml(item.shortcut)}</span>` : ''}${item.checked ? `<span class="context-check">${CHECK}</span>` : ''}
+                  : `<button class="context-item ${item.danger ? 'danger' : ''} ${item.help ? 'with-help' : ''}" role="${item.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}" ${item.checked === undefined ? '' : `aria-checked="${item.checked}"`} data-index="${index}" ${item.disabled ? 'disabled' : ''}>
+                       ${item.icon ?? (icons ? '<span class="context-no-icon"></span>' : '')}<span class="context-label">${escapeHtml(item.label)}${item.help ? `<small>${escapeHtml(item.help)}</small>` : ''}</span>${item.shortcut ? `<span class="context-shortcut">${escapeHtml(item.shortcut)}</span>` : ''}${item.checked ? `<span class="context-check">${CHECK}</span>` : ''}
                    </button>`,
         )
         .join('');
@@ -138,10 +172,13 @@ function open(x: number, y: number, items: MenuEntry[]): void {
     menu.addEventListener('contextmenu', (event) => event.preventDefault());
     document.body.appendChild(menu);
     opener = clicking;
+    lit = opener?.getAttribute('aria-haspopup') === 'menu' && !opener.hasAttribute('aria-expanded');
+    if (lit) opener?.setAttribute('aria-expanded', 'true');
 
     const { left, top } = place(x, y, shown.offsetWidth, shown.offsetHeight, window.innerWidth, window.innerHeight);
     shown.style.left = `${left}px`;
-    shown.style.top = `${top}px`;
+    const over = above - shown.offsetHeight;
+    shown.style.top = `${above && over >= 6 ? over : top}px`;
     document.addEventListener('keydown', onKey, true);
 }
 
@@ -294,7 +331,14 @@ export function installContextMenu() {
     );
     window.addEventListener('blur', close);
     window.addEventListener('resize', close);
-    document.addEventListener('scroll', close, true);
+    document.addEventListener(
+        'scroll',
+        (event) => {
+            // A menu taller than the window scrolls itself; anything else that scrolls leaves it behind.
+            if (event.target !== menu) close();
+        },
+        true,
+    );
 }
 
-export const ContextMenu = { SEPARATOR, tidy, join, place, register, offerEverywhere, open, close, copyQuietly, linkAndSelectionItems };
+export const ContextMenu = { SEPARATOR, tidy, join, place, register, offerEverywhere, open, openOver, openUnder, close, copyQuietly, linkAndSelectionItems };

@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { hiddenLabel, sideBySide, sideBySideFits, withoutWhitespace } from '../diff-logic.ts';
+import { hiddenLabel, hunkLabel, sideBySide, sideBySideFits, withoutWhitespace } from '../diff-logic.ts';
 import type { FileDiff } from '../rust/FileDiff.ts';
 import type { Line } from '../rust/Line.ts';
 import { fileDiff } from './fixtures.ts';
@@ -96,4 +96,13 @@ test('says how many changes are hidden', () => {
 test('two sides need room, and more of it for larger code', () => {
     expect([sideBySideFits(700, 1), sideBySideFits(600, 1), sideBySideFits(0, 1)]).toEqual([true, false, false]);
     expect(sideBySideFits(700, 1.5)).toBe(false);
+});
+
+test('a hunk says which lines it shows and what they are in, and nothing where the file starts', () => {
+    expect(hunkLabel('@@ -149,2 +150,3 @@ function total(lines) {')).toBe('Lines 150–152 · function total(lines) {');
+    expect(hunkLabel('@@ -9 +9 @@')).toBe('Line 9');
+    expect(hunkLabel('@@ -1,2 +1,3 @@')).toBeNull();
+    expect(hunkLabel('@@ -0,0 +1,401 @@'), 'a new file').toBeNull();
+    expect(hunkLabel('@@ -20,3 +19,0 @@'), 'only removed lines').toBe('Lines 20–22');
+    expect(hunkLabel('@@ odd')).toBe('@@ odd');
 });

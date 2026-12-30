@@ -9,6 +9,7 @@ import type { TriggerInput } from './rust/TriggerInput.ts';
 import type { TriggerView } from './rust/TriggerView.ts';
 import type { When } from './rust/When.ts';
 import { projectChoices } from './schedules-logic.ts';
+import { numberFieldHtml } from './number-field.ts';
 import { selectMenuHtml } from './select-menu.ts';
 import { MAX_DAILY, WHENS, fieldsOf, switchKind, triggerProblem, triggerSummary } from './triggers-logic.ts';
 
@@ -53,46 +54,50 @@ export async function editTrigger(input: TriggerInput, projects: Project[]): Pro
         title: input.id ? 'Edit trigger' : 'New trigger',
         body: `
             <div class="form-stack">
-                <label class="field">
-                    <span class="field-label">Name</span>
-                    <input class="input" id="trg-name" value="${escapeHtml(input.name)}" placeholder="Fix reported bugs">
-                </label>
                 <div class="field-row">
-                    <div class="field">
-                        <span class="field-label">When</span>
-                        ${selectMenuHtml({ id: 'trg-when', name: 'When', value: input.when, options: WHENS })}
-                    </div>
+                    <label class="field">
+                        <span class="field-label">Name</span>
+                        <input class="input" id="trg-name" value="${escapeHtml(input.name)}" placeholder="Fix reported bugs">
+                    </label>
                     <div class="field">
                         <span class="field-label">Project</span>
                         ${selectMenuHtml({ id: 'trg-project', name: 'Project', value: input.project_id, options: projectChoices(input.project_id, projects) })}
                     </div>
                 </div>
-                <label class="field" id="trg-label-field" ${shown.label ? '' : 'hidden'}>
-                    <span class="field-label">Label</span>
-                    <input class="input" id="trg-label" value="${escapeHtml(input.label)}" placeholder="agent" autocapitalize="off" autocorrect="off" spellcheck="false">
-                </label>
-                <label class="field" id="trg-sentry-field" ${shown.sentry ? '' : 'hidden'}>
-                    <span class="field-label">Sentry project</span>
-                    <input class="input" id="trg-sentry" value="${escapeHtml(input.sentry_project)}" placeholder="organization/project" autocapitalize="off" autocorrect="off" spellcheck="false">
-                </label>
+                <div class="field-row">
+                    <div class="field">
+                        <span class="field-label">When</span>
+                        ${selectMenuHtml({ id: 'trg-when', name: 'When', value: input.when, options: WHENS })}
+                    </div>
+                    <label class="field" id="trg-label-field" ${shown.label ? '' : 'hidden'}>
+                        <span class="field-label">Label</span>
+                        <input class="input" id="trg-label" value="${escapeHtml(input.label)}" placeholder="agent" autocapitalize="off" autocorrect="off" spellcheck="false">
+                    </label>
+                    <label class="field" id="trg-sentry-field" ${shown.sentry ? '' : 'hidden'}>
+                        <span class="field-label">Sentry project</span>
+                        <input class="input" id="trg-sentry" value="${escapeHtml(input.sentry_project)}" placeholder="organization/project" autocapitalize="off" autocorrect="off" spellcheck="false">
+                    </label>
+                </div>
                 <label class="field">
                     <span class="field-label">Prompt</span>
                     <textarea class="input" id="trg-prompt" rows="3">${escapeHtml(input.prompt)}</textarea>
                 </label>
-                <label class="field">
-                    <span class="field-label">Tasks a day at most</span>
-                    <input class="input" id="trg-limit" type="number" min="1" max="${MAX_DAILY}" value="${input.daily_limit}">
-                </label>
-                <label class="field-check">
-                    <input type="checkbox" id="trg-plan" ${input.plan_first ? 'checked' : ''}>
-                    <span><span class="field-label">Plan first</span>
+                <div class="form-card">
+                <div class="field-inline">
+                    <span class="field-text"><span class="field-label">Tasks a day at most</span></span>
+                    ${numberFieldHtml({ id: 'trg-limit', name: 'Tasks a day at most', value: input.daily_limit, min: 1, max: MAX_DAILY })}
+                </div>
+                <label class="field-inline">
+                    <span class="field-text"><span class="field-label">Plan first</span>
                     <span class="field-help">Changes nothing until you approve the plan.</span></span>
+                    <input type="checkbox" role="switch" id="trg-plan" ${input.plan_first ? 'checked' : ''}>
                 </label>
-                <label class="field-check" id="trg-outsiders-field" ${shown.outsiders ? '' : 'hidden'}>
-                    <input type="checkbox" id="trg-outsiders" ${input.outsiders ? 'checked' : ''}>
-                    <span><span class="field-label">Also from people outside the project</span>
+                <label class="field-inline" id="trg-outsiders-field" ${shown.outsiders ? '' : 'hidden'}>
+                    <span class="field-text"><span class="field-label">Also from people outside the project</span>
                     <span class="field-help">Anyone’s text then reaches your agent.</span></span>
+                    <input type="checkbox" role="switch" id="trg-outsiders" ${input.outsiders ? 'checked' : ''}>
                 </label>
+                </div>
                 <span class="field-help">What’s there already starts nothing. Vixen looks every two minutes.</span>
             </div>`,
         actions: [

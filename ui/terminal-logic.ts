@@ -49,13 +49,17 @@ const lightPalette = {
 function terminalTheme(dark: boolean, read: (variable: string) => string): ITheme {
     const fallback = dark ? { surface: '#141417', text: '#f3f3f6', accent: '#7c6cff' } : { surface: '#ffffff', text: '#1c1c22', accent: '#5b47e0' };
     const background = read('--surface') || fallback.surface;
+    const accent = read('--accent') || fallback.accent;
     return {
         ...(dark ? darkPalette : lightPalette),
         background,
         foreground: read('--text') || fallback.text,
-        cursor: read('--accent') || fallback.accent,
+        cursor: accent,
         cursorAccent: background,
         selectionBackground: dark ? 'rgba(124, 108, 255, 0.35)' : 'rgba(91, 71, 224, 0.2)',
+        scrollbarSliderBackground: dark ? 'rgba(124, 108, 255, 0.5)' : 'rgba(91, 71, 224, 0.5)',
+        scrollbarSliderHoverBackground: accent,
+        scrollbarSliderActiveBackground: accent,
     };
 }
 

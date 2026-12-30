@@ -5,13 +5,14 @@
  */
 
 import * as Agents from './agents-logic.ts';
-import { agentIcons, agentState, answerOnce, autosize, elementFrom, loadTranscript, markdownOf, openAgent, selectAgent } from './agents.ts';
+import { agentIcons, agentState, answerOnce, autosize, elementFrom, loadTranscript, markdownOf, openAgent, selectAgent, toolInputHtml } from './agents.ts';
 import { $, call, closest, escapeHtml, need, pageCovered, showDialog, state, toast } from './app.ts';
 import { limitLine } from './spending-limit-logic.ts';
 import type { AgentView } from './rust/AgentView.ts';
 import type { Entry } from './rust/Entry.ts';
 import { sendHint, sendsMessage } from './sending.ts';
 import * as Side from './side-logic.ts';
+import { isStopping, stopAgent } from './stopping.ts';
 
 const sideState = {
     /** The side conversations; the task list doesn't have them. */
@@ -274,6 +275,7 @@ function drawHead(side: AgentView | null): void {
     const head = $('#side-head');
     const leaving = side && sideState.leaving.has(side.id) ? 'disabled' : '';
     const html = `
+        <span class="side-chat-icon" aria-hidden="true">${agentIcons.chat}</span>
         <span class="side-chat-title">Side question</span>
         ${side && side.cost_usd > 0 ? `<span class="side-chat-cost" title="Counts towards the task’s cost">${escapeHtml(Agents.formatCost(side.cost_usd))}</span>` : ''}
         ${
@@ -296,7 +298,7 @@ function drawConversation(task: AgentView, side: AgentView | null): void {
     const asking = sideState.asking.get(task.id);
     // The first question shows at once; later ones come with the conversation itself.
     if (!side && asking) blocks.push(userHtml(asking));
-    if (!side && !asking) blocks.push('<p class="side-chat-empty">It knows this task so far, only reads, and never interrupts it.</p>');
+    if (!side && !asking) blocks.push('<p class="side-chat-empty">It knows this task, but never interrupts or changes it.</p>');
     const atEnd = body.scrollHeight - body.scrollTop - body.clientHeight < 24;
     const isNew = shown.blocks.length === 0;
     blocks.forEach((html, position) => {
@@ -320,7 +322,7 @@ function entryHtml(entry: Entry | undefined): string {
         case 'assistant':
             return entry.text.trim() ? `<div class="markdown">${markdownOf(entry)}</div>` : '';
         case 'tool':
-            return `<div class="side-chat-tool ${entry.is_error ? 'error' : ''}" title="${escapeHtml(entry.summary)}">${escapeHtml(Agents.toolLabel(entry.name))} <code>${escapeHtml(entry.summary)}</code></div>`;
+            return `<div class="side-chat-tool ${entry.is_error ? 'error' : ''}" title="${escapeHtml(entry.summary)}">${agentIcons.tools[entry.name] ?? agentIcons.tools.default}<span>${escapeHtml(Agents.toolLabel(entry.name))}</span> <code>${escapeHtml(entry.summary)}</code></div>`;
         case 'permission':
             return permissionHtml(entry);
         case 'notice':
@@ -340,7 +342,7 @@ function permissionHtml(entry: Extract<Entry, { kind: 'permission' }>): string {
                 <span>Allow <strong>${escapeHtml(entry.tool_name)}</strong>?</span>
                 ${decided ? `<span class="permission-decision ${entry.decision ? 'allowed' : 'denied'}">${entry.decision ? 'Allowed' : 'Denied'}</span>` : ''}
             </div>
-            <pre class="tool-input">${escapeHtml(Agents.describeInput(entry.input))}</pre>
+            ${toolInputHtml(Agents.toolInput(entry.input))}
             ${
                 decided
                     ? ''
@@ -358,7 +360,11 @@ function drawStatus(task: AgentView, side: AgentView | null): void {
     const limit = limitLine(side ?? task, state.spending?.reached, limitReached);
     const stop = side ? '<button type="button" class="link-button" data-side="stop">Stop</button>' : '';
     let html = '';
-    switch (Side.sideStanding(side, sideState.asking.has(task.id), limitReached || !!limit)) {
+    const standing = Side.sideStanding(side, sideState.asking.has(task.id), limitReached || !!limit);
+    switch (side && isStopping(side.id) && (standing === 'working' || standing === 'asks') ? 'stopping' : standing) {
+        case 'stopping':
+            html = '<div class="status-line"><span class="spinner"></span> Stopping…</div>';
+            break;
         case 'working':
             html = `<div class="status-line"><span class="spinner"></span> Looking into it…${stop}</div>`;
             break;
@@ -407,7 +413,7 @@ export function initSide(): void {
             const allow = button.dataset.allow === 'true';
             void answerOnce(`${side.id}:${requestId}`, () => call('answer_permission', { id: side.id, requestId, allow }));
         }
-        if (button.dataset.side === 'stop') call('stop_agent', { id: side.id }).catch(() => {});
+        if (button.dataset.side === 'stop') void stopAgent(side.id, renderSide);
         if (button.dataset.side === 'continue') call('continue_agent', { id: side.id }).catch(() => {});
         if (button.dataset.side === 'keep') void keep(side);
         if (button.dataset.side === 'delete') void remove(side);

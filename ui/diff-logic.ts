@@ -116,5 +116,20 @@ function sideBySideFits(width: number, codeScale: number): boolean {
     return width >= 2 * (GUTTER_WIDTH + MIN_COLUMNS * COLUMN_WIDTH * codeScale);
 }
 
-export { hiddenLabel, sideBySide, sideBySideFits, withoutWhitespace };
+/**
+ * What the row over a hunk says: the lines it shows, and what they're in when git knows. Null when
+ * the file simply starts there, and the header itself when it isn't one of git's.
+ */
+function hunkLabel(header: string): string | null {
+    const parts = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)$/.exec(header);
+    if (!parts) return header;
+    const [, old, oldCount = '1', now, nowCount = '1', within] = parts;
+    // Only removed lines are left of a deleted file: they have the old numbers.
+    const [first, count] = nowCount === '0' ? [Number(old), Number(oldCount)] : [Number(now), Number(nowCount)];
+    if (first <= 1) return null;
+    const range = count > 1 ? `Lines ${first}–${first + count - 1}` : `Line ${first}`;
+    return within ? `${range} · ${within.trim()}` : range;
+}
+
+export { hiddenLabel, hunkLabel, sideBySide, sideBySideFits, withoutWhitespace };
 export type { Pair, ShownDiff };

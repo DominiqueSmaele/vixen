@@ -341,10 +341,19 @@ function webhookStatus(): WebhookStatus {
     };
 }
 
+/** What each service is, as src-tauri/src/services.rs says it. */
+const descriptions: Record<string, string> = {
+    mysql: 'Relational database · user root, no password',
+    postgres: 'Relational database · user root, no password',
+    redis: 'Cache, sessions and queues',
+    mongodb: 'Document database · no password',
+    s3: 'File storage that works like Amazon S3',
+};
+
 function service(fields: Partial<ServiceView> & Pick<ServiceView, 'id' | 'name' | 'port'>): ServiceView {
     return {
         kind: fields.id,
-        description: 'A database server.',
+        description: descriptions[fields.id] ?? '',
         formula: fields.id,
         install: fields.id,
         autostart: false,
@@ -364,6 +373,34 @@ const services: ServiceView[] = [
     service({ id: 'mysql', name: 'MySQL', port: 3306, status: { state: 'running' }, can_create_database: true }),
     service({ id: 'redis', name: 'Redis', port: 6379, installed: false, version: null, status: { state: 'not_installed' } }),
 ];
+
+/** The scenario's services as they stand, once something asked for them. */
+let runningServices: ServiceView[] | null = null;
+
+function servicesNow(): ServiceView[] {
+    if (runningServices) return runningServices;
+    const running = { status: { state: 'running' } } as const;
+    if (scenario.storage) runningServices = [...services, service({ id: 's3', name: 'S3 Storage', port: 7070, key: 's3cret', ...running })];
+    else if (scenario.browsable) {
+        runningServices = [
+            services[0],
+            service({ id: 'redis', name: 'Redis', port: 6379, version: '8.0.2', ...running }),
+            service({ id: 'mongodb', name: 'MongoDB', port: 27017, version: '8.0.4', ...running }),
+        ];
+    } else if (scenario.databases) runningServices = [...services, service({ id: 'postgres', name: 'PostgreSQL', port: 5432, can_create_database: true, ...running })];
+    else runningServices = services;
+    return runningServices;
+}
+
+/** Change a service and tell the page, as Rust does. */
+function changeService(id: string, change: Partial<ServiceView>): null {
+    const found = servicesNow().find((candidate) => candidate.id === id);
+    if (!found) throw 'That service no longer exists.';
+    const changed = { ...found, ...change };
+    runningServices = servicesNow().map((candidate) => (candidate.id === id ? changed : candidate));
+    emit('service-changed', changed);
+    return null;
+}
 
 /** What the Browse drawer finds in Redis: database 3 is a task's, database 0 the project's own. */
 const redisData: Record<number, { name: string; kind: string; ttl: number; value: { text: string | null; rows: string[][]; length: number } }[]> = {
@@ -680,6 +717,20 @@ function drawPage(width: number, height: number): void {
     changePage({ width, height, frame: pane.view.frame + 1 });
 }
 
+/**
+ * Open an address in a new tab when a person tries the sample data in a browser; tests only see
+ * that it was asked. Nothing runs at the sample app's address, so its picture opens instead.
+ */
+function openOutside(url: string): void {
+    if (page.vixenScenario) return;
+    if (!url.startsWith('http://127.0.0.1:8001')) {
+        window.open(url, '_blank', 'noopener');
+        return;
+    }
+    const picture = Uint8Array.from(atob(pane.image), (letter) => letter.codePointAt(0) ?? 0);
+    window.open(URL.createObjectURL(new Blob([picture], { type: 'image/jpeg' })), '_blank');
+}
+
 const payButton: PickedElement = {
     label: 'button.pay',
     selector: 'form > button.pay',
@@ -712,7 +763,6 @@ const quiet = new Set([
     'set_agent_effort',
     'set_agent_model',
     'play_sound',
-    'open_url',
     'stop_agent',
     'send_to_agent',
     'discard_attachment',
@@ -723,7 +773,9 @@ const quiet = new Set([
     'go_on_over_limit',
     'sign_in_to_claude_account',
     'take_snapshot',
-    'set_service_port',
+    'open_data_folder',
+    'open_database',
+    'clear_service_logs',
     'save_relay',
     'mark_all_read',
     'delete_mail',
@@ -968,16 +1020,17 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
         case 'create_database':
             return `Bucket “${String(args.name)}” is ready.`;
         case 'list_services':
-            if (scenario.storage) return [...services, service({ id: 's3', name: 'S3 Storage', port: 7070, status: { state: 'running' }, key: 's3cret' })];
-            return scenario.browsable
-                ? [
-                      services[0],
-                      service({ id: 'redis', name: 'Redis', port: 6379, version: '8.0.2', status: { state: 'running' } }),
-                      service({ id: 'mongodb', name: 'MongoDB', port: 27017, version: '8.0.4', status: { state: 'running' } }),
-                  ]
-                : scenario.databases
-                  ? [...services, service({ id: 'postgres', name: 'PostgreSQL', port: 5432, status: { state: 'running' }, can_create_database: true })]
-                  : services;
+            return servicesNow();
+        case 'start_service':
+            return changeService(id, { status: { state: 'running' } });
+        case 'stop_service':
+            return changeService(id, { status: { state: 'stopped' } });
+        case 'install_service':
+            return changeService(id, { installed: true, version: '8.0.2', status: { state: 'stopped' } });
+        case 'set_service_port':
+            return changeService(id, { port: Number(args.port) });
+        case 'set_service_autostart':
+            return changeService(id, { autostart: args.autostart === true });
         case 'redis_databases':
             return Array.from({ length: 16 }, (_, index) => ({ index, keys: redisData[index]?.length ?? 0 }));
         case 'redis_keys': {
@@ -1320,6 +1373,9 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
         case 'install_browser':
             scenario.noBrowser = false;
             return browserStatus();
+        case 'open_url':
+            openOutside(String(args.url));
+            return null;
         case 'open_browser_pane':
             changePage({ url: `http://127.0.0.1:8001${typeof args.url === 'string' ? args.url : '/'}` });
             drawPage(Number(args.width), Number(args.height));
@@ -1548,13 +1604,4 @@ if (!page.__TAURI__) {
             held.delete(command);
         },
     };
-    if (!page.vixenScenario) showPreviewNotice();
-}
-
-/** Opened in a browser, not by a test: say the data is made up, and where the real app is. */
-function showPreviewNotice(): void {
-    const notice = document.createElement('div');
-    notice.className = 'preview-notice';
-    notice.textContent = 'Sample data: Vixen’s backend only runs in the app. Try it for real with cargo tauri dev.';
-    document.body.append(notice);
 }

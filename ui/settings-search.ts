@@ -34,7 +34,7 @@ const MOST_IN_PALETTE = 4;
 /** What Settings draws for a setting. Storage's rows for tasks are no settings. */
 const ROWS = '.settings-row:not(.storage-row), .provider-head, .settings-section-head';
 /** What can be picked, pressed or filled in, in a row. Save, Remove and the like say nothing about which setting it is. */
-const CHOICES = '.segmented button, [role="option"], .stack-chip, label, .button:not([type="submit"], .button-ghost)';
+const CHOICES = '.segmented button, [role="option"], label, .button:not([type="submit"], .button-ghost)';
 /** What a row shows of the user's own: paths, keys, addresses and prompts. */
 const VALUES = '.mono, [data-unsearched]';
 
@@ -101,7 +101,7 @@ function searchFieldHtml(): string {
         <div class="settings-search" role="search">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
             <input type="search" id="settings-search" role="combobox" aria-label="Search settings" aria-autocomplete="list" aria-expanded="false" aria-controls="settings-results"
-                placeholder="Search" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" ${shortcutTitle('Search settings', 'find-task')}>
+                placeholder="Search settings" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" ${shortcutTitle('Search settings', 'find-task')}>
         </div>`;
 }
 

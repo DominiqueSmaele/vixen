@@ -87,6 +87,28 @@ test('in a wide window the new task’s controls fit on one row', async () => {
     expect(Math.max(...tops) - Math.min(...tops), 'all on one row').toBeLessThan(12);
 });
 
+test('the button that starts a new task is grey until there is a message, and the project sits in a tray under the box', async () => {
+    const page = await open();
+    const colour = () => page.eval<string>(`getComputedStyle(document.querySelector('#new-agent-composer .send-button')).backgroundColor`);
+    const waiting = await colour();
+    await page.click('#new-agent-input');
+    await page.type('Fix the footer');
+    const ready = await colour();
+    expect(ready).not.toBe(waiting);
+    await page.eval(`(() => { const box = document.querySelector('#new-agent-input'); box.value = ''; box.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    expect(await colour(), 'emptied').toBe(waiting);
+    await giveFiles(page, '#new-agent-composer', 'drop', [['slow.log', 10]]);
+    await page.waitFor(`document.querySelector('#new-agent-composer .file-chip')`, 'the file');
+    expect(await colour(), 'a file alone starts nothing').toBe(waiting);
+    await page.click('#new-agent-composer .send-button');
+    expect(await page.calls('create_agent')).toEqual([]);
+
+    const [box, tray] = await Promise.all([page.box('#new-agent-composer'), page.box('.composer-under')]);
+    expect([tray.x, tray.width]).toEqual([box.x, box.width]);
+    expect(tray.y, 'no gap between them').toBeLessThan(box.y + box.height);
+    for (const control of ['[data-agent-project-menu]', '.access-button']) expect(await page.onTop(control), control).toBe(true);
+});
+
 const fiftyProjects = Array.from({ length: 49 }, (_, index) => {
     const name = `project-${String(index + 1).padStart(2, '0')}`;
     return project({ id: name, name, path: `/Users/me/code/${name}` });
@@ -177,7 +199,7 @@ test('the project menu offers local branches and each remote’s, under their ow
     const rows = await page.eval<string[]>(
         `[...document.querySelectorAll('#project-menu-list :is(.dropdown-group, [data-agent-base])')].map((row) => row.dataset.agentBase ?? '# ' + row.textContent.trim())`,
     );
-    expect(rows).toEqual(['# Projects', '# Local', 'main', 'develop', '# origin', 'origin/release-2', 'origin/main', '# upstream', 'upstream/main']);
+    expect(rows).toEqual(['# Projects', '# Local branches', 'main', 'develop', '# origin', 'origin/release-2', 'origin/main', '# upstream', 'upstream/main']);
     const selected = await page.eval<string[]>(`[...document.querySelectorAll('#project-menu-list [data-agent-base][aria-selected="true"]')].map((row) => row.dataset.agentBase)`);
     expect(selected, 'what is pushed is the default, not the local main').toEqual(['origin/main']);
     await page.click('[data-agent-base="origin/release-2"]');
@@ -340,6 +362,7 @@ test('an action is added in the project’s settings with a shortcut, and keys V
     await openTask(page, 'ready');
     expect(await page.visible('[data-run-action]'), 'none yet').toBe(false);
     await page.click('.side-panel [data-action="project-settings"]');
+    await page.click('[data-ps-section="actions"]');
     await page.click('[data-action-add]');
     await page.type('Run migrations');
     await page.click('[data-action-field="command"]');
@@ -368,10 +391,40 @@ test('an action is added in the project’s settings with a shortcut, and keys V
     expect(await page.visible('.terminal-panel .terminal-screen')).toBe(false);
 });
 
+test('a project’s settings show one section at a time, each in full, and keep what was typed in the others', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await openTask(page, 'ready');
+    await page.click('.side-panel [data-action="project-settings"]');
+    const sections = await page.eval<string[]>(`[...document.querySelectorAll('[data-ps-section]')].map((button) => button.dataset.psSection)`);
+    expect(sections).toEqual(['agents', 'permissions', 'worktrees', 'app', 'git', 'actions']);
+    await page.waitFor(`document.querySelector('.dialog').getAnimations().length === 0`, 'the dialog to finish opening');
+    const before = await page.box('.dialog');
+    for (const section of sections) {
+        await page.click(`[data-ps-section="${section}"]`);
+        expect(await page.eval<string[]>(`[...document.querySelectorAll('.project-settings section')].filter((part) => part.offsetParent).map((part) => part.id)`)).toEqual([
+            `ps-section-${section}`,
+        ]);
+        expect(await page.clipped('#dialog'), section).toEqual([]);
+        expect(await page.eval<boolean>(`(({ scrollWidth, clientWidth }) => scrollWidth > clientWidth)(document.querySelector('.project-settings-panels'))`), section).toBe(false);
+        expect(await page.box('.dialog'), 'the dialog keeps its size').toEqual(before);
+    }
+    await page.click('[data-ps-section="app"]');
+    await page.click('#ps-dev');
+    await page.type('make serve');
+    await page.click('[data-ps-section="worktrees"]');
+    await page.clickText('#dialog-actions button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('save_project_settings').length === 1`, 'the settings to be saved');
+    expect((await page.calls('save_project_settings'))[0]).toMatchObject({ settings: { dev_command: 'make serve' } });
+
+    await page.click('.side-panel [data-action="project-settings"]');
+    await page.waitFor(`document.querySelector('#ps-section-worktrees')?.offsetParent`, 'the section shown last');
+});
+
 test('settings that can’t be saved open again with the action as typed', async () => {
     const page = await open({ ...withActions(migrate) });
     await openTask(page, 'ready');
     await page.click('.side-panel [data-action="project-settings"]');
+    await page.click('[data-ps-section="actions"]');
     await page.click('[data-action-add]');
     await page.type('Seed');
     await page.eval(`window.vixenFake.refuse('save_project_settings', '“Seed” needs a command to run.', 1)`);
@@ -379,6 +432,7 @@ test('settings that can’t be saved open again with the action as typed', async
     await page.waitFor(`document.querySelector('.toast.error')`, 'why it couldn’t be saved');
     await page.eval(`document.querySelector('.toast.error').remove()`);
     await page.waitFor(`document.querySelectorAll('[data-action-row]').length === 2`, 'the settings to open again');
+    expect(await page.visible('[data-action-add]'), 'in the section they were in').toBe(true);
     expect(await page.eval<string>(`document.querySelectorAll('[data-action-field="name"]')[1].value`)).toBe('Seed');
 });
 
@@ -439,6 +493,7 @@ test('an action removed from the settings while it runs can still be stopped', a
     await page.waitFor(`document.querySelector('#log-output').innerText.includes('running make migrate')`, 'it to run');
     await page.press('Escape');
     await page.click('.side-panel [data-action="project-settings"]');
+    await page.click('[data-ps-section="actions"]');
     await page.click('[data-action-remove]');
     await page.clickText('#dialog-actions button', 'Save');
     await page.waitFor(`window.vixenFake.callsOf('save_project_settings').length === 1 && document.querySelector('#dialog').hidden`, 'it to be removed');
@@ -562,7 +617,7 @@ test('an open agent’s bar holds only attaching files, the side question, the c
     await page.waitFor(`document.querySelector('#agent-composer .mode-chip')?.innerText.includes('Ask first')`, 'the mode chip');
     expect((await page.calls('set_agent_permission_mode'))[0]).toMatchObject({ id: 'ready', permissionMode: 'default' });
     await page.click('#agent-composer .mode-chip');
-    await page.waitFor(`document.querySelector('#model-slot .dropdown-menu [data-agent-permission="default"].selected')`, 'the chip to open the model menu on its mode');
+    await page.waitFor(`document.querySelector('#permission-slot .access-menu [data-agent-permission="default"].selected')`, 'the chip to open its own menu on its mode');
     expect(await page.clipped('#agent-composer')).toEqual([]);
 });
 
@@ -575,7 +630,7 @@ test('the context meter fills as the chat grows, keeps what is being typed, and 
     await page.eval(`document.querySelector('#agent-input').value = 'Half a thought'`);
 
     await page.emit('agent-changed', { ...chat, context: { used: 135_000, limit: 150_000 } });
-    await page.waitFor(`document.querySelector('.context-picker.high')?.innerText.includes('Context 90%')`, 'a nearly full meter');
+    await page.waitFor(`document.querySelector('.context-picker.high')?.innerText.includes('90%')`, 'a nearly full meter');
     expect(await page.eval<string>(`document.querySelector('#agent-input').value`)).toBe('Half a thought');
     expect(await page.clipped('#agent-composer')).toEqual([]);
 
@@ -604,6 +659,7 @@ test('clicking the context meter says what it is and summarizes the chat, keepin
     await openTask(page, 'chat');
     await page.click('[data-context-menu]');
     expect(await page.text('.context-menu-panel')).toContain('272k of 400k tokens');
+    expect(await page.visible('.context-menu-panel p'), 'only the numbers and what can be done').toBe(false);
     expect(await page.onTop('[data-summarize]'), 'the panel isn’t cut off').toBe(true);
     const inside = `(() => { const panel = document.querySelector('.context-menu-panel').getBoundingClientRect(); return panel.left >= document.querySelector('#task-pane').getBoundingClientRect().right && panel.right <= innerWidth; })()`;
     expect(await page.eval<boolean>(inside), 'nor over the task list').toBe(true);
@@ -614,6 +670,7 @@ test('clicking the context meter says what it is and summarizes the chat, keepin
     await page.click('[data-context-menu]');
     await page.emit('agent-changed', { ...chat, status: 'working', running: true });
     await page.waitFor(`document.querySelector('[data-summarize]')?.disabled`, 'no summarizing during a turn');
+    expect(await page.text('[data-summarize]'), 'it says what it waits for').toContain('Possible once the agent’s turn ends.');
     await page.emit('agent-changed', chat);
     await page.waitFor(`document.querySelector('[data-summarize]')?.disabled === false`, 'the turn to end');
     await page.eval(`document.querySelector('#agent-input').value = 'Half a thought'`);
@@ -802,14 +859,53 @@ test('the model and project menus stay inside a short window', async () => {
         );
     await page.click('#model-slot [data-agent-model-menu]');
     expect(await inWindow('#model-slot .dropdown-menu'), 'the whole model menu shows').toBe(true);
-    expect(await inWindow('[data-agent-permission="auto"]'), 'its permissions stay in view').toBe(true);
+    expect(await inWindow('.model-menu [data-agent-permission="auto"]'), 'its permissions stay in view').toBe(true);
     expect(await inWindow('#model-search'), 'its search stays in view').toBe(true);
     expect(await page.clipped('#model-slot .dropdown-menu')).toEqual([]);
+    await page.press('Escape');
+
+    await page.click('.access-button');
+    expect(await inWindow('.access-menu'), 'the whole permission menu shows').toBe(true);
     await page.press('Escape');
 
     await page.click('[data-agent-project-menu]');
     expect(await inWindow('.project-menu'), 'the whole project menu shows').toBe(true);
     expect(await inWindow('#project-search')).toBe(true);
+});
+
+test('the menus of the message box open at their own button, say what each choice does, and leave the box in view', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await page.click('[data-action="composer-more"]');
+    const [plus, more] = await Promise.all([page.box('[data-action="composer-more"]'), page.box('.context-menu')]);
+    expect(more.y + more.height, 'over its button').toBeLessThanOrEqual(plus.y);
+    expect(await page.eval<number>(`document.querySelectorAll('.context-menu .context-item:not(:has(small)), .context-menu .context-item:not(:has(svg))').length`)).toBe(0);
+    await page.press('Escape');
+
+    await page.click('.access-button');
+    const [access, modes] = await Promise.all([page.box('.access-button'), page.box('.access-menu')]);
+    expect(Math.abs(modes.x + modes.width - (access.x + access.width)), 'in line with its button').toBeLessThan(2);
+    expect(await page.text('.access-menu')).toContain('Nothing changes until you approve a plan.');
+    expect(await page.eval<string>(`document.querySelector('.access-menu [aria-checked="true"]').dataset.agentPermission`)).toBe('auto');
+    expect(await page.clipped('.access-menu')).toEqual([]);
+    await page.click('.access-button');
+    expect(await page.visible('.access-menu'), 'its button closes it').toBe(false);
+
+    await page.click('[data-agent-project-menu]');
+    for (const action of ['add-project', 'new-project']) expect(await page.onTop(`.project-menu [data-action="${action}"]`), action).toBe(true);
+    expect(await page.clipped('.project-menu')).toEqual([]);
+    await page.press('Escape');
+
+    await page.click('#model-slot [data-agent-model-menu]');
+    for (const part of ['#model-search', '[data-agent-effort="high"]', '.model-menu [data-agent-permission="allowAll"]']) expect(await page.onTop(part), part).toBe(true);
+    expect(await page.clipped('.model-menu'), 'even the model’s name beside Effort is whole').toEqual([]);
+    expect(await page.eval<boolean>(`(() => { const name = document.querySelector('.model-col-model'); return name.scrollWidth <= name.clientWidth; })()`)).toBe(true);
+    await page.press('Escape');
+
+    await openTask(page, 'ready');
+    const tops = await page.eval<number[]>(
+        `[...document.querySelectorAll('#agent-composer .composer-bar button')].map((button) => button.getBoundingClientRect()).map((box) => Math.round(box.top + box.height / 2))`,
+    );
+    expect(Math.max(...tops) - Math.min(...tops), 'an open task’s buttons are on one row').toBeLessThan(4);
 });
 
 test('effort is picked in the model menu and named next to the model', async () => {
@@ -888,6 +984,21 @@ test('the usage history charts each day, lists the costliest tasks and models, s
     ]);
     expect(await page.eval<string>(`document.querySelector('#usage-chart .usage-chart-bar:last-child span').style.height`), 'the costliest day is the tallest').toBe('100%');
     expect(await page.clipped('.dialog')).toEqual([]);
+    expect(
+        await page.eval<number>(
+            `[...document.querySelectorAll('#usage-history .spending-group')].filter((group) => group.querySelectorAll('.spending-row').length === 1 && group.querySelector('.usage-bar')).length`,
+        ),
+        'no full bar beside a single row',
+    ).toBe(0);
+    expect(
+        await page.eval<boolean>(`document.querySelector('#usage-history').scrollHeight > document.querySelector('#usage-history').clientHeight`),
+        'all of it shows at once',
+    ).toBe(false);
+    await page.resize(1000, 480);
+    const dialog = await page.box('.dialog');
+    expect(dialog.y, 'a short window scrolls the history, not the dialog').toBeGreaterThanOrEqual(0);
+    expect(dialog.y + dialog.height).toBeLessThanOrEqual(480);
+    await page.resize(1240, 800);
 
     expect(await page.text('#usage-range-label'), 'the range opens on the month').toBe('Last 30 days');
     await page.pick('usage-range', '365');
@@ -931,13 +1042,39 @@ test('a usage history recorded for only a few days charts those days, and says w
     expect(await page.clipped('.dialog')).toEqual([]);
 });
 
+test('a setting that is on or off is a switch that slides, by its label or the keyboard', async () => {
+    const page = await open();
+    await page.click('[data-project-settings="shop"]');
+    await page.click('[data-ps-section="app"]');
+    const slid = `document.querySelector('#ps-db').checked && new DOMMatrix(getComputedStyle(document.querySelector('#ps-db'), '::before').transform).m41 === 14`;
+    expect(await page.eval<boolean>(slid)).toBe(false);
+    await page.clickText('.field-label', 'Own database for each agent');
+    await page.waitFor(slid, 'the knob to slide over');
+    await page.eval(`document.querySelector('#ps-db').focus()`);
+    await page.press(' ');
+    expect(await page.eval<boolean>(`document.querySelector('#ps-db').checked`)).toBe(false);
+});
+
+test('scrollbars are thin and in the app’s colour, with nothing behind them', async () => {
+    const page = await open();
+    const [width, thumb, track, corner] = await page.eval<string[]>(`(() => {
+        const part = (name) => getComputedStyle(document.querySelector('#task-list'), '::-webkit-scrollbar' + name);
+        return [part('').width, part('-thumb').backgroundColor, part('-track').backgroundColor, part('-corner').backgroundColor];
+    })()`);
+    expect(width).toBe('10px');
+    const [red = 0, green = 0, blue = 0] = (thumb?.match(/[\d.]+/g) ?? []).map(Number);
+    expect(blue, `purple, not ${thumb}`).toBeGreaterThan(Math.max(red, green));
+    expect([track, corner]).toEqual(['rgba(0, 0, 0, 0)', 'rgba(0, 0, 0, 0)']);
+});
+
 test('opening the usage card keeps the window’s content', async () => {
     const page = await open();
     const before = await page.text('#agent-main');
     await page.click('#usage-ring');
     expect(await page.visible('#usage-card')).toBe(true);
     expect(await page.text('#usage-card')).toContain('This session');
-    expect(await page.text('#usage-card .usage-row .usage-text'), 'the reset time on the meter’s own line').toMatch(/This session · (resets in|just reset)/);
+    expect(await page.text('#usage-card .usage-row .usage-text'), 'the reset time on the meter’s own line').toMatch(/This session\s+(resets in .+|just reset)\s+\d+%/);
+    expect(await page.clipped('#usage-card')).toEqual([]);
     expect(await page.text('#usage-card'), 'no footnotes').not.toContain('Updated whenever');
     expect(await page.text('#usage-card')).not.toContain('API prices');
     expect(await page.visible('#view-agents')).toBe(true);
@@ -1059,7 +1196,7 @@ test('a task that only reads shows no branch and no worktree rows', async () => 
     expect(panel).not.toContain('vixen/explain-how-checkout-works');
     expect(panel).not.toContain('Changes');
     expect(await page.visible('#panel-code-map-saved'), 'the code map saved it nothing yet').toBe(false);
-    expect(await page.text('#task-pane')).toContain('No branch yet');
+    expect(await page.eval<string>(`document.querySelector('.task-card[data-agent="looking"]').title`)).toContain('No branch yet');
 });
 
 test('a task that used tokens says so while the code map saved it nothing', async () => {
@@ -1068,6 +1205,102 @@ test('a task that used tokens says so while the code map saved it nothing', asyn
     await openTask(page, 'reader');
     await page.waitFor(`document.querySelector('#panel-code-map-saved')`, 'the savings row');
     expect(await page.text('#panel-code-map-saved')).toMatch(/Saved\s+Nothing yet/);
+});
+
+test('the panel beside a task copies its names, and its menus line up with what opened them', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.waitFor(`document.querySelector('.panel-copy .panel-branch')`, 'the branch');
+    await page.eval(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { window.copied = text; } } })`);
+    await page.click('.panel-copy:has(.panel-branch)');
+    await page.waitFor(`window.copied === 'vixen/add-a-confirmation-page-after-signing-up'`, 'the whole branch name');
+    await page.clickText('.panel-copy', 'Database');
+    await page.waitFor(`window.copied.startsWith('shop_add_a_confirmation')`, 'the database name');
+
+    for (const [button, box] of [
+        ['[data-panel-menu="finish"]', '.finish-actions'],
+        ['[data-panel-menu="app"]', '[data-panel-menu="app"]'],
+    ]) {
+        await page.click(button);
+        await page.waitFor(`document.querySelector('.context-menu')`, 'the menu');
+        const right = (selector: string) => page.eval<number>(`Math.round(document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect().right)`);
+        expect(await right('.context-menu'), button).toBe(await right(box));
+        expect(await page.eval<number>(`document.querySelectorAll('.context-item:not(:has(> svg))').length`), 'every item has an icon').toBe(0);
+        const expanded = `document.querySelector(${JSON.stringify(button)}).getAttribute('aria-expanded')`;
+        expect(await page.eval(expanded), 'its button shows it is open').toBe('true');
+        await page.press('Escape');
+        expect(await page.eval(expanded), 'and closed again').toBeNull();
+    }
+});
+
+test('a right-click menu taller than the smallest window scrolls to its last item', async () => {
+    const page = await open({}, { width: 940, height: 560 });
+    await openTask(page, 'ready');
+    await page.eval(`(() => {
+        const card = document.querySelector('.task-card[data-agent="ready"]');
+        const box = card.getBoundingClientRect();
+        card.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: box.left + 20, clientY: box.top + 10 }));
+    })()`);
+    const bounds = `(() => { const box = document.querySelector('.context-menu').getBoundingClientRect(); return box.top >= 0 && box.bottom <= innerHeight; })()`;
+    expect(await page.eval<boolean>(bounds), 'it stays inside the window').toBe(true);
+    await page.eval(
+        `(() => { const menu = document.querySelector('.context-menu'); menu.scrollTop = menu.scrollHeight; return new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))); })()`,
+    );
+    const last = `(() => { const box = [...document.querySelectorAll('.context-item')].at(-1)?.getBoundingClientRect(); return !!box && box.bottom <= innerHeight; })()`;
+    expect(await page.eval<boolean>(last), 'scrolling keeps it open, down to the last item').toBe(true);
+});
+
+test('the copy button sits beside the message, not between it and its file', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.waitFor(`document.querySelector('.message-user .file-chip')`, 'the message with a file');
+    await page.hover('.message-user .bubble');
+    const [bubble, copy] = [await page.box('.message-user .bubble'), await page.box('.message-user .message-copy')];
+    expect(Math.abs(bubble.y + bubble.height / 2 - (copy.y + copy.height / 2)), 'level with a message of one line').toBeLessThan(1.5);
+    expect(copy.x + copy.width).toBeLessThanOrEqual(bubble.x);
+});
+
+test('an opened tool call reads as what it did, without JSON, and code can be copied', async () => {
+    const tool = (id: string, name: string, summary: string, input: Record<string, string>, output: string, is_error = false): Entry => ({
+        kind: 'tool',
+        id,
+        name,
+        summary,
+        input,
+        output,
+        is_error,
+    });
+    const entries: Entry[] = [
+        { kind: 'user', text: 'Round the total' },
+        tool('1', 'Edit', 'cart.ts', { file_path: '/w/cart.ts', old_string: 'let a;\nreturn sum;', new_string: 'let a;\nreturn <b>round(sum);' }, 'The file has been updated'),
+        tool('2', 'Bash', 'npm test', { command: 'npm test', description: 'Run the tests' }, 'It broke', true),
+        { kind: 'assistant', text: 'Done:\n\n```ts\nround(sum);\n```' },
+    ];
+    const page = await open({ agents: [agent({ id: 'round', project_id: 'shop', title: 'Round it', base_commit: 'abc', status: 'working' })], transcripts: { round: entries } });
+    await openTask(page, 'round');
+    await page.click('.tool-group-row');
+    await page.waitFor(`document.querySelectorAll('.tool-row').length === 2`, 'the calls');
+    await page.eval(`document.querySelector('.tool-row').click()`);
+    await page.waitFor(`document.querySelector('.tool-changes')`, 'the change');
+    await page.eval(`document.querySelectorAll('.tool-row')[1].click()`);
+    await page.waitFor(`document.querySelector('.tool-output.error')`, 'the output');
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('.tool-changes > div')].map((line) => line.className + ' ' + line.querySelector('code').textContent)`)).toEqual(
+        ['context let a;', 'removed return sum;', 'added return <b>round(sum);'],
+    );
+    expect(
+        await page.eval<string[]>(`[...document.querySelectorAll('.tool-detail')].map((detail) => detail.innerText.includes('{') || detail.innerText.includes('npm test'))`),
+        'no JSON, and nothing the row says already',
+    ).toEqual([false, false]);
+    expect(await page.text('.tool.error .tool-detail')).toMatch(/Run the tests\s+It broke/);
+    expect(await page.hardToRead('.tool-list')).toEqual([]);
+
+    await page.eval(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { window.copied = text; } } })`);
+    await page.hover('.md-block');
+    await page.click('.md-copy');
+    await page.waitFor(`window.copied === 'round(sum);'`, 'the code');
+    await page.waitFor(`document.querySelector('.toast')`, 'the notice');
+    const clear = `document.querySelector('.toasts').getBoundingClientRect().bottom <= document.querySelector('#agent-composer').getBoundingClientRect().top`;
+    expect(await page.eval<boolean>(clear), 'the notice leaves the message box free').toBe(true);
 });
 
 test('a task with a worktree shows its branch, app and Changes', async () => {
@@ -1220,6 +1453,21 @@ async function openBrowserPane(page: Page): Promise<void> {
 
 /** The mouse and keys passed on to the page so far, in order. */
 const passedOn = `window.vixenFake.callsOf('use_browser_pane').flatMap((call) => call.args.inputs)`;
+
+test('Open in your browser opens the page, also on sample data without a backend', async () => {
+    const page = await open();
+    await openBrowserPane(page);
+    await page.click('[data-pane="outside"]');
+    await page.waitFor(`window.vixenFake.callsOf('open_url').length === 1`, 'the page to open');
+    expect(await page.calls('open_url')).toEqual([{ url: 'http://127.0.0.1:8001/' }]);
+
+    const preview = await open(null);
+    await preview.click('[data-toggle-group="settled"]');
+    await openBrowserPane(preview);
+    await preview.eval(`window.open = (url) => { window.openedTab = url; return null; }`);
+    await preview.click('[data-pane="outside"]');
+    await preview.waitFor(`window.openedTab?.startsWith('blob:')`, 'the sample page in a tab');
+});
 
 test('the browser opens the task’s app beside the chat, and passes the mouse and keys on to it', async () => {
     const page = await open();
@@ -1688,6 +1936,7 @@ test('how pull requests merge is picked in Settings, and a project can pick its 
     await openTask(page, 'ready');
     await page.click('[data-action="project-settings"]');
     await page.waitFor(`!!document.querySelector('#ps-merge')`, 'the project settings to open');
+    await page.click('[data-ps-section="git"]');
     expect(await page.text('#ps-merge-label')).toBe('As in Settings');
     await page.pick('ps-merge', 'rebase');
     expect(await page.text('#ps-merge-label')).toBe('Rebase');
@@ -1715,12 +1964,20 @@ test('a project picks what its own agents start with, and the new-task box shows
     await openTask(page, 'ready');
     await page.click('[data-action="project-settings"]');
     await page.waitFor(`!!document.querySelector('#ps-model')`, 'the project settings to open');
-    for (const id of ['ps-model', 'ps-effort', 'ps-permission', 'ps-budget', 'ps-prefix-from']) expect(await page.text(`#${id}-label`), id).toBe('As in Settings');
+    const shown = async (section: string, ids: string[]) => {
+        await page.click(`[data-ps-section="${section}"]`);
+        for (const id of ids) expect(await page.text(`#${id}-label`), id).toBe('As in Settings');
+    };
+    await shown('permissions', ['ps-permission']);
+    await shown('git', ['ps-prefix-from']);
+    await shown('agents', ['ps-model', 'ps-effort', 'ps-budget']);
     expect(await page.eval(`document.querySelector('#ps-prefix').hidden`)).toBe(true);
     await page.pick('ps-model', 'claude_code|opus');
     await page.pick('ps-effort', 'low');
-    await page.pick('ps-permission', 'plan');
     await page.pick('ps-budget', '');
+    await page.click('[data-ps-section="permissions"]');
+    await page.pick('ps-permission', 'plan');
+    await page.click('[data-ps-section="git"]');
     await page.pick('ps-prefix-from', 'own');
     expect(await page.eval(`document.activeElement.id`), 'the prefix is typed right away').toBe('ps-prefix');
     await page.eval(`document.querySelector('#ps-prefix').value = 'shop/'; document.querySelector('#ps-instructions').value = 'Use pnpm.'`);
@@ -1898,6 +2155,12 @@ test('a trigger is made in Settings with the fields its kind needs, switched off
     expect([await page.visible('#trg-label-field'), await page.visible('#trg-sentry-field'), await page.visible('#trg-outsiders-field')]).toEqual([true, false, true]);
     expect(await page.clipped('#dialog')).toEqual([]);
     expect(await page.eval<boolean>(CHECKBOXES_IN_ACCENT), 'checkboxes in Vixen’s purple').toBe(true);
+    const limit = () => page.eval<string>(`document.querySelector('#trg-limit').value`);
+    await page.click('[data-number-step="1"]');
+    expect(await limit()).toBe('6');
+    for (let press = 0; press < 8; press++) await page.click('[data-number-step="-1"]');
+    expect(await limit(), 'never fewer than one a day').toBe('1');
+    for (let press = 0; press < 4; press++) await page.click('[data-number-step="1"]');
     await page.clickText('#dialog button', 'Add Trigger');
     await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('Give the trigger a name')`, 'a toast to ask for a name');
     // Seen as expected: the check after each test is for errors nobody expected.
@@ -2011,6 +2274,67 @@ test('a schedule that is off keeps its removed project when it is changed and sa
     await page.waitFor(`window.vixenFake.callsOf('save_schedule').length === 1`, 'it to save');
     const [saved] = await page.calls('save_schedule');
     expect(saved.schedule).toMatchObject({ id: 'schedule-1', name: 'Weekly tidy', project_id: 'gone', on: false });
+});
+
+test('a schedule’s time is typed as people write it, stepped with the arrows or picked, and every hour asks only for minutes', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="schedules"]');
+    await page.click('[data-schedule-new]');
+    await page.waitFor(`!!document.querySelector('#sch-time')`, 'the schedule dialog');
+    const time = () => page.eval<string>(`document.querySelector('#sch-time').value`);
+    const preview = () => page.text('#sch-preview');
+    const isOpen = () => page.visible('.time-menu');
+
+    await page.click('#sch-time');
+    await page.waitFor(`getComputedStyle(document.querySelector('.time-menu')).visibility === 'visible'`, 'the menu in its place');
+    for (const option of ['hour="00"', 'hour="23"', 'minute="00"', 'minute="55"']) expect(await page.onTop(`[data-time-${option}]`), option).toBe(true);
+    expect(await page.eval(`[...document.querySelectorAll('.time-option.selected')].map((option) => option.innerText)`)).toEqual(['09', '00']);
+    await page.click('[data-time-hour="17"]');
+    expect([await time(), await isOpen()], 'the minute is still to pick').toEqual(['17:00', true]);
+    await page.click('[data-time-minute="45"]');
+    expect([await time(), await isOpen(), await preview()]).toEqual(['17:45', false, 'Every day at 17:45, while Vixen is open.']);
+
+    await page.eval(`document.querySelector('#sch-time').select()`);
+    await page.type('5:07 pm');
+    expect(await preview(), 'said while it is typed').toBe('Every day at 17:07, while Vixen is open.');
+    await page.click('#sch-name');
+    expect(await time(), 'and written as Vixen does').toBe('17:07');
+
+    await page.click('#sch-time');
+    await page.eval(`document.querySelector('#sch-time').setSelectionRange(5, 5)`);
+    await page.press('ArrowUp');
+    expect(await time()).toBe('17:10');
+    await page.eval(`document.querySelector('#sch-time').setSelectionRange(0, 0)`);
+    await page.press('ArrowDown');
+    expect(await time()).toBe('16:10');
+    await page.press('Escape');
+    expect([await isOpen(), await page.visible('#dialog')], 'Escape closes only the menu').toEqual([false, true]);
+
+    await page.pick('sch-repeat', 'hourly');
+    expect([await time(), await preview()]).toEqual([':10', 'Every hour at :10, while Vixen is open.']);
+    await page.click('[data-time-toggle]');
+    expect([await page.visible('.time-hours'), await page.visible('[data-time-minute="30"]')]).toEqual([false, true]);
+    await page.click('[data-time-minute="30"]');
+    await page.pick('sch-repeat', 'weekdays');
+    expect(await time(), 'the hour comes back').toBe('16:30');
+    expect(await page.clipped('#dialog')).toEqual([]);
+
+    await page.eval(
+        `(() => { document.querySelector('#sch-name').value = 'Tidy'; document.querySelector('#sch-prompt').value = 'Tidy up.'; document.querySelector('#sch-time').select(); })()`,
+    );
+    await page.type('later');
+    expect(await preview()).toBe('Write a time, such as 09:00 or 5:30 pm.');
+    await page.clickText('#dialog button', 'Add Schedule');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('hours and minutes')`, 'a toast to ask for a time');
+    // Seen as expected: the check after each test is for errors nobody expected.
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((shown) => shown.remove())`);
+    await page.waitFor(`document.querySelector('#sch-time')?.value === 'later'`, 'the dialog again, with what was typed');
+    await page.eval(`document.querySelector('#sch-time').select()`);
+    await page.type('8');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('save_schedule').length === 1`, 'Enter to save it');
+    expect((await page.calls('save_schedule'))[0].schedule).toMatchObject({ repeat: 'weekdays', time: '08:00' });
 });
 
 test('a schedule that can’t be saved yet keeps what was typed and asks again', async () => {
@@ -2154,6 +2478,36 @@ test('a caught mail opens with its message and its links', async () => {
     expect(await page.clipped('#view-mail')).toEqual([]);
 });
 
+test('the list says who each mail is for, and the preview’s controls sit on one row, only over the preview', async () => {
+    const page = await open({ caught: { mails: 6, webhooks: 0 } }, { width: 1000, height: 700 });
+    await page.click('.nav-item[data-view="mail"]');
+    await page.click('.mail-item[data-id="m1"]');
+    await page.waitFor(`document.querySelector('.preview-frame')`, 'the preview');
+    expect(await page.text('.mail-item[data-id="m1"] .mail-item-from')).toBe('Shop to ada@example.com');
+    const tops = await page.eval<number[]>(`[...document.querySelectorAll('.preview-controls .segmented')].map((group) => group.getBoundingClientRect().top)`);
+    expect(tops, 'colours and width side by side').toHaveLength(2);
+    expect(tops[0]).toBe(tops[1]);
+    expect(await page.clipped('#view-mail'), 'every tab fits').toEqual([]);
+    for (const width of [1000, 1400]) {
+        await page.resize(width, 700);
+        const lefts = await page.eval<number[]>(
+            `['.detail-subject', '.avatar', '.detail-tabs .segmented', '.preview-controls .segmented', '.preview-frame'].map((part) => Math.round(document.querySelector('#mail-detail ' + part).getBoundingClientRect().left))`,
+        );
+        expect(new Set(lefts).size, `everything starts on one line at ${width} wide: ${lefts.join(', ')}`).toBe(1);
+    }
+    await page.resize(1000, 700);
+    const right = await page.eval<number[]>(`['.detail-tabs .segmented', '.mail-detail'].map((part) => document.querySelector(part).getBoundingClientRect().right)`);
+    expect(right[0], 'the tabs stay inside the window').toBeLessThanOrEqual(right[1] ?? 0);
+    await page.waitFor(`document.querySelector('#view-mail').getAnimations().length === 0`, 'the view to finish fading in');
+    expect(await page.hardToRead('#view-mail .mail-list-pane'), 'the selected mail is easy to read').toEqual([]);
+
+    await page.click('[data-tab="text"]');
+    await page.waitFor(`document.querySelector('#detail-body .code-view')`, 'the text');
+    expect(await page.visible('.preview-controls')).toBe(false);
+    await page.click('[data-tab="html"]');
+    await page.waitFor(`document.querySelector('.preview-frame')`, 'the preview again');
+});
+
 test('searching mail also finds words only its body says, and says so when nothing does', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="mail"]');
@@ -2276,6 +2630,29 @@ test('j and k step through the mail, and shortcuts held with ⌘ leave the selec
     await page.waitFor(`document.querySelector('.mail-item.selected')?.dataset.id === 'm2'`, 'k to select the mail above');
     await page.press('j');
     await page.waitFor(`document.querySelector('.mail-item.selected')?.dataset.id === 'm1'`, 'j to select the mail below');
+});
+
+test('deleting the last mail shows the .env lines for the stack picked, there and in Settings', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await page.click('.nav-item[data-view="mail"]');
+    await page.click('.mail-item[data-id="m1"]');
+    await page.waitFor(`document.querySelector('#delete-mail')`, 'the mail to open');
+    await page.click('#delete-mail');
+    await page.waitFor(`document.querySelector('#mail-detail .stack-env')`, 'the empty inbox');
+    expect(await page.text('#mail-detail .env-lines')).toBe('SMTP_URL=smtp://127.0.0.1:2525');
+
+    const picker = await page.eval<string>(`document.querySelector('#mail-detail .stack-picker > input').id`);
+    await page.openMenu(picker);
+    await page.click('.select-menu.open [data-select-value="rails"]');
+    await page.waitFor(`document.querySelector('#mail-detail .env-lines').innerText.includes('SMTP_ADDRESS=127.0.0.1')`, 'the lines for Rails');
+    expect(await page.eval<boolean>(`!!document.activeElement?.closest('#mail-detail .stack-picker')`), 'the picker keeps the keyboard').toBe(true);
+    expect(await page.eval<string>(`document.querySelector('#mail-detail [data-copy]').dataset.copy`)).toBe('SMTP_ADDRESS=127.0.0.1\nSMTP_PORT=2525\nSMTP_ENABLE_STARTTLS=false');
+    expect(await page.clipped('#mail-detail')).toEqual([]);
+
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="mail"]');
+    await page.waitFor(`document.querySelector('#settings-mail .env-lines')?.innerText.includes('SMTP_ADDRESS')`, 'the same stack in Settings');
+    expect(await page.clipped('#settings-mail')).toEqual([]);
 });
 
 test('Backspace pressed twice while a mail is being deleted deletes it once', async () => {
@@ -2476,6 +2853,35 @@ test('a key typed for ngrok stays while ngrok installs, and leaves its field onc
     expect(await key(), 'once installed').toBe('2abcSECRET');
     await page.click('#tunnel-form button[type="submit"]');
     await page.waitFor(`document.querySelector('#tunnel-form input[name="ngrok_key"]').value === ''`, 'the saved key to leave its field');
+});
+
+test('a webhook its app didn’t answer says why above its tabs, and everything about webhooks fits a narrow window', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await page.click('.nav-item[data-view="webhooks"]');
+    await page.waitFor(`document.querySelector('.webhook-target')`, 'the apps');
+    expect(await page.text('.webhook-targets'), 'said once, by the button').not.toContain('Switch');
+    await page.click('[data-webhook-switch-on]');
+    await page.waitFor(`document.querySelectorAll('.webhook-target-url [data-copy]').length === 2`, 'an address to copy for each app');
+    expect(await page.clipped('#view-webhooks .webhooks-bar'), 'the tunnel’s row').toEqual([]);
+
+    await page.click('[data-webhook-id="w0"]');
+    await page.waitFor(`document.querySelector('.webhook-unanswered')`, 'why there was no answer');
+    expect(await page.text('.webhook-unanswered')).toContain('Start the app, then replay the webhook.');
+    await page.click('[data-webhook-tab="response"]');
+    expect(await page.text('.webhook-body')).toBe('The app didn’t answer.');
+
+    await page.click('[data-webhook-id="w1"]');
+    await page.waitFor(`!document.querySelector('.webhook-unanswered') && document.querySelector('.webhook-facts')`, 'the answered one');
+    await page.click('[data-webhook-tab="request"]');
+    expect(await page.eval<string>(`document.querySelector('.webhook-part [data-copy]').dataset.copy`), 'the body as it came').toBe('id=tr_WDqYK6vllg');
+    expect(await page.clipped('#view-webhooks')).toEqual([]);
+    expect(await page.overflowsSideways()).toBe(false);
+
+    const status = await page.eval<object>(`window.__TAURI__.core.invoke('webhook_status')`);
+    await page.emit('webhooks-changed', { ...status, state: 'failed', url: null, error: 'Cloudflare gave no address. Try again in a minute.' });
+    expect(await page.text('#webhooks-problem')).toContain('Try again in a minute.');
+    await page.click('.webhooks-bar [data-webhook-settings]');
+    await page.waitFor(`document.querySelector('#view-settings.active #settings-webhooks')`, 'the tunnel’s settings');
 });
 
 test('a webhook opened while another is sent again stays open', async () => {
@@ -2795,9 +3201,8 @@ test('a task waiting on a permission question says so and takes the answer', asy
     await page.waitFor(`document.querySelector('.task-card[data-agent="asking"]')?.innerText.includes('Working')`, 'the card to say it works again');
 });
 
-test('opened in a plain browser, as an agent previews its worktree, the UI shows sample data and says so', async () => {
+test('opened in a plain browser, as an agent previews its worktree, the UI shows sample data', async () => {
     const page = await open(null);
-    expect(await page.text('.preview-notice')).toContain('Sample data');
     await page.click('[data-toggle-group="settled"]');
     expect(await page.text('#task-pane')).toContain('Add a confirmation page after signing up');
 });
@@ -2820,6 +3225,19 @@ test('Enter pressed twice sends a message and its image once, and an image attac
     const page = await open();
     await openTask(page, 'ready');
     await pasteImage(page, '#agent-composer');
+    // Chrome gets this right with any height; WebKit only with one in pixels, so both are checked.
+    expect(
+        await page.eval<number>(`(() => {
+            const right = (selector) => document.querySelector('#agent-composer ' + selector).getBoundingClientRect().right;
+            return Math.round(right('.attachment-remove') - right('.composer-image img'));
+        })()`),
+        'the cross sits on the corner',
+    ).toBe(6);
+    expect(
+        await page.eval<boolean>(
+            `[...document.styleSheets].flatMap((sheet) => [...sheet.cssRules]).some((rule) => rule.selectorText === '.composer-image img' && rule.style.height === '56px')`,
+        ),
+    ).toBe(true);
     await page.click('#agent-input');
     await page.type('Link it from the footer too.');
     await page.eval(`window.vixenFake.hold('send_to_agent')`);
@@ -3351,7 +3769,7 @@ test('a caught mail previews dark the way Apple Mail and Gmail show it, at every
     expect(await page.eval<string>(`document.querySelector('[data-scheme="light"]').getAttribute('aria-pressed')`)).toBe('true');
     expect(await page.clipped('#view-mail')).toEqual([]);
     const tall = await page.eval<string[]>(
-        `[...document.querySelectorAll('.detail-tabs button')].filter((button) => button.scrollHeight > button.clientHeight + 1).map((button) => button.innerText)`,
+        `[...document.querySelectorAll(':is(.detail-tabs, .preview-controls) button')].filter((button) => button.scrollHeight > button.clientHeight + 1).map((button) => button.innerText)`,
     );
     expect(tall, 'every label on one line').toEqual([]);
 });
@@ -3519,11 +3937,56 @@ test('a database list that arrives after another server’s drawer opened stays 
     await page.waitFor(`!document.querySelector('#db-list [data-snapshot]:disabled')`, 'the snapshot to finish');
 });
 
+test('installed services come before the ones to install, and each has a menu with the rest of what it does', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await page.click('.nav-item[data-view="services"]');
+    await page.waitFor(`document.querySelector('.service-row')`, 'the services');
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('.service-group h2')].map((title) => title.innerText)`)).toEqual(['Installed', 'Available']);
+    expect(await page.text('#services-subtitle')).toBe('1 of 1 running');
+    expect(await page.text('[data-service="redis"]'), 'what it is for').toContain('Cache, sessions and queues');
+    expect(await page.eval<boolean>(`document.querySelector('#start-all').disabled`), 'nothing left to start').toBe(true);
+
+    const mysql = (await page.eval<{ id: string }[]>(`window.__TAURI__.core.invoke('list_services')`)).find((service) => service.id === 'mysql');
+    await page.emit('service-changed', { ...mysql, status: { state: 'error', message: 'Port 3306 is already in use.' }, autostart: true, addable: ['8.0'] });
+    await page.waitFor(`document.querySelector('.service-error')?.innerText === 'Port 3306 is already in use.'`, 'what went wrong');
+    expect(await page.text('[data-service="mysql"]')).toContain('Starts with Vixen');
+    expect(await page.clipped('#view-services')).toEqual([]);
+
+    await page.click('[data-service-menu="mysql"]');
+    await page.waitFor(`document.querySelector('.context-menu')?.innerText.includes('Add MySQL 8.0')`, 'the menu');
+    await page.clickText('.context-menu button', 'Start with Vixen');
+    await page.waitFor(`window.vixenFake.callsOf('set_service_autostart').length === 1`, 'the change');
+    expect(await page.calls('set_service_autostart')).toEqual([{ id: 'mysql', autostart: false }]);
+});
+
+test('a service stops, starts and installs from its row, and the page keeps count', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="services"]');
+    await page.click('[data-toggle="mysql"]');
+    await page.waitFor(`document.querySelector('[data-service="mysql"]').innerText.includes('Stopped')`, 'MySQL to stop');
+    expect(await page.text('#services-subtitle')).toBe('0 of 1 running');
+    expect(await page.eval<boolean>(`document.querySelector('#stop-all').disabled`), 'nothing left to stop').toBe(true);
+
+    await page.click('[data-toggle="mysql"]');
+    await page.waitFor(`document.querySelector('[data-service="mysql"]').innerText.includes('Running')`, 'MySQL to start');
+    await page.click('[data-install="redis"]');
+    await page.waitFor(`document.querySelector('[data-toggle="redis"]')`, 'Redis to be installed');
+    expect(await page.text('#services-subtitle')).toBe('1 of 2 running');
+});
+
+test('a server without databases says to create one', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="services"]');
+    await page.click('[data-databases="mysql"]');
+    await page.waitFor(`document.querySelector('#db-list .empty')`, 'the empty list');
+    expect(await page.text('#db-list')).toBe('No databases yet. Create one for your app.');
+});
+
 test('S3 storage gives an app its .env lines and gets a new bucket', async () => {
     const page = await open({ storage: true });
     await page.click('.nav-item[data-view="services"]');
     await page.waitFor(`document.querySelector('[data-new-bucket="s3"]')`, 'the S3 card');
-    expect(await page.clipped('.service-card[data-service="s3"]')).toEqual([]);
+    expect(await page.clipped('.service-row[data-service="s3"]')).toEqual([]);
 
     await page.click('[data-new-bucket="s3"]');
     await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the dialog');
@@ -3839,6 +4302,7 @@ test('a project’s check is set in its settings, says when it runs, and a failu
 
     await page.click('[data-action="project-settings"]');
     await page.waitFor(`!!document.querySelector('#ps-check')`, 'the project settings to open');
+    await page.click('[data-ps-section="git"]');
     expect(await page.eval<string>(`document.querySelector('#ps-check-tries').value`), 'three tries unless changed').toBe('3');
     // The check guessed from the project's runner is offered, and taken with one click.
     expect(await page.text('#ps-check-offer')).toContain('npm test -- --run --maxWorkers=$VIXEN_TEST_PROCESSES');
@@ -4153,6 +4617,19 @@ test('Settings opens setup again, and Escape closes it without finishing', async
     expect(await page.calls('finish_setup')).toHaveLength(0);
 });
 
+test('Mail’s counter stays whole while the button beside it is hovered', async () => {
+    const page = await open();
+    await page.waitFor(`!document.querySelector('#nav-mail-count').hidden`, 'the counter');
+    await page.hover('.nav-item[data-view="webhooks"]');
+    const overlapped = await page.eval<{ sticksOut: boolean; top: string }>(`(() => {
+        const count = document.querySelector('#nav-mail-count').getBoundingClientRect();
+        const next = document.querySelector('.nav-item[data-view="webhooks"]').getBoundingClientRect();
+        const x = (Math.max(next.left, count.left) + count.right) / 2;
+        return { sticksOut: count.right > next.left, top: document.elementFromPoint(x, count.bottom - 4).id };
+    })()`);
+    expect(overlapped).toEqual({ sticksOut: true, top: 'nav-mail-count' });
+});
+
 test('⌘K finds a task as you type and opens it with Enter', async () => {
     const page = await open();
     await page.press('k', { meta: true });
@@ -4162,6 +4639,10 @@ test('⌘K finds a task as you type and opens it with Enter', async () => {
     await page.type('checkout');
     await page.waitFor(`document.querySelectorAll('.palette-item').length === 1`, 'one task to match');
     expect(await page.text('.palette-item.active')).toContain('Explain how checkout works');
+    expect(await page.text('.palette-item.active mark'), 'what was typed is marked').toBe('checkout');
+    expect(await page.eval<number>(`document.querySelectorAll('.palette-item:not(:has(.palette-icon > *))').length`), 'every item has an icon').toBe(0);
+    expect((await page.text('#palette-foot')).replace(/\s+/g, ' '), 'the keys are named').toBe('↑↓ Move ↵ Open esc Close');
+    expect(await page.clipped('.palette-foot')).toEqual([]);
     await page.press('Enter');
     await page.waitFor(`document.querySelector('#palette').hidden`, 'the palette to close');
     await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Explain how checkout works')`, 'the task to open');
@@ -4176,8 +4657,8 @@ test('⌘K finds what was said or done inside conversations and opens the task r
     const found = await page.eval<string[]>(`[...document.querySelectorAll('.palette-item')].map((item) => item.innerText.replace(/\\s+/g, ' '))`);
     expect(found).toEqual([
         'Add a confirmation page after signing up Edit: server.js',
-        'Add a confirmation page after signing up Agent: I added a **confirmation page** at `/confirm` and linked it from the signup mail. The route is in `server.js`.',
-        'Explain how checkout works Agent: Checkout totals the cart in `cart.js` and charges in `server.js`.',
+        'Add a confirmation page after signing up Agent: I added a confirmation page at /confirm and linked it from the signup mail. The route is in server.js.',
+        'Explain how checkout works Agent: Checkout totals the cart in cart.js and charges in server.js.',
     ]);
     await page.press('Enter');
     await page.waitFor(`document.querySelector('.crumb-title')?.innerText.includes('Add a confirmation page')`, 'the task to open');
@@ -4314,6 +4795,22 @@ test('the project’s .env is edited in Vixen and never saved over a change made
     await page.press('Enter');
     expect(await page.eval<boolean>(dialogOpen), 'Enter is a new line, not Save').toBe(true);
 
+    // What is seen is the coloured text under the box: it has to follow every letter and scroll.
+    await page.eval(
+        `(() => { const box = ${editor}; box.value = Array.from({ length: 80 }, (_, n) => 'KEY_' + n + '=' + 'x'.repeat(n * 2)).join('\\n'); box.setSelectionRange(box.value.length, box.value.length); })()`,
+    );
+    await page.type('END');
+    const seen = `(() => {
+        const [box, text] = [${editor}, document.querySelector('.env-editor-body pre')];
+        const at = new DOMMatrix(getComputedStyle(text).transform);
+        return {
+            same: text.textContent === box.value + ' ',
+            together: at.e === -box.scrollLeft && at.f === -box.scrollTop,
+            scrolled: box.scrollTop > 500 && box.scrollTop + box.clientHeight > box.scrollHeight - 40,
+        };
+    })()`;
+    await page.waitFor(`Object.values(${seen}).every(Boolean)`, 'the colours to follow what is typed at the end of a long file');
+
     await setDraft('APP_ENV=local\nAPP_KEY=base64:abc\nSTRIPE_KEY=sk_test_1\n');
     await page.clickText('#dialog-actions .button', 'Save');
     await page.waitFor(`document.querySelector('#dialog').hidden`, 'the editor to close');
@@ -4363,12 +4860,51 @@ test('a project without a .env gets one from the editor, and No project has none
     expect(await page.eval<string[]>(`[...document.querySelectorAll('.context-item')].map((item) => item.innerText)`)).not.toContain('Edit .env…');
 });
 
+test('the sidebar’s groups stay at the bottom, with a gap under each heading', async () => {
+    const page = await open();
+    await page.click('[data-toggle-group="settled"]');
+    await page.waitFor(`document.querySelector('.task-group-settled .task-card')`, 'the Settled group to open');
+    expect(await page.visible('#task-list'), 'no list while no task needs you').toBe(false);
+    const groups = await page.box('#task-groups');
+    const projects = await page.box('#task-projects');
+    expect(Math.abs(groups.y + groups.height - projects.y), 'right above the projects').toBeLessThan(2);
+    for (const [group, row] of [
+        ['settled', '.task-card'],
+        ['projects', '.project-row'],
+    ]) {
+        const heading = await page.box(`.task-group-${group} .task-group-head`);
+        const first = await page.box(`.task-group-${group} ${row}`);
+        expect(first.y - (heading.y + heading.height), `a gap under ${group}`).toBeGreaterThanOrEqual(3);
+    }
+    expect(await page.eval<string>(`document.querySelector('.task-card[data-agent="ready"]').title`), 'the tooltip names the branch').toContain('vixen/');
+});
+
+test('a long task list and long groups share the sidebar, and each scrolls', async () => {
+    const many = (status: 'needs_you' | 'working') =>
+        Array.from({ length: 30 }, (_, index) => agent({ id: `${status}-${index}`, project_id: 'shop', title: `Task ${index} that is ${status}`, status, base_commit: 'abc' }));
+    const page = await open({ agents: [...many('needs_you'), ...many('working')] }, { width: 1000, height: 700 });
+    const list = await page.box('#task-list');
+    const groups = await page.box('#task-groups');
+    const projects = await page.box('#task-projects');
+    expect(Math.abs(list.height - groups.height), 'half each').toBeLessThan(2);
+    expect(groups.y, 'the groups follow the list').toBeGreaterThanOrEqual(list.y + list.height - 1);
+    expect(groups.y + groups.height, 'above the projects').toBeLessThanOrEqual(projects.y + 1);
+    for (const part of ['#task-list', '#task-groups'])
+        expect(await page.eval<boolean>(`document.querySelector('${part}').scrollHeight > document.querySelector('${part}').clientHeight`), part).toBe(true);
+});
+
 test('the sidebar lists every project, to start an agent in or open its settings', async () => {
     const page = await open({ projects: [project({ id: 'blog', name: 'blog', path: '/Users/me/blog' })] });
     const rows = `[...document.querySelectorAll('[data-sidebar-project]')].map((row) => row.dataset.sidebarProject)`;
     expect(await page.eval<string[]>(rows), 'by name').toEqual(['blog', 'shop']);
     expect(await page.text('[data-sidebar-project="shop"] .project-row-count'), 'its tasks').toBe('2');
     expect(await page.eval<boolean>(`!!document.querySelector('[data-sidebar-project="shop"].selected')`), 'the composer is open for shop').toBe(true);
+    const projects = await page.box('#task-projects');
+    const footer = await page.box('.sidebar-footer');
+    expect(Math.abs(projects.y + projects.height - footer.y), 'at the bottom, right above the footer').toBeLessThan(2);
+    const heading = await page.box('.task-group-projects .task-group-head > span');
+    const badge = await page.box('[data-sidebar-project="shop"] .project-badge');
+    expect(Math.abs(badge.x - heading.x), 'indented to the heading’s text').toBeLessThan(2);
 
     await openTask(page, 'ready');
     await page.click('[data-new-agent-in="blog"]');
@@ -4388,7 +4924,7 @@ test('the sidebar lists every project, to start an agent in or open its settings
 });
 
 /** The labels of the open menu's items. */
-const menuLabels = (page: Page) => page.eval<string[]>(`[...document.querySelectorAll('.context-item span:first-child')].map((label) => label.textContent)`);
+const menuLabels = (page: Page) => page.eval<string[]>(`[...document.querySelectorAll('.context-item .context-label')].map((label) => label.textContent)`);
 
 test('the title of a task opens a menu to rename it, name it again, pin it and copy from it', async () => {
     const page = await open();
@@ -5351,6 +5887,11 @@ test('typing a slash offers the agent’s commands, and Enter runs the one marke
     await page.type('/');
     await page.waitFor(`document.querySelector('.command-menu')?.innerText.includes('/compact')`, 'the agent’s commands');
     expect(await page.clipped('.command-menu')).toEqual([]);
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('.command-group')].map((group) => group.innerText)`)).toEqual(['Commands', 'Skills']);
+    expect(await page.eval<number>(`document.querySelectorAll('.command-option:not(:has(> svg))').length`), 'every command has an icon').toBe(0);
+    await page.hover('.command-option[data-command="2"]');
+    await page.waitFor(`document.querySelector('.command-option.marked')?.dataset.command === '2'`, 'the pointer to take the mark along');
+    expect(await page.eval<number>(`document.querySelectorAll('.command-option.marked').length`), 'one row at a time').toBe(1);
     await page.type('com');
     await page.waitFor(`document.querySelector('.command-option.marked .command-name')?.textContent === '/compact'`, '/compact to be marked');
     await page.press('Enter');
@@ -5624,6 +6165,11 @@ test('the bar opens a pull request in one click, once at a time, then pushes to 
     await page.click(main);
     await page.waitFor(`document.querySelector('#dialog-body textarea')?.value.startsWith('Add a confirmation page')`, 'the written title');
     expect(await page.calls('open_pull_request'), 'nothing is pushed before the user confirms').toEqual([]);
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('.branch-route code')].map((name) => name.textContent)`), 'which branch goes where').toEqual([
+        'vixen/add-a-confirmation-page-after-signing-up',
+        'main',
+    ]);
+    expect(await page.clipped('.dialog')).toEqual([]);
     await page.clickText('#dialog-actions button', 'Open pull request');
     await page.waitFor(`window.vixenFake.callsOf('open_pull_request').length === 1`, 'the pull request');
     expect(await page.eval(`!!document.querySelector('${main}')`), 'nothing to click meanwhile').toBe(false);
@@ -5811,6 +6357,7 @@ test('a file among the changes is edited at the change on screen', async () => {
     expect(await page.eval(`[...document.querySelectorAll('[data-edit-file]')].map((button) => button.dataset.editFile)`), 'a deleted file has nothing to edit').toEqual([
         'src/cart.js',
     ]);
+    expect(await page.text('.diff-hunk'), 'where the change is, in words').toBe('Lines 149–151');
     await page.click('[data-edit-file="src/cart.js"]');
     await page.waitFor(`document.activeElement?.matches('${EDITOR}')`, 'the editor');
     expect(await page.eval(`document.querySelector('.diff-file').open`), 'the file stays unfolded').toBe(true);
@@ -6005,6 +6552,7 @@ test('text sizes from Settings apply at once, each to its own text, and are save
     expect([await size('.diff-table'), await size('.crumbs'), await size('.settings-label')], 'as it always was').toEqual([11.5, 13, 13]);
 
     await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="look"]');
     await resizeText(page, 'interface_size', 1, 2);
     expect(await size('.settings-label')).toBeCloseTo(14);
     expect(await size('.diff-table'), 'code keeps its own size').toBe(11.5);
@@ -6023,6 +6571,7 @@ test('text sizes from Settings apply at once, each to its own text, and are save
 test('a size that can’t be saved goes back to what it was', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="look"]');
     await page.eval(`window.vixenFake.refuse('save_preferences', 'The disk is full.', 1)`);
     await resizeText(page, 'interface_size', 1, 1);
     await page.waitFor(`document.querySelector('.toast.error')`, 'why it failed');
@@ -6063,6 +6612,7 @@ test('an open terminal takes its new size and font at once, and tells its shell'
 
     // Changed while its task is behind Settings: it fits as soon as it shows again.
     await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="look"]');
     await resizeText(page, 'terminal_size', 1, 11);
     await openTask(page, 'ready');
     await page.waitFor(`window.vixenFake.callsOf('resize_terminal').length > 0`, 'the shell to hear its new size');
@@ -6087,6 +6637,7 @@ test('the code font is picked from a menu, and code shows in it at once', async 
     await page.waitFor(`document.querySelector('.diff-table')`, 'the changes');
     const family = () => page.eval<string>(`getComputedStyle(document.querySelector('.diff-table')).fontFamily`);
     await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="look"]');
     await page.click('[data-dropdown="code_font"]');
     expect(await page.eval(`[...document.querySelectorAll('[data-pref="code_font"]')].map((option) => option.innerText.trim())`)).toEqual([
         'SF Mono (default)',
@@ -6113,6 +6664,7 @@ test('a saved code font this Mac doesn’t have stays picked, falls back, and ca
     expect(await page.eval(`getComputedStyle(document.body).display`)).toBe('block');
     expect(await page.eval<string>(`getComputedStyle(document.querySelector('.diff-table')).fontFamily`)).toContain('"SF Mono", ui-monospace');
     await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="look"]');
     await page.click('[data-dropdown="code_font"]');
     expect(await page.eval(`document.querySelector('[data-pref="code_font"].selected').dataset.value`)).toBe(nasty);
     expect(await page.eval(`document.querySelectorAll('#settings img').length`)).toBe(0);
@@ -6189,6 +6741,7 @@ test('hidden whitespace changes are counted, shown on request, and still merged'
     await page.press('Enter');
 
     await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="look"]');
     await page.click('[data-toggle-pref="diff_hide_whitespace"]');
     await openTask(page, 'worker');
     await page.click('[data-agent-view="changes"]');
@@ -6247,6 +6800,7 @@ for (const scheme of ['dark', 'light'] as const) {
         const green = await colour();
         expect(green).toBe(scheme === 'dark' ? 'rgba(52, 211, 153, 0.14)' : 'rgba(21, 145, 63, 0.12)');
         await page.click('.nav-item[data-view="settings"]');
+        await page.click('[data-section="look"]');
         await page.click('[data-pref="diff_colors"][data-value="blue_orange"]');
         expect(await colour()).not.toBe(green);
         await openTask(page, 'ready');
@@ -6279,6 +6833,7 @@ test('Settings hides successful tool calls or all of them, never what the user h
     const page = await open({ agents: [task], transcripts: { calls: transcript } });
     const pick = async (value: string) => {
         await page.click('.nav-item[data-view="settings"]');
+        await page.click('[data-section="look"]');
         await page.click(`[data-pref="tool_calls"][data-value="${value}"]`);
         await page.click('.task-card[data-agent="calls"]');
         await page.waitFor(`document.querySelector('.permission')?.offsetParent`, 'the conversation');
@@ -6468,7 +7023,8 @@ test('settings are found by words people use for them', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');
     const first: Record<string, string> = {
-        'dark mode': 'Appearance',
+        'dark mode': 'Theme',
+        appearance: 'Theme',
         keybinding: 'Keyboard shortcuts',
         'font size': 'Interface text',
         'force résumé': '',
@@ -6759,6 +7315,31 @@ test('a row found in Storage stays in view and lit while the tasks above it are 
     expect(await page.onTop('#settings-content .lit .dropdown-button')).toBe(true);
 });
 
+test('each section of Settings has its name on top once, and its rows fit a narrow window with their switches in line', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await page.click('.nav-item[data-view="settings"]');
+    for (const id of await page.eval<string[]>(`[...document.querySelectorAll('#settings-nav [data-section]')].map((item) => item.dataset.section)`)) {
+        await page.click(`#settings-nav [data-section="${id}"]`);
+        const name = await page.text('.settings-title');
+        expect(name).toBe(await page.eval<string>(`document.querySelector('#settings-nav .active span').innerText`));
+        const titles = await page.eval<string[]>(`[...document.querySelectorAll('#settings-content h2')].filter((title) => title.offsetParent).map((title) => title.innerText)`);
+        expect(
+            titles.filter((title) => title === name),
+            id,
+        ).toHaveLength(1);
+        const squeezed = await page.eval<string[]>(
+            `[...document.querySelectorAll('#settings-content .settings-text')].filter((text) => text.offsetParent && text.getBoundingClientRect().width < 170).map((text) => text.innerText)`,
+        );
+        expect(squeezed, id).toEqual([]);
+        expect(await page.overflowsSideways(), id).toBe(false);
+    }
+    await page.click('[data-section="notifications"]');
+    const rights = await page.eval<number[]>(
+        `[...document.querySelectorAll('#settings-content :is(.toggle, [role="switch"]):not([hidden])')].map((item) => Math.round(item.getBoundingClientRect().right))`,
+    );
+    expect(new Set(rights).size, rights.join(', ')).toBe(1);
+});
+
 test('⌘K finds settings too, after the tasks, and opens the one picked', async () => {
     const page = await open();
     await page.press('k', { meta: true });
@@ -6767,9 +7348,9 @@ test('⌘K finds settings too, after the tasks, and opens the one picked', async
     await page.press('Escape');
     await page.press('k', { meta: true });
     await page.type('dark mode');
-    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Appearance')`, 'the setting');
+    await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('Theme')`, 'the setting');
     await page.press('Enter');
-    await page.waitFor(`${litRow} === 'Appearance'`, 'the row');
+    await page.waitFor(`${litRow} === 'Theme'`, 'the row');
     expect(await page.visible('#view-settings')).toBe(true);
     expect(await page.visible('#palette')).toBe(false);
 });
@@ -6824,6 +7405,7 @@ test('the side question button opens it empty, marks an answer that came while h
     await page.click('[data-action="side"]');
     await page.waitFor(`document.activeElement?.id === 'side-input'`, 'the box to take the keyboard');
     expect(await page.text('#side-body')).toContain('never interrupts');
+    expect((await page.box('#side-chat')).height, 'room for the answer from the start').toBeGreaterThan(400);
     await page.type('Is it tested?');
     await page.press('Enter');
     await page.waitFor(`document.querySelector('#side-status .spinner')`, 'the agent to look into it');
@@ -7249,6 +7831,48 @@ test('the bar stays in every view and with the panel closed, and an old answer a
     expect(await page.eval(top)).toBe(place);
 });
 
+test('Stop says at once that the agent is stopping, and asks it only once', async () => {
+    const page = await open({ agents: [agent({ id: 'busy', status: 'working', running: true, base_commit: 'abc' })], transcripts: { busy: [] } });
+    await openTask(page, 'busy');
+    await page.eval(`window.vixenFake.hold('stop_agent')`);
+    await page.click('#status-line [data-action="stop"]');
+    await page.waitFor(`document.querySelector('#status-line').innerText.trim() === 'Stopping…'`, 'it to say so before Rust answers');
+    await page.press('.', { meta: true });
+    await page.press('.', { meta: true });
+    await page.eval(`window.vixenFake.release('stop_agent')`);
+    // Still at work while it finishes up.
+    await page.eval(`window.vixenFake.emit('agent-changed', ${JSON.stringify(agent({ id: 'busy', status: 'working', running: true, base_commit: 'abc', cost_usd: 1 }))})`);
+    expect(await page.text('#status-line')).toBe('Stopping…');
+    expect(await page.calls('stop_agent')).toEqual([{ id: 'busy' }]);
+
+    await page.eval(`window.vixenFake.emit('agent-changed', ${JSON.stringify(agent({ id: 'busy', status: 'idle', base_commit: 'abc' }))})`);
+    await page.waitFor(`document.querySelector('#status-line').innerText.trim() === ''`, 'the line to go once it stopped');
+    // The next turn is an ordinary one, and a stop that fails can be tried again.
+    await page.eval(`window.vixenFake.emit('agent-changed', ${JSON.stringify(agent({ id: 'busy', status: 'working', running: true, base_commit: 'abc' }))})`);
+    await page.waitFor(`document.querySelector('#status-line [data-action="stop"]')`, 'Stop for the next turn');
+    await page.eval(`window.vixenFake.refuse('stop_agent', 'The agent isn’t running.', 1)`);
+    await page.click('#status-line [data-action="stop"]');
+    await page.waitFor(`document.querySelector('.toast.error') && document.querySelector('#status-line [data-action="stop"]')`, 'why, and Stop again');
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+});
+
+test('Stop in a side question says at once that it is stopping', async () => {
+    const side = { id: 'aside', project_id: 'shop', side_of: 'x', looking: true, running: true };
+    const page = await open({
+        agents: [agent({ id: 'x', status: 'working', running: true, base_commit: 'abc' }), agent({ ...side, status: 'working' })],
+        transcripts: { x: [], aside: [] },
+    });
+    await openTask(page, 'x');
+    await page.click('[data-action="side"]');
+    await page.waitFor(`document.querySelector('[data-side="stop"]')`, 'the side question at work');
+    await page.click('[data-side="stop"]');
+    await page.waitFor(`document.querySelector('#side-status').innerText.trim() === 'Stopping…'`, 'it to say so');
+    expect(await page.calls('stop_agent')).toEqual([{ id: 'aside' }]);
+    expect(await page.text('#status-line'), 'the task itself goes on').not.toContain('Stopping');
+    await page.eval(`window.vixenFake.emit('agent-changed', ${JSON.stringify(agent({ ...side, running: false, status: 'idle' }))})`);
+    await page.waitFor(`!document.querySelector('#side-status').innerText.includes('Stopping')`, 'the line to go once it stopped');
+});
+
 test('Ask Agent to Merge shows its message first, and sends it as changed', async () => {
     const page = await open({ agents: [withPullRequest(prTask, { ...green, conflicts: true })], branches: { pr: branch({ merge_method: 'squash' }) }, transcripts: { pr: [] } });
     await openTask(page, 'pr');
@@ -7257,6 +7881,8 @@ test('Ask Agent to Merge shows its message first, and sends it as changed', asyn
     await page.clickText('.context-item', 'Ask Agent to Merge…');
     const field = `document.querySelector('#dialog-body textarea')`;
     await page.waitFor(`${field}?.value.includes('gh pr merge --squash')`, 'the message');
+    expect(await page.eval<string>(`document.querySelector('.branch-route code:last-child').textContent`), 'where it goes').toBe('main');
+    expect(await page.eval<boolean>(`${field}.selectionStart === ${field}.value.length`), 'the first key doesn’t replace it').toBe(true);
     expect(await page.calls('send_to_agent')).toEqual([]);
     await page.eval(`${field}.value = 'Merge it, but keep the old header.'`);
     await page.clickText('#dialog-actions button', 'Send');
@@ -7357,6 +7983,7 @@ test('the Agents settings are in groups with room, and nothing in them is cut of
     const page = await open({}, { width: 1000, height: 700 });
     await openSettings(page, 'agents');
     expect(await page.eval(`[...document.querySelectorAll('#settings-content h2')].map((title) => title.innerText)`)).toEqual([
+        'Agents',
         'Model',
         'Permissions',
         'Starting tasks',

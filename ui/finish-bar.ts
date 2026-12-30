@@ -76,7 +76,7 @@ export function renderFinishBar(): void {
 function barHtml(bar: Logic.Bar, id: string, url: string, head: string): string {
     const chip = bar.chip
         ? `<a class="finish-chip" href="#" data-href="${escapeHtml(url)}" title="Open the pull request on GitHub">${agentIcons.pullRequest}${escapeHtml(bar.chip)}</a>`
-        : '';
+        : `<span class="finish-icon" aria-hidden="true">${agentIcons.branch}</span>`;
     return `
         <div class="finish-bar finish-${bar.tint}" data-state="${bar.state}" role="group" aria-label="Finish this task">
             ${chip}

@@ -57,7 +57,7 @@ function shell(): string {
         <div class="code-graph-top" data-tauri-drag-region>
             <div class="code-graph-title" data-tauri-drag-region>Code map <span>${escapeHtml(graphState.projectName)}</span></div>
             <input class="input code-graph-search" id="graph-search" type="text" placeholder="Find a file or definition" autocomplete="off" spellcheck="false">
-            <label class="code-graph-toggle" title="Also show the functions, types and constants each file defines."><input type="checkbox" id="graph-definitions" ${graphState.definitions ? 'checked' : ''}> Definitions</label>
+            <label class="code-graph-toggle" title="Also show the functions, types and constants each file defines."><input type="checkbox" role="switch" id="graph-definitions" ${graphState.definitions ? 'checked' : ''}> Definitions</label>
             <span class="code-graph-stats" id="graph-stats"></span>
             <button class="button button-ghost" type="button" data-graph-close>Close</button>
         </div>
