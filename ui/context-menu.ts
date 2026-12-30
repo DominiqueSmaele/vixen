@@ -65,6 +65,8 @@ let restoreFocus: HTMLElement | null = null;
 let clicking: Element | null = null;
 /** The button the open menu was opened from, if any. */
 let opener: Element | null = null;
+/** Whether the open menu marked its button as open, to take that away again. */
+let lit = false;
 /** A button whose press just closed its own menu: its click mustn't open the menu again. */
 let swallow: Element | null = null;
 
@@ -88,6 +90,8 @@ function close(): void {
     if (!menu) return;
     menu.remove();
     menu = null;
+    if (lit) opener?.removeAttribute('aria-expanded');
+    lit = false;
     opener = null;
     document.removeEventListener('keydown', onKey, true);
 }
@@ -121,6 +125,17 @@ function openOver(button: Element, items: MenuEntry[]): void {
     open(box.left, box.bottom + 4, items, box.top - 6);
 }
 
+/** Show a menu of items under a box, such as a split button, their right edges in line; at least as wide with `fill`. */
+function openUnder(box: DOMRect, items: MenuEntry[], fill = false): void {
+    open(box.left, box.bottom + 4, items);
+    if (!menu) return;
+    if (fill) menu.style.minWidth = `${box.width}px`;
+    menu.style.left = `${Math.max(6, box.right - menu.offsetWidth)}px`;
+    // With no room under it, over it, rather than on top of it.
+    const over = box.top - 4 - menu.offsetHeight;
+    if (box.bottom + menu.offsetHeight + 10 > window.innerHeight && over >= 6) menu.style.top = `${over}px`;
+}
+
 /** Show a menu of items at a point in the window; with `above`, ending there instead if it fits. */
 function open(x: number, y: number, items: MenuEntry[], above = 0): void {
     close();
@@ -129,7 +144,8 @@ function open(x: number, y: number, items: MenuEntry[], above = 0): void {
 
     const shown = document.createElement('div');
     menu = shown;
-    menu.className = 'context-menu';
+    const icons = list.some((item) => item !== SEPARATOR && 'icon' in item && item.icon);
+    menu.className = `context-menu ${icons ? 'with-icons' : ''}`;
     menu.setAttribute('role', 'menu');
     menu.innerHTML = list
         .map((item, index) =>
@@ -138,7 +154,7 @@ function open(x: number, y: number, items: MenuEntry[], above = 0): void {
                 : 'note' in item
                   ? `<p class="context-note">${escapeHtml(item.label)}</p>`
                   : `<button class="context-item ${item.danger ? 'danger' : ''} ${item.help ? 'with-help' : ''}" role="${item.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}" ${item.checked === undefined ? '' : `aria-checked="${item.checked}"`} data-index="${index}" ${item.disabled ? 'disabled' : ''}>
-                       ${item.icon ?? ''}<span>${escapeHtml(item.label)}${item.help ? `<small>${escapeHtml(item.help)}</small>` : ''}</span>${item.shortcut ? `<span class="context-shortcut">${escapeHtml(item.shortcut)}</span>` : ''}${item.checked ? `<span class="context-check">${CHECK}</span>` : ''}
+                       ${item.icon ?? (icons ? '<span class="context-no-icon"></span>' : '')}<span class="context-label">${escapeHtml(item.label)}${item.help ? `<small>${escapeHtml(item.help)}</small>` : ''}</span>${item.shortcut ? `<span class="context-shortcut">${escapeHtml(item.shortcut)}</span>` : ''}${item.checked ? `<span class="context-check">${CHECK}</span>` : ''}
                    </button>`,
         )
         .join('');
@@ -156,6 +172,8 @@ function open(x: number, y: number, items: MenuEntry[], above = 0): void {
     menu.addEventListener('contextmenu', (event) => event.preventDefault());
     document.body.appendChild(menu);
     opener = clicking;
+    lit = opener?.getAttribute('aria-haspopup') === 'menu' && !opener.hasAttribute('aria-expanded');
+    if (lit) opener?.setAttribute('aria-expanded', 'true');
 
     const { left, top } = place(x, y, shown.offsetWidth, shown.offsetHeight, window.innerWidth, window.innerHeight);
     shown.style.left = `${left}px`;
@@ -313,7 +331,14 @@ export function installContextMenu() {
     );
     window.addEventListener('blur', close);
     window.addEventListener('resize', close);
-    document.addEventListener('scroll', close, true);
+    document.addEventListener(
+        'scroll',
+        (event) => {
+            // A menu taller than the window scrolls itself; anything else that scrolls leaves it behind.
+            if (event.target !== menu) close();
+        },
+        true,
+    );
 }
 
-export const ContextMenu = { SEPARATOR, tidy, join, place, register, offerEverywhere, open, openOver, close, copyQuietly, linkAndSelectionItems };
+export const ContextMenu = { SEPARATOR, tidy, join, place, register, offerEverywhere, open, openOver, openUnder, close, copyQuietly, linkAndSelectionItems };

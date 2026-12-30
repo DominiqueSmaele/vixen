@@ -1002,14 +1002,19 @@ function sidePanelHtml(agent: AgentView): string {
     const looking = Agents.worktreeState(agent) === 'looking';
     return `
         <div class="panel-section">
-            <button class="panel-row" data-open-in="finder" ${ready ? '' : 'disabled'} title="Show ${escapeHtml(agent.worktree)} in Finder">${agentIcons.folder}<span class="panel-name">${escapeHtml(project?.name ?? '')}</span></button>
             ${menuRowHtml('open-in', agentIcons.editor, 'Open in…', !ready)}
-            ${Agents.isScratch(project) ? '' : `<button class="panel-row" data-action="project-settings">${agentIcons.gear}<span>Project settings</span></button>`}
-            ${Agents.isScratch(project) ? '' : `<button class="panel-row" data-action="project-env" title="The project’s own .env, which new tasks copy">${agentIcons.key}<span>Edit .env</span></button>`}
             <button class="panel-row" data-action="run-again" title="Start again with this task's first message">${agentIcons.repeat}<span>Run again</span></button>
             ${agent.role === 'reviewer' ? '' : `<button class="panel-row" data-action="fork" ${Agents.canFork(agent) ? '' : 'disabled'} title="A new task from this one as it is now">${agentIcons.fork}<span>Fork</span></button>`}
             ${looking ? `<div class="panel-row static" title="Gets its own worktree once it changes something">${agentIcons.branch}<span>No worktree yet</span></div>` : ''}
         </div>
+        ${
+            Agents.isScratch(project)
+                ? ''
+                : `<div class="panel-section">
+            <button class="panel-row" data-action="project-settings">${agentIcons.gear}<span>Project settings</span></button>
+            <button class="panel-row" data-action="project-env" title="The project’s own .env, which new tasks copy">${agentIcons.key}<span>Edit .env</span></button>
+        </div>`
+        }
         ${appSectionHtml(agent, ready)}
         ${actionsSectionHtml(agent)}
         ${standingHtml(agent)}
@@ -1044,7 +1049,7 @@ function worktreeRowsHtml(agent: AgentView, totals: ReturnType<typeof Agents.dif
     const changed = totals && (totals.additions || totals.deletions);
     const compared = comparisonsOf(agent).length;
     return `
-            <div class="panel-row static" title="${escapeHtml(agent.branch)}, branched from ${escapeHtml(agent.base_branch)}">${agentIcons.branch}<span class="mono panel-branch">${escapeHtml(agent.branch)}</span></div>
+            ${copyRowHtml(agentIcons.branch, 'branch name', agent.branch, `Branched from ${agent.base_branch}. Click to copy.`)}
             ${belowRowHtml(agent)}
             <button class="panel-row" data-agent-view="changes">${agentIcons.diff}<span>Changes</span>
                 <span class="panel-value">${changed ? `<span class="additions">+${totals.additions}</span> <span class="deletions">−${totals.deletions}</span>` : totals ? 'None' : agentState.diffLoading ? '<span class="spinner"></span>' : ''}</span>
@@ -1059,6 +1064,13 @@ function belowRowHtml(agent: AgentView): string {
     return `<button class="panel-row" data-open-agent="${escapeHtml(below.id)}" title="Merges into ${escapeHtml(below.branch)} until that task is merged">${agentIcons.layers}<span>Builds on</span><span class="panel-value panel-text">${escapeHtml(below.title)}</span></button>`;
 }
 
+/** A panel row with a name to copy, shown whole in its tooltip as it may not fit. */
+function copyRowHtml(icon: string, name: string, copied: string, title: string, label = ''): string {
+    const value = escapeHtml(copied);
+    const text = label ? `<span>${label}</span><span class="panel-value panel-text mono">${value}</span>` : `<span class="mono panel-branch">${value}</span>`;
+    return `<button type="button" class="panel-row panel-copy" data-copy="${value}" aria-label="${escapeHtml(`Copy ${name}: ${copied}`)}" title="${value}\n${escapeHtml(title)}">${icon}${text}<span class="panel-copy-icon" aria-hidden="true">${agentIcons.copy}</span></button>`;
+}
+
 /** A panel row that opens a menu of what can be done there. */
 function menuRowHtml(menu: string, icon: string, label: string, disabled = false, extra = ''): string {
     return `<button class="panel-row panel-menu-row" data-panel-menu="${menu}" ${disabled ? 'disabled' : ''} aria-haspopup="menu">${icon}<span>${label}</span>${extra}<span class="panel-chevron">${agentIcons.chevron}</span></button>`;
@@ -1069,8 +1081,8 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
     const finish = canFinishNow(agent);
     const parent = parentOf(agent);
     const run = (action: string) => () => handleAction(action, agent);
-    const discard = (label: string) => ({ label, danger: true, run: run('discard') });
-    const archive = { label: 'Archive…', hidden: !!agent.parent_id, disabled: once.has(finishKey(agent.id)), run: run('archive') };
+    const discard = (label: string) => ({ label, icon: agentIcons.trash, danger: true, run: run('discard') });
+    const archive = { label: 'Archive…', icon: agentIcons.archive, hidden: !!agent.parent_id, disabled: once.has(finishKey(agent.id)), run: run('archive') };
     // No project's repository is Vixen's own, with nowhere to push to.
     const scratch = Agents.isScratch(projectOf(agent));
     const branch = branchOf(agent.id);
@@ -1082,47 +1094,58 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
             return openInItems((target) => call('open_agent_in', { id: agent.id, target }), !agent.base_commit);
         case 'app':
             return [
-                { label: 'Preview Beside Chat', disabled: !agent.base_commit, run: () => showBrowser(agent, true) },
-                { label: 'Preview in Your Browser', disabled: !agent.base_commit, run: run('preview') },
-                { label: 'Show Logs', disabled: !agent.base_commit, run: run('dev-logs') },
-                { label: 'Stop App', hidden: !agent.dev_server, run: run('dev-stop') },
+                { label: 'Preview Beside Chat', icon: agentIcons.panel, disabled: !agent.base_commit, run: () => showBrowser(agent, true) },
+                { label: 'Preview in Your Browser', icon: agentIcons.globe, disabled: !agent.base_commit, run: run('preview') },
+                { label: 'Show Logs', icon: agentIcons.logs, disabled: !agent.base_commit, run: run('dev-logs') },
+                { label: 'Stop App', icon: agentIcons.stopSquare, hidden: !agent.dev_server, run: run('dev-stop') },
             ];
         case 'actions':
             return actionMenuEntries(agent);
         case 'update':
             return [
-                { label: `Update from ${agent.base_branch}`, disabled: !finish, run: run('update-from-base') },
-                { label: 'Ask Agent to Update', disabled: !agent.base_commit, run: run('ask-update') },
+                { label: `Update from ${agent.base_branch}`, icon: agentIcons.branch, disabled: !finish, run: run('update-from-base') },
+                { label: 'Ask Agent to Update', icon: agentIcons.chat, disabled: !agent.base_commit, run: run('ask-update') },
             ];
         case 'finish':
             if (agent.role === 'reviewer')
-                return [{ label: 'Send Review to Agent', disabled: !(finish && parent), run: run('send-review') }, ContextMenu.SEPARATOR, discard('Discard Review')];
+                return [
+                    { label: 'Send Review to Agent', icon: agentIcons.send, disabled: !(finish && parent), run: run('send-review') },
+                    ContextMenu.SEPARATOR,
+                    discard('Discard Review'),
+                ];
             if (agent.role === 'worker') {
                 return [
-                    { label: 'Commit', disabled: !finish, run: run('commit') },
-                    { label: 'Commit and Merge into Lead', disabled: !(finish && parent), run: run('merge') },
-                    { label: 'Review Changes', disabled: !Agents.canReview(agent, agentState.agents), run: run('review') },
+                    { label: 'Commit', icon: agentIcons.check, disabled: !finish, run: run('commit') },
+                    { label: 'Commit and Merge into Lead', icon: agentIcons.merge, disabled: !(finish && parent), run: run('merge') },
+                    { label: 'Review Changes', icon: agentIcons.review, disabled: !Agents.canReview(agent, agentState.agents), run: run('review') },
                     ContextMenu.SEPARATOR,
                     discard('Discard'),
                 ];
             }
             return [
-                { label: 'Commit', disabled: !finish, run: run('commit') },
-                { label: 'Commit and Push', hidden: scratch || branch?.to_push === null, disabled: !finish, run: run('push') },
+                { label: 'Commit', icon: agentIcons.check, disabled: !finish, run: run('commit') },
+                { label: 'Commit and Push', icon: agentIcons.send, hidden: scratch || branch?.to_push === null, disabled: !finish, run: run('push') },
                 {
                     label: agent.pull_request ? 'Commit and Push to Pull Request' : 'Commit, Push and Open Pull Request',
+                    icon: agentIcons.pullRequest,
                     hidden: noPullRequest,
                     disabled: !finish,
                     run: run('pull-request'),
                 },
-                { label: wording?.menu ?? '', hidden: !wording, disabled: !finish, run: run('merge') },
-                { label: 'Ask Agent to Merge…', hidden: !Finish.canAskToMerge({ task: agent, branch, scratch }), disabled: !finish, run: () => askToMerge(agent).catch(() => {}) },
-                { label: 'Review Changes', disabled: !Agents.canReview(agent, agentState.agents), run: run('review') },
+                { label: wording?.menu ?? '', icon: agentIcons.merge, hidden: !wording, disabled: !finish, run: run('merge') },
+                {
+                    label: 'Ask Agent to Merge…',
+                    icon: agentIcons.chat,
+                    hidden: !Finish.canAskToMerge({ task: agent, branch, scratch }),
+                    disabled: !finish,
+                    run: () => askToMerge(agent).catch(() => {}),
+                },
+                { label: 'Review Changes', icon: agentIcons.review, disabled: !Agents.canReview(agent, agentState.agents), run: run('review') },
                 ContextMenu.SEPARATOR,
-                { label: 'New Task on Top…', disabled: !Agents.stackable([agent], agent.project_id).length, run: run('new-task-on-top') },
+                { label: 'New Task on Top…', icon: agentIcons.layers, disabled: !Agents.stackable([agent], agent.project_id).length, run: run('new-task-on-top') },
                 ContextMenu.SEPARATOR,
-                { label: 'Merge When Ready', checked: Agents.mergesWhenReady(agent, false), run: () => setMergeWhenReady(agent, false) },
-                { label: 'Merge When Ready, After a Review', checked: Agents.mergesWhenReady(agent, true), run: () => setMergeWhenReady(agent, true) },
+                { label: 'Merge When Ready', icon: agentIcons.clock, checked: Agents.mergesWhenReady(agent, false), run: () => setMergeWhenReady(agent, false) },
+                { label: 'Merge When Ready, After a Review', icon: agentIcons.review, checked: Agents.mergesWhenReady(agent, true), run: () => setMergeWhenReady(agent, true) },
                 ContextMenu.SEPARATOR,
                 archive,
                 discard('Discard'),
@@ -1161,7 +1184,7 @@ function showRowBusy(menu: string, text: string): void {
 /** Open a panel row's menu just under it. */
 function openPanelMenu(row: HTMLElement, agent: AgentView): void {
     const box = (row.closest('.panel-split, .finish-actions') ?? row).getBoundingClientRect();
-    ContextMenu.open(box.left, box.bottom + 4, panelMenuItems(row.dataset.panelMenu, agent));
+    ContextMenu.openUnder(box, panelMenuItems(row.dataset.panelMenu, agent), row.matches('.panel-row'));
 }
 
 /** Warnings about conflicts to come: other agents changing the same files, and a base branch that moved on. */
@@ -1229,8 +1252,8 @@ function appSectionHtml(agent: AgentView, ready: boolean): string {
                       )
                     : ''
             }
-            ${env.database ? `<div class="panel-row static" title="Its own ${env.database.connection === 'pgsql' ? 'PostgreSQL' : 'MySQL'} database, dropped when the agent is merged or discarded">${agentIcons.database}<span>Database</span><span class="panel-value panel-text mono" title="${escapeHtml(env.database.name)}">${escapeHtml(env.database.name)}</span></div>` : ''}
-            ${env.mail_user ? `<div class="panel-row static" title="Mail its app sends is tagged with this SMTP username: ${escapeHtml(env.mail_user)}">${agentIcons.mail}<span>Mail as</span><span class="panel-value panel-text mono">${escapeHtml(env.mail_user)}</span></div>` : ''}
+            ${env.database ? copyRowHtml(agentIcons.database, 'database name', env.database.name, `Its own ${env.database.connection === 'pgsql' ? 'PostgreSQL' : 'MySQL'} database, dropped when the agent is merged or discarded. Click to copy.`, 'Database') : ''}
+            ${env.mail_user ? copyRowHtml(agentIcons.mail, 'mail username', env.mail_user, 'The SMTP username its app sends mail with. Click to copy.', 'Mail as') : ''}
         </div>`;
 }
 
@@ -5100,9 +5123,9 @@ async function initAgents(): Promise<void> {
 // ---- Right-click menus ----------------------------------------------------------------------
 
 const openInItems = (open: (target: string) => unknown, disabled = false): MenuEntry[] => [
-    { label: 'Open in VS Code', disabled, run: () => open('editor') },
-    { label: 'Open in Terminal', disabled, run: () => open('terminal') },
-    { label: 'Show in Finder', disabled, run: () => open('finder') },
+    { label: 'Open in VS Code', icon: agentIcons.editor, disabled, run: () => open('editor') },
+    { label: 'Open in Terminal', icon: agentIcons.terminal, disabled, run: () => open('terminal') },
+    { label: 'Show in Finder', icon: agentIcons.folder, disabled, run: () => open('finder') },
 ];
 
 /**
@@ -5126,16 +5149,17 @@ function listingItems(agent: AgentView, at: { x: number; y: number }): MenuEntry
     return [
         {
             label: agent.pinned ? 'Unpin' : 'Pin',
+            icon: agentIcons.pin,
             shortcut: agent.id === agentState.selectedAgentId ? currentShortcuts()['pin-task'] : undefined,
             hidden: !!agent.parent_id,
             run: () => togglePin(agent),
         },
-        { label: 'Bring Back', shortcut: holdKeys, hidden: !held, run: () => bringBack(agent) },
-        { label: 'Put on Hold', shortcut: holdKeys, hidden: held || !!agent.parent_id, disabled: !canHoldNow(agent), run: () => holdAgent(agent, null) },
-        { label: 'Snooze…', hidden: held || !!agent.parent_id, disabled: !canHoldNow(agent), run: () => ContextMenu.open(at.x, at.y, snoozeItems(agent)) },
-        { label: 'Mark Unread', hidden: agent.unseen, disabled: agent.status !== 'idle' && agent.status !== 'failed', run: () => markUnread(agent) },
-        { label: 'Rename…', run: () => renameAgent(agent) },
-        { label: 'Regenerate Title', disabled: once.has(retitleKey(agent.id)), run: () => regenerateTitle(agent) },
+        { label: 'Bring Back', icon: agentIcons.undo, shortcut: holdKeys, hidden: !held, run: () => bringBack(agent) },
+        { label: 'Put on Hold', icon: agentIcons.pause, shortcut: holdKeys, hidden: held || !!agent.parent_id, disabled: !canHoldNow(agent), run: () => holdAgent(agent, null) },
+        { label: 'Snooze…', icon: agentIcons.clock, hidden: held || !!agent.parent_id, disabled: !canHoldNow(agent), run: () => ContextMenu.open(at.x, at.y, snoozeItems(agent)) },
+        { label: 'Mark Unread', icon: agentIcons.mail, hidden: agent.unseen, disabled: agent.status !== 'idle' && agent.status !== 'failed', run: () => markUnread(agent) },
+        { label: 'Rename…', icon: agentIcons.compose, run: () => renameAgent(agent) },
+        { label: 'Regenerate Title', icon: agentIcons.refresh, disabled: once.has(retitleKey(agent.id)), run: () => regenerateTitle(agent) },
     ];
 }
 
@@ -5154,21 +5178,21 @@ function titleMenuEntries(): MenuEntry[] {
     const project = projectOf(task);
     const scratch = Agents.isScratch(project);
     const entries = agentState.transcripts[task.id];
-    const start: MenuEntry[] = [{ label: 'Find in Conversation…', shortcut: currentShortcuts()['find-in-task'], run: findInConversation }];
+    const start: MenuEntry[] = [{ label: 'Find in Conversation…', icon: agentIcons.search, shortcut: currentShortcuts()['find-in-task'], run: findInConversation }];
     const copy: MenuEntry[] = [
-        { label: 'Copy Branch Name', run: () => copyText(task.branch) },
-        { label: 'Copy Worktree Path', hidden: !agent, disabled: !agent?.base_commit, run: () => copyText(task.worktree) },
-        { label: 'Copy Conversation as Markdown', disabled: !entries?.length, run: () => copyText(Title.conversationMarkdown(task.title, entries ?? [])) },
+        { label: 'Copy Branch Name', icon: agentIcons.copy, run: () => copyText(task.branch) },
+        { label: 'Copy Worktree Path', icon: agentIcons.copy, hidden: !agent, disabled: !agent?.base_commit, run: () => copyText(task.worktree) },
+        { label: 'Copy Conversation as Markdown', icon: agentIcons.copy, disabled: !entries?.length, run: () => copyText(Title.conversationMarkdown(task.title, entries ?? [])) },
     ];
     if (!agent) return ContextMenu.join([start, copy, archived && archivedItems(archived)]);
     return ContextMenu.join([
-        [...start, { label: `New Agent on ${agent.base_branch}`, hidden: scratch || !!agent.parent_id, run: () => newTaskOnBase(agent) }],
+        [...start, { label: `New Agent on ${agent.base_branch}`, icon: agentIcons.plus, hidden: scratch || !!agent.parent_id, run: () => newTaskOnBase(agent) }],
         listingItems(agent, titleMenuPlace()),
         copy,
-        [{ label: 'Project Settings…', hidden: scratch || !project, run: () => editProjectSettings(agent.project_id) }],
+        [{ label: 'Project Settings…', icon: agentIcons.gear, hidden: scratch || !project, run: () => editProjectSettings(agent.project_id) }],
         [
-            { label: 'Archive…', hidden: !!agent.parent_id, disabled: once.has(finishKey(agent.id)), run: () => withAgent(agent.id, archiveAgent) },
-            { label: 'Discard…', danger: true, disabled: agentState.removing.has(agent.id), run: () => withAgent(agent.id, discardAgent) },
+            { label: 'Archive…', icon: agentIcons.archive, hidden: !!agent.parent_id, disabled: once.has(finishKey(agent.id)), run: () => withAgent(agent.id, archiveAgent) },
+            { label: 'Discard…', icon: agentIcons.trash, danger: true, disabled: agentState.removing.has(agent.id), run: () => withAgent(agent.id, discardAgent) },
         ],
     ]);
 }
@@ -5188,15 +5212,16 @@ ContextMenu.register('.task-card[data-agent]', (card, event) => {
     const finish = canFinishNow(agent);
     const scratch = Agents.isScratch(projectOf(agent));
     return [
-        { label: 'Open', hidden: agent.id === agentState.selectedAgentId, run: () => selectAgent(agent.id) },
+        { label: 'Open', icon: agentIcons.corner, hidden: agent.id === agentState.selectedAgentId, run: () => selectAgent(agent.id) },
         ContextMenu.SEPARATOR,
         ...listingItems(agent, { x: event.clientX, y: event.clientY }),
         ContextMenu.SEPARATOR,
         ...openInItems((target) => call('open_agent_in', { id: agent.id, target }), !agent.base_commit),
-        { label: 'Open Pull Request', hidden: !agent.pull_request, run: () => call('open_url', { url: agent.pull_request }) },
+        { label: 'Open Pull Request', icon: agentIcons.pullRequest, hidden: !agent.pull_request, run: () => call('open_url', { url: agent.pull_request }) },
         ContextMenu.SEPARATOR,
         {
             label: 'Preview Beside Chat',
+            icon: agentIcons.panel,
             hidden: !agent.env?.port,
             disabled: !agent.base_commit,
             run: () =>
@@ -5205,37 +5230,58 @@ ContextMenu.register('.task-card[data-agent]', (card, event) => {
                     if (opened) showBrowser(opened, true);
                 }),
         },
-        { label: 'Preview in Your Browser', hidden: !agent.env?.port, disabled: !agent.base_commit, run: () => withAgent(agent.id, () => previewAgent(agent)) },
+        {
+            label: 'Preview in Your Browser',
+            icon: agentIcons.globe,
+            hidden: !agent.env?.port,
+            disabled: !agent.base_commit,
+            run: () => withAgent(agent.id, () => previewAgent(agent)),
+        },
         ContextMenu.SEPARATOR,
-        { label: 'Copy Branch Name', run: () => copyText(agent.branch) },
-        { label: 'Copy Worktree Path', disabled: !agent.base_commit, run: () => copyText(agent.worktree) },
+        { label: 'Copy Branch Name', icon: agentIcons.copy, run: () => copyText(agent.branch) },
+        { label: 'Copy Worktree Path', icon: agentIcons.copy, disabled: !agent.base_commit, run: () => copyText(agent.worktree) },
         ContextMenu.SEPARATOR,
-        { label: 'Fork', hidden: agent.role === 'reviewer', disabled: !Agents.canFork(agent), run: () => forkAgent(agent, null).catch(() => {}) },
-        { label: 'Stop', hidden: !busy, run: () => call('stop_agent', { id: agent.id }) },
-        { label: 'Review Changes', hidden: agent.role === 'reviewer', disabled: !Agents.canReview(agent, agentState.agents), run: () => reviewAgent(agent).catch(() => {}) },
-        { label: 'Send Review to Agent', hidden: agent.role !== 'reviewer', disabled: !finish, run: () => call('send_review', { id: agent.id }).catch(() => {}) },
-        { label: 'Commit', hidden: agent.role === 'reviewer', disabled: !finish, run: () => withAgent(agent.id, () => commitAgent(false).catch(() => {})) },
+        { label: 'Fork', icon: agentIcons.fork, hidden: agent.role === 'reviewer', disabled: !Agents.canFork(agent), run: () => forkAgent(agent, null).catch(() => {}) },
+        { label: 'Stop', icon: agentIcons.stopSquare, hidden: !busy, run: () => call('stop_agent', { id: agent.id }) },
+        {
+            label: 'Review Changes',
+            icon: agentIcons.review,
+            hidden: agent.role === 'reviewer',
+            disabled: !Agents.canReview(agent, agentState.agents),
+            run: () => reviewAgent(agent).catch(() => {}),
+        },
+        {
+            label: 'Send Review to Agent',
+            icon: agentIcons.send,
+            hidden: agent.role !== 'reviewer',
+            disabled: !finish,
+            run: () => call('send_review', { id: agent.id }).catch(() => {}),
+        },
+        { label: 'Commit', icon: agentIcons.check, hidden: agent.role === 'reviewer', disabled: !finish, run: () => withAgent(agent.id, () => commitAgent(false).catch(() => {})) },
         {
             label: 'Commit & Push',
+            icon: agentIcons.send,
             hidden: agent.role === 'reviewer' || agent.role === 'worker' || scratch,
             disabled: !finish,
             run: () => withAgent(agent.id, () => commitAgent(true).catch(() => {})),
         },
         {
             label: `${mergeWordingOf(agent)?.menu ?? ''}…`,
+            icon: agentIcons.merge,
             hidden: !mergeWordingOf(agent),
             disabled: !finish,
             run: () => withAgent(agent.id, mergeAgent),
         },
         {
             label: agent.pull_request ? 'Commit & Push to Pull Request…' : 'Commit, Push & Open Pull Request…',
+            icon: agentIcons.pullRequest,
             hidden: agent.role === 'reviewer' || agent.role === 'worker' || scratch || (!agent.pull_request && branchOf(agent.id)?.pull_requests === false),
             disabled: !finish,
             run: () => withAgent(agent.id, openPullRequest),
         },
         ContextMenu.SEPARATOR,
-        { label: 'Archive…', hidden: !!agent.parent_id, disabled: once.has(finishKey(agent.id)), run: () => withAgent(agent.id, archiveAgent) },
-        { label: 'Discard…', danger: true, run: () => withAgent(agent.id, discardAgent) },
+        { label: 'Archive…', icon: agentIcons.archive, hidden: !!agent.parent_id, disabled: once.has(finishKey(agent.id)), run: () => withAgent(agent.id, archiveAgent) },
+        { label: 'Discard…', icon: agentIcons.trash, danger: true, run: () => withAgent(agent.id, discardAgent) },
     ];
 });
 
@@ -5243,8 +5289,8 @@ ContextMenu.register('.archived-card[data-archived]', (card) => {
     const task = agentState.archived.find((candidate) => candidate.id === card.dataset.archived);
     if (!task) return [];
     return [
-        { label: 'Open', hidden: task.id === agentState.selectedAgentId, run: () => selectAgent(task.id) },
-        { label: 'Copy Branch Name', run: () => copyText(task.branch) },
+        { label: 'Open', icon: agentIcons.corner, hidden: task.id === agentState.selectedAgentId, run: () => selectAgent(task.id) },
+        { label: 'Copy Branch Name', icon: agentIcons.copy, run: () => copyText(task.branch) },
         ContextMenu.SEPARATOR,
         ...archivedItems(task),
     ];
@@ -5253,8 +5299,8 @@ ContextMenu.register('.archived-card[data-archived]', (card) => {
 /** What brings an archived task back, or takes it away for good. */
 function archivedItems(task: ArchivedTask): MenuEntry[] {
     return [
-        { label: 'Restore', disabled: !Archive.canRestore(task), run: () => restoreArchived(task) },
-        { label: 'Delete…', danger: true, run: () => deleteArchived(task) },
+        { label: 'Restore', icon: agentIcons.undo, disabled: !Archive.canRestore(task), run: () => restoreArchived(task) },
+        { label: 'Delete…', icon: agentIcons.trash, danger: true, run: () => deleteArchived(task) },
     ];
 }
 
@@ -5270,8 +5316,8 @@ function projectMenuEntries(id: string | undefined): MenuEntry[] {
         ContextMenu.SEPARATOR,
         ...openInItems((target) => call('open_project_in', { projectId: project.id, target })),
         { label: 'Copy Path', run: () => copyText(project.path) },
-        { label: 'Rename…', run: () => renameProject(project.id).catch(() => {}) },
-        { label: 'Project Settings…', run: () => editProjectSettings(project.id) },
+        { label: 'Rename…', icon: agentIcons.compose, run: () => renameProject(project.id).catch(() => {}) },
+        { label: 'Project Settings…', icon: agentIcons.gear, run: () => editProjectSettings(project.id) },
         { label: 'Edit .env…', run: () => editProjectEnv(project.id).catch(() => {}) },
         { label: 'Code Map', run: () => void openCodeGraph(project.id, Agents.projectTitle(project.name)) },
         ContextMenu.SEPARATOR,
@@ -5355,12 +5401,12 @@ ContextMenu.register('.diff-file summary[data-path]', (summary) => {
     ];
 });
 
-ContextMenu.register('.side-panel .panel-row.static:has(.panel-branch)', () => {
+ContextMenu.register('.side-panel .panel-row:has(.panel-branch)', () => {
     const agent = selectedAgent();
     return agent
         ? [
-              { label: 'Copy Branch Name', run: () => copyText(agent.branch) },
-              { label: `Copy Base Branch (${agent.base_branch})`, run: () => copyText(agent.base_branch) },
+              { label: 'Copy Branch Name', icon: agentIcons.copy, run: () => copyText(agent.branch) },
+              { label: `Copy Base Branch (${agent.base_branch})`, icon: agentIcons.copy, run: () => copyText(agent.base_branch) },
           ]
         : [];
 });

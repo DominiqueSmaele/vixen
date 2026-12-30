@@ -1205,6 +1205,49 @@ test('a task that used tokens says so while the code map saved it nothing', asyn
     expect(await page.text('#panel-code-map-saved')).toMatch(/Saved\s+Nothing yet/);
 });
 
+test('the panel beside a task copies its names, and its menus line up with what opened them', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.waitFor(`document.querySelector('.panel-copy .panel-branch')`, 'the branch');
+    await page.eval(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { window.copied = text; } } })`);
+    await page.click('.panel-copy:has(.panel-branch)');
+    await page.waitFor(`window.copied === 'vixen/add-a-confirmation-page-after-signing-up'`, 'the whole branch name');
+    await page.clickText('.panel-copy', 'Database');
+    await page.waitFor(`window.copied.startsWith('shop_add_a_confirmation')`, 'the database name');
+
+    for (const [button, box] of [
+        ['[data-panel-menu="finish"]', '.finish-actions'],
+        ['[data-panel-menu="app"]', '[data-panel-menu="app"]'],
+    ]) {
+        await page.click(button);
+        await page.waitFor(`document.querySelector('.context-menu')`, 'the menu');
+        const right = (selector: string) => page.eval<number>(`Math.round(document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect().right)`);
+        expect(await right('.context-menu'), button).toBe(await right(box));
+        expect(await page.eval<number>(`document.querySelectorAll('.context-item:not(:has(> svg))').length`), 'every item has an icon').toBe(0);
+        const expanded = `document.querySelector(${JSON.stringify(button)}).getAttribute('aria-expanded')`;
+        expect(await page.eval(expanded), 'its button shows it is open').toBe('true');
+        await page.press('Escape');
+        expect(await page.eval(expanded), 'and closed again').toBeNull();
+    }
+});
+
+test('a right-click menu taller than the smallest window scrolls to its last item', async () => {
+    const page = await open({}, { width: 940, height: 560 });
+    await openTask(page, 'ready');
+    await page.eval(`(() => {
+        const card = document.querySelector('.task-card[data-agent="ready"]');
+        const box = card.getBoundingClientRect();
+        card.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: box.left + 20, clientY: box.top + 10 }));
+    })()`);
+    const bounds = `(() => { const box = document.querySelector('.context-menu').getBoundingClientRect(); return box.top >= 0 && box.bottom <= innerHeight; })()`;
+    expect(await page.eval<boolean>(bounds), 'it stays inside the window').toBe(true);
+    await page.eval(
+        `(() => { const menu = document.querySelector('.context-menu'); menu.scrollTop = menu.scrollHeight; return new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))); })()`,
+    );
+    const last = `(() => { const box = [...document.querySelectorAll('.context-item')].at(-1)?.getBoundingClientRect(); return !!box && box.bottom <= innerHeight; })()`;
+    expect(await page.eval<boolean>(last), 'scrolling keeps it open, down to the last item').toBe(true);
+});
+
 test('a task with a worktree shows its branch, app and Changes', async () => {
     const page = await open();
     await openTask(page, 'ready');
@@ -4782,7 +4825,7 @@ test('the sidebar lists every project, to start an agent in or open its settings
 });
 
 /** The labels of the open menu's items. */
-const menuLabels = (page: Page) => page.eval<string[]>(`[...document.querySelectorAll('.context-item span:first-child')].map((label) => label.textContent)`);
+const menuLabels = (page: Page) => page.eval<string[]>(`[...document.querySelectorAll('.context-item .context-label')].map((label) => label.textContent)`);
 
 test('the title of a task opens a menu to rename it, name it again, pin it and copy from it', async () => {
     const page = await open();

@@ -3,7 +3,7 @@
 // Uses app.ts's helpers and its log drawer, and the open task and projects agents.ts holds.
 
 import * as Logic from './actions-logic.ts';
-import { agentState, openAgent, renderSidePanel, takeSavedProject } from './agents.ts';
+import { agentIcons, agentState, openAgent, renderSidePanel, takeSavedProject } from './agents.ts';
 import * as Agents from './agents-logic.ts';
 import { appendLog, call, escapeHtml, listen, openLogDrawer, showLogState, shownLog, state, toast } from './app.ts';
 import { ContextMenu, type MenuEntry } from './context-menu.ts';
@@ -159,13 +159,14 @@ function actionMenuEntries(agent: AgentView): MenuEntry[] {
         const run = runOf(agent.id, action.id);
         if (!run) return [];
         return [
-            { label: `Show Output of “${action.name}”`, run: () => showOutput(agent.id, action.id).catch(() => {}) },
-            { label: `Stop “${action.name}”`, hidden: run.state !== 'running', danger: true, run: () => stopAction(agent.id, action.id) },
+            { label: `Show Output of “${action.name}”`, icon: agentIcons.logs, run: () => showOutput(agent.id, action.id).catch(() => {}) },
+            { label: `Stop “${action.name}”`, icon: agentIcons.stopSquare, hidden: run.state !== 'running', danger: true, run: () => stopAction(agent.id, action.id) },
         ];
     });
     return [
         ...actions.map((action) => ({
             label: action.name,
+            icon: icons.play,
             shortcut: Logic.keysOfAction(action),
             disabled: Logic.isRunning(runOf(agent.id, action.id)),
             run: () => runAction(agent, action),
