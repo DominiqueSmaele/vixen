@@ -31,6 +31,12 @@ export function describeRepeat(schedule: Pick<ScheduleView, 'repeat' | 'time' | 
     }
 }
 
+/** What the schedule in the dialog does, in words, as its fields change; `time` is null while it can't be read. */
+export function repeatPreview(repeat: Repeat, weekday: number, time: string | null): string {
+    if (time) return `${describeRepeat({ repeat, weekday, time })}, while Vixen is open.`;
+    return repeat === 'hourly' ? 'Write the minutes past the hour, such as :15.' : 'Write a time, such as 09:00 or 5:30 pm.';
+}
+
 /** A moment to come, by how far off it is: "today at 09:00", "tomorrow at 09:00", "Monday at 09:00", "28 Dec at 09:00". */
 export function whenText(iso: string, now: Date): string {
     const at = new Date(iso);

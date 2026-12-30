@@ -2042,6 +2042,12 @@ test('a trigger is made in Settings with the fields its kind needs, switched off
     expect([await page.visible('#trg-label-field'), await page.visible('#trg-sentry-field'), await page.visible('#trg-outsiders-field')]).toEqual([true, false, true]);
     expect(await page.clipped('#dialog')).toEqual([]);
     expect(await page.eval<boolean>(CHECKBOXES_IN_ACCENT), 'checkboxes in Vixen’s purple').toBe(true);
+    const limit = () => page.eval<string>(`document.querySelector('#trg-limit').value`);
+    await page.click('[data-number-step="1"]');
+    expect(await limit()).toBe('6');
+    for (let press = 0; press < 8; press++) await page.click('[data-number-step="-1"]');
+    expect(await limit(), 'never fewer than one a day').toBe('1');
+    for (let press = 0; press < 4; press++) await page.click('[data-number-step="1"]');
     await page.clickText('#dialog button', 'Add Trigger');
     await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('Give the trigger a name')`, 'a toast to ask for a name');
     // Seen as expected: the check after each test is for errors nobody expected.
@@ -2155,6 +2161,67 @@ test('a schedule that is off keeps its removed project when it is changed and sa
     await page.waitFor(`window.vixenFake.callsOf('save_schedule').length === 1`, 'it to save');
     const [saved] = await page.calls('save_schedule');
     expect(saved.schedule).toMatchObject({ id: 'schedule-1', name: 'Weekly tidy', project_id: 'gone', on: false });
+});
+
+test('a schedule’s time is typed as people write it, stepped with the arrows or picked, and every hour asks only for minutes', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="schedules"]');
+    await page.click('[data-schedule-new]');
+    await page.waitFor(`!!document.querySelector('#sch-time')`, 'the schedule dialog');
+    const time = () => page.eval<string>(`document.querySelector('#sch-time').value`);
+    const preview = () => page.text('#sch-preview');
+    const isOpen = () => page.visible('.time-menu');
+
+    await page.click('#sch-time');
+    await page.waitFor(`getComputedStyle(document.querySelector('.time-menu')).visibility === 'visible'`, 'the menu in its place');
+    for (const option of ['hour="00"', 'hour="23"', 'minute="00"', 'minute="55"']) expect(await page.onTop(`[data-time-${option}]`), option).toBe(true);
+    expect(await page.eval(`[...document.querySelectorAll('.time-option.selected')].map((option) => option.innerText)`)).toEqual(['09', '00']);
+    await page.click('[data-time-hour="17"]');
+    expect([await time(), await isOpen()], 'the minute is still to pick').toEqual(['17:00', true]);
+    await page.click('[data-time-minute="45"]');
+    expect([await time(), await isOpen(), await preview()]).toEqual(['17:45', false, 'Every day at 17:45, while Vixen is open.']);
+
+    await page.eval(`document.querySelector('#sch-time').select()`);
+    await page.type('5:07 pm');
+    expect(await preview(), 'said while it is typed').toBe('Every day at 17:07, while Vixen is open.');
+    await page.click('#sch-name');
+    expect(await time(), 'and written as Vixen does').toBe('17:07');
+
+    await page.click('#sch-time');
+    await page.eval(`document.querySelector('#sch-time').setSelectionRange(5, 5)`);
+    await page.press('ArrowUp');
+    expect(await time()).toBe('17:10');
+    await page.eval(`document.querySelector('#sch-time').setSelectionRange(0, 0)`);
+    await page.press('ArrowDown');
+    expect(await time()).toBe('16:10');
+    await page.press('Escape');
+    expect([await isOpen(), await page.visible('#dialog')], 'Escape closes only the menu').toEqual([false, true]);
+
+    await page.pick('sch-repeat', 'hourly');
+    expect([await time(), await preview()]).toEqual([':10', 'Every hour at :10, while Vixen is open.']);
+    await page.click('[data-time-toggle]');
+    expect([await page.visible('.time-hours'), await page.visible('[data-time-minute="30"]')]).toEqual([false, true]);
+    await page.click('[data-time-minute="30"]');
+    await page.pick('sch-repeat', 'weekdays');
+    expect(await time(), 'the hour comes back').toBe('16:30');
+    expect(await page.clipped('#dialog')).toEqual([]);
+
+    await page.eval(
+        `(() => { document.querySelector('#sch-name').value = 'Tidy'; document.querySelector('#sch-prompt').value = 'Tidy up.'; document.querySelector('#sch-time').select(); })()`,
+    );
+    await page.type('later');
+    expect(await preview()).toBe('Write a time, such as 09:00 or 5:30 pm.');
+    await page.clickText('#dialog button', 'Add Schedule');
+    await page.waitFor(`document.querySelector('.toast.error')?.innerText.includes('hours and minutes')`, 'a toast to ask for a time');
+    // Seen as expected: the check after each test is for errors nobody expected.
+    await page.eval(`document.querySelectorAll('.toast.error').forEach((shown) => shown.remove())`);
+    await page.waitFor(`document.querySelector('#sch-time')?.value === 'later'`, 'the dialog again, with what was typed');
+    await page.eval(`document.querySelector('#sch-time').select()`);
+    await page.type('8');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('save_schedule').length === 1`, 'Enter to save it');
+    expect((await page.calls('save_schedule'))[0].schedule).toMatchObject({ repeat: 'weekdays', time: '08:00' });
 });
 
 test('a schedule that can’t be saved yet keeps what was typed and asks again', async () => {

@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import type { ScheduleView } from '../rust/ScheduleView.ts';
-import { describeRepeat, draftSchedule, projectChoices, scheduleProblem, scheduleSummary, whenText } from '../schedules-logic.ts';
+import { describeRepeat, draftSchedule, projectChoices, repeatPreview, scheduleProblem, scheduleSummary, whenText } from '../schedules-logic.ts';
 
 function schedule(fields: Partial<ScheduleView> = {}): ScheduleView {
     return {
@@ -28,6 +28,13 @@ test('how often a schedule starts reads as a sentence for each kind', () => {
     expect(describeRepeat(schedule({ repeat: 'weekdays', time: '08:30' }))).toBe('Every weekday at 08:30');
     expect(describeRepeat(schedule({ repeat: 'weekly', weekday: 5, time: '17:00' }))).toBe('Every Friday at 17:00');
     expect(describeRepeat(schedule({ repeat: 'hourly', time: '00:15' }))).toBe('Every hour at :15');
+});
+
+test('the dialog says what its fields add up to, or what to write when the time can’t be read', () => {
+    expect(repeatPreview('weekly', 5, '17:30')).toBe('Every Friday at 17:30, while Vixen is open.');
+    expect(repeatPreview('hourly', 1, '09:15')).toBe('Every hour at :15, while Vixen is open.');
+    expect(repeatPreview('daily', 1, null)).toBe('Write a time, such as 09:00 or 5:30 pm.');
+    expect(repeatPreview('hourly', 1, null)).toBe('Write the minutes past the hour, such as :15.');
 });
 
 test('the next run says today, tomorrow, the weekday within a week, or the date', () => {

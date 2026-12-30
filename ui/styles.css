@@ -7324,9 +7324,9 @@ a.panel-row {
 .form-stack {
     display: flex;
     flex-direction: column;
-    gap: 14px;
-    max-height: 62vh;
-    margin: 6px -4px 0;
+    gap: 16px;
+    max-height: 68vh;
+    margin: 12px -4px 0;
     padding: 0 4px;
     overflow-y: auto;
 }
@@ -7345,6 +7345,177 @@ a.panel-row {
 .field-label {
     font-size: calc(12.5px * var(--text-scale));
     font-weight: 600;
+}
+
+.form-stack .field-label {
+    color: var(--text);
+}
+
+/* Settings that belong together, under a form's fields: one card with a line between them. */
+.form-card {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface-2);
+}
+
+.form-card > * {
+    min-height: 44px;
+    padding: 10px 12px;
+}
+
+.form-card > div.field-text {
+    justify-content: center;
+}
+
+.form-card > :not([hidden]) ~ :not([hidden]) {
+    border-top: 1px solid var(--border);
+}
+
+/* A number between its − and +. */
+.number-field {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    height: 28px;
+    overflow: hidden;
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    background: var(--surface);
+}
+
+.number-field:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.number-field button {
+    width: 28px;
+    height: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: calc(14px * var(--text-scale));
+}
+
+.number-field button:hover {
+    background: var(--surface-3);
+    color: var(--text);
+}
+
+.number-field input {
+    width: 40px;
+    height: 100%;
+    padding: 0;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+    appearance: textfield;
+    -webkit-user-select: text;
+    user-select: text;
+}
+
+.number-field input::-webkit-inner-spin-button,
+.number-field input::-webkit-outer-spin-button {
+    display: none;
+}
+
+/* ---- Time field (time-picker.ts) ---- */
+
+.time-picker {
+    position: relative;
+}
+
+.time-picker .input {
+    padding-right: 34px;
+    font-variant-numeric: tabular-nums;
+}
+
+.time-toggle {
+    position: absolute;
+    top: 1px;
+    right: 1px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+}
+
+.time-toggle:hover,
+.time-picker.open .time-toggle {
+    color: var(--accent-text);
+}
+
+.time-toggle svg {
+    width: 14px;
+    height: 14px;
+}
+
+.time-menu {
+    position: fixed;
+    z-index: 10;
+    width: 252px;
+    padding: 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    background: var(--surface-2);
+    box-shadow: var(--shadow-lg);
+    animation: fade 0.12s var(--ease);
+}
+
+.time-menu[hidden],
+.time-picker.minutes-only .time-hours {
+    display: none;
+}
+
+.time-hours {
+    margin-bottom: 8px;
+}
+
+.time-head {
+    padding: 2px 6px 4px;
+    color: var(--muted);
+    font-size: calc(11px * var(--text-scale));
+    font-weight: 600;
+}
+
+.time-grid {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 2px;
+}
+
+.time-option {
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: calc(12.5px * var(--text-scale));
+    font-variant-numeric: tabular-nums;
+    cursor: default;
+}
+
+.time-option:hover {
+    background: var(--surface-3);
+}
+
+.time-option.selected {
+    background: var(--accent);
+    color: #fff;
 }
 
 .field-help {
@@ -7481,10 +7652,6 @@ a.panel-row {
 
 .project-settings .form-stack[hidden] {
     display: none;
-}
-
-.project-settings .field-label {
-    color: var(--text);
 }
 
 /* ---- Teams: leads, workers, reviewers ------------------------------------------- */

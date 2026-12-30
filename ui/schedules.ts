@@ -8,7 +8,8 @@ import type { Project } from './rust/Project.ts';
 import type { ScheduleInput } from './rust/ScheduleInput.ts';
 import type { ScheduleView } from './rust/ScheduleView.ts';
 import { selectMenuHtml } from './select-menu.ts';
-import { REPEATS, WEEKDAYS, describeRepeat, draftSchedule, projectChoices, scheduleProblem, scheduleSummary } from './schedules-logic.ts';
+import { REPEATS, WEEKDAYS, describeRepeat, draftSchedule, projectChoices, repeatPreview, scheduleProblem, scheduleSummary } from './schedules-logic.ts';
+import { setMinutesOnly, timePickerHtml, timeValue } from './time-picker.ts';
 
 /** The Settings rows: each schedule with its switch and buttons, then one to add another. */
 export function schedulesHtml(schedules: ScheduleView[], projects: Project[]): string {
@@ -39,6 +40,9 @@ export function schedulesHtml(schedules: ScheduleView[], projects: Project[]): s
     return rows.join('') + add;
 }
 
+/** The schedule's time, or null when what was typed isn't one. */
+const scheduleTime = ({ time }: { time: string }) => (/^\d{2}:\d{2}$/.test(time) && time < '24:00' && time.slice(3) < '60' ? time : null);
+
 /** The fields a schedule is saved with, from a schedule shown on the page. */
 export function inputOf(schedule: ScheduleView): ScheduleInput {
     const { id, name, project_id, prompt, repeat, time, weekday, on, overlap } = schedule;
@@ -54,13 +58,15 @@ export async function editSchedule(input: ScheduleInput, projects: Project[]): P
         title: input.id ? 'Edit schedule' : 'New schedule',
         body: `
             <div class="form-stack">
-                <label class="field">
-                    <span class="field-label">Name</span>
-                    <input class="input" id="sch-name" value="${escapeHtml(input.name)}" placeholder="Update dependencies">
-                </label>
-                <div class="field">
-                    <span class="field-label">Project</span>
-                    ${selectMenuHtml({ id: 'sch-project', name: 'Project', value: input.project_id, options: projectChoices(input.project_id, projects) })}
+                <div class="field-row">
+                    <label class="field">
+                        <span class="field-label">Name</span>
+                        <input class="input" id="sch-name" value="${escapeHtml(input.name)}" placeholder="Update dependencies">
+                    </label>
+                    <div class="field">
+                        <span class="field-label">Project</span>
+                        ${selectMenuHtml({ id: 'sch-project', name: 'Project', value: input.project_id, options: projectChoices(input.project_id, projects) })}
+                    </div>
                 </div>
                 <label class="field">
                     <span class="field-label">Prompt</span>
@@ -75,17 +81,20 @@ export async function editSchedule(input: ScheduleInput, projects: Project[]): P
                         <span class="field-label">On</span>
                         ${selectMenuHtml({ id: 'sch-weekday', name: 'On', value: String(input.weekday), options: WEEKDAYS.map((day, index) => ({ value: String(index + 1), label: day })) })}
                     </div>
-                    <label class="field">
-                        <span class="field-label">At</span>
-                        <input class="input" id="sch-time" type="time" value="${escapeHtml(input.time)}">
+                    <div class="field">
+                        <label class="field-label" for="sch-time">At</label>
+                        ${timePickerHtml({ id: 'sch-time', value: input.time, minutesOnly: input.repeat === 'hourly' })}
+                    </div>
+                </div>
+                <div class="form-card">
+                    <div class="field-text"><span class="field-label" id="sch-preview" aria-live="polite">${escapeHtml(repeatPreview(input.repeat, input.weekday, scheduleTime(input)))}</span>
+                    <span class="field-help">A run missed while it’s closed starts once it’s back.</span></div>
+                    <label class="field-inline">
+                        <span class="field-text"><span class="field-label">Allow overlapping runs</span>
+                        <span class="field-help">Start a run even while the last one isn’t done.</span></span>
+                        <input type="checkbox" role="switch" id="sch-overlap" ${input.overlap ? 'checked' : ''}>
                     </label>
                 </div>
-                <label class="field-inline">
-                    <span class="field-text"><span class="field-label">Allow overlapping runs</span>
-                    <span class="field-help">Start a run even while the last one isn’t done.</span></span>
-                    <input type="checkbox" role="switch" id="sch-overlap" ${input.overlap ? 'checked' : ''}>
-                </label>
-                <span class="field-help">Tasks start on their own while Vixen runs; a missed one starts once when it’s back.</span>
             </div>`,
         actions: [
             ...(input.id ? [{ label: 'Remove', value: 'remove', className: 'button-danger' }] : []),
@@ -105,7 +114,7 @@ export async function editSchedule(input: ScheduleInput, projects: Project[]): P
         prompt: value('#sch-prompt').trim(),
         repeat: value('#sch-repeat') as ScheduleInput['repeat'],
         weekday: Number(value('#sch-weekday') || 1),
-        time: value('#sch-time'),
+        time: timeValue('sch-time'),
         overlap: $<HTMLInputElement>('#sch-overlap')?.checked ?? false,
     };
     // Refused: ask again, with what was typed, until it can be saved.
@@ -120,13 +129,21 @@ export async function editSchedule(input: ScheduleInput, projects: Project[]): P
     return call<ScheduleView[]>('save_schedule', { schedule: saved });
 }
 
-/** Show the day picker only for weekly schedules, while the dialog is open. */
+/** While the dialog is open: ask for the day only for weekly schedules, and say what the fields add up to. */
 export function bindScheduleDialog(): void {
-    document.addEventListener('change', (event) => {
-        if (!(event.target instanceof HTMLInputElement) || event.target.id !== 'sch-repeat') return;
-        const field = $('#sch-weekday-field');
-        if (field) field.hidden = event.target.value !== 'weekly';
-    });
+    const changed = (event: Event) => {
+        if (!(event.target instanceof HTMLInputElement) || !['sch-repeat', 'sch-weekday', 'sch-time'].includes(event.target.id)) return;
+        const repeat = ($<HTMLInputElement>('#sch-repeat')?.value ?? 'daily') as ScheduleInput['repeat'];
+        if (event.target.id === 'sch-repeat') {
+            const field = $('#sch-weekday-field');
+            if (field) field.hidden = repeat !== 'weekly';
+            setMinutesOnly('sch-time', repeat === 'hourly');
+        }
+        const preview = $('#sch-preview');
+        if (preview) preview.textContent = repeatPreview(repeat, Number($<HTMLInputElement>('#sch-weekday')?.value || 1), scheduleTime({ time: timeValue('sch-time') }));
+    };
+    document.addEventListener('change', changed);
+    document.addEventListener('input', changed);
 }
 
 /** A new schedule from what's typed in the composer, with a toast to say when it runs: Settings isn't in view. */

@@ -85,21 +85,28 @@ function placeMenu({ button, menu }: Parts): void {
     highlight(menu, menu.querySelector<HTMLButtonElement>('.selected:not(:disabled)') ?? choices(menu)[0]);
 }
 
+/**
+ * Run `then` once nothing around `root` moves any more. While a dialog pops up, its scaling makes
+ * a menu's place relative to the dialog rather than the window.
+ */
+export function onceStill(root: HTMLElement, then: () => void): void {
+    const moving = document.getAnimations().filter((animation) => {
+        const target = animation.effect instanceof KeyframeEffect ? animation.effect.target : null;
+        return target instanceof Element && target.contains(root);
+    });
+    if (!moving.length) return then();
+    void Promise.all(moving.map((animation) => animation.finished.catch(() => {}))).then(then);
+}
+
 function open(parts: Parts): void {
     close();
     const { root, button, menu } = parts;
     root.classList.add('open');
     button.setAttribute('aria-expanded', 'true');
     menu.hidden = false;
-    // While a dialog pops up, its scaling makes the menu's place relative to the dialog rather
-    // than the window: the menu waits, unseen, until the dialog stands still.
-    const moving = document.getAnimations().filter((animation) => {
-        const target = animation.effect instanceof KeyframeEffect ? animation.effect.target : null;
-        return target instanceof Element && target.contains(root);
-    });
-    if (!moving.length) return placeMenu(parts);
+    // It waits, unseen, until the dialog it's in stands still.
     menu.style.visibility = 'hidden';
-    void Promise.all(moving.map((animation) => animation.finished.catch(() => {}))).then(() => {
+    onceStill(root, () => {
         if (root.classList.contains('open') && root.isConnected) placeMenu(parts);
     });
 }

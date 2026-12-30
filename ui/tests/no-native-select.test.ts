@@ -27,6 +27,14 @@ test('no file in the UI draws a native select, only the app’s own dropdown', (
     expect(found, 'use selectMenuHtml from select-menu.ts instead').toEqual([]);
 });
 
+test('no file in the UI draws the browser’s own time or date field', () => {
+    const native = /type=\\?["'](?:time|date|datetime-local|month|week)["']/;
+    const found = uiFiles()
+        .filter((file) => !file.includes('/tests/'))
+        .filter((file) => native.test(readFileSync(file, 'utf8')));
+    expect(found, 'use timePickerHtml from time-picker.ts instead').toEqual([]);
+});
+
 test('the check finds a native select in markup and in code', () => {
     expect(NATIVE_SELECT.test(['<', 'select class="input">'].join(''))).toBe(true);
     expect(NATIVE_SELECT.test(['document.createElement(', "'", 'select', "')"].join(''))).toBe(true);
