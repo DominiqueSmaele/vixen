@@ -1454,6 +1454,21 @@ async function openBrowserPane(page: Page): Promise<void> {
 /** The mouse and keys passed on to the page so far, in order. */
 const passedOn = `window.vixenFake.callsOf('use_browser_pane').flatMap((call) => call.args.inputs)`;
 
+test('Open in your browser opens the page, also on sample data without a backend', async () => {
+    const page = await open();
+    await openBrowserPane(page);
+    await page.click('[data-pane="outside"]');
+    await page.waitFor(`window.vixenFake.callsOf('open_url').length === 1`, 'the page to open');
+    expect(await page.calls('open_url')).toEqual([{ url: 'http://127.0.0.1:8001/' }]);
+
+    const preview = await open(null);
+    await preview.click('[data-toggle-group="settled"]');
+    await openBrowserPane(preview);
+    await preview.eval(`window.open = (url) => { window.openedTab = url; return null; }`);
+    await preview.click('[data-pane="outside"]');
+    await preview.waitFor(`window.openedTab?.startsWith('blob:')`, 'the sample page in a tab');
+});
+
 test('the browser opens the task’s app beside the chat, and passes the mouse and keys on to it', async () => {
     const page = await open();
     await openBrowserPane(page);

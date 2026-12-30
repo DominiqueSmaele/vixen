@@ -4360,22 +4360,85 @@ body:has(#view-agents.active #agent-composer) .toasts {
     display: flex;
     flex-shrink: 0;
     align-items: center;
+    position: relative;
     gap: 2px;
-    height: 38px;
-    padding: 0 6px;
+    height: 44px;
+    padding: 0 8px;
     border-bottom: 1px solid var(--border);
 }
 
-.browser-host.loading .browser-head {
-    border-bottom-color: var(--accent);
+/* A line runs along the bar while a page loads. */
+.browser-host.loading .browser-head::after {
+    position: absolute;
+    right: 0;
+    bottom: -1px;
+    left: 0;
+    height: 2px;
+    background: linear-gradient(90deg, transparent, var(--accent), transparent) 0 0 / 40% 100% no-repeat;
+    content: '';
+    animation: browser-loading 1.1s linear infinite;
+}
+
+@keyframes browser-loading {
+    from {
+        background-position: -70% 0;
+    }
+
+    to {
+        background-position: 170% 0;
+    }
+}
+
+.browser-head .icon-button.active {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+}
+
+.browser-divider {
+    flex-shrink: 0;
+    width: 1px;
+    height: 16px;
+    margin: 0 4px;
+    background: var(--border-strong);
+}
+
+.browser-field {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    height: 30px;
+    margin: 0 6px;
+    padding: 0 10px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: var(--surface-3);
+}
+
+.browser-field:focus-within {
+    border-color: var(--accent);
+    background: var(--surface);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.browser-field svg {
+    flex-shrink: 0;
+    width: 13px;
+    height: 13px;
+    color: var(--muted);
 }
 
 .browser-address {
     flex: 1;
     min-width: 0;
-    height: 26px;
-    margin: 0 4px;
-    background: var(--surface-2);
+    height: 100%;
+    padding: 0;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: var(--text);
+    font-family: inherit;
     font-size: calc(12px * var(--text-scale));
 }
 
@@ -4392,6 +4455,11 @@ body:has(#view-agents.active #agent-composer) .toasts {
     margin: 0 auto;
     overflow: hidden;
     cursor: default;
+}
+
+/* Narrower than the pane: its edges show where the page ends. */
+.browser-page.sized {
+    box-shadow: 0 0 0 1px var(--border-strong);
 }
 
 .browser-page.picking {

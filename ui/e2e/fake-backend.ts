@@ -717,6 +717,20 @@ function drawPage(width: number, height: number): void {
     changePage({ width, height, frame: pane.view.frame + 1 });
 }
 
+/**
+ * Open an address in a new tab when a person tries the sample data in a browser; tests only see
+ * that it was asked. Nothing runs at the sample app's address, so its picture opens instead.
+ */
+function openOutside(url: string): void {
+    if (page.vixenScenario) return;
+    if (!url.startsWith('http://127.0.0.1:8001')) {
+        window.open(url, '_blank', 'noopener');
+        return;
+    }
+    const picture = Uint8Array.from(atob(pane.image), (letter) => letter.codePointAt(0) ?? 0);
+    window.open(URL.createObjectURL(new Blob([picture], { type: 'image/jpeg' })), '_blank');
+}
+
 const payButton: PickedElement = {
     label: 'button.pay',
     selector: 'form > button.pay',
@@ -749,7 +763,6 @@ const quiet = new Set([
     'set_agent_effort',
     'set_agent_model',
     'play_sound',
-    'open_url',
     'stop_agent',
     'send_to_agent',
     'discard_attachment',
@@ -1360,6 +1373,9 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
         case 'install_browser':
             scenario.noBrowser = false;
             return browserStatus();
+        case 'open_url':
+            openOutside(String(args.url));
+            return null;
         case 'open_browser_pane':
             changePage({ url: `http://127.0.0.1:8001${typeof args.url === 'string' ? args.url : '/'}` });
             drawPage(Number(args.width), Number(args.height));
