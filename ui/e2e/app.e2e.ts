@@ -4491,6 +4491,19 @@ test('Settings opens setup again, and Escape closes it without finishing', async
     expect(await page.calls('finish_setup')).toHaveLength(0);
 });
 
+test('Mail’s counter stays whole while the button beside it is hovered', async () => {
+    const page = await open();
+    await page.waitFor(`!document.querySelector('#nav-mail-count').hidden`, 'the counter');
+    await page.hover('.nav-item[data-view="webhooks"]');
+    const overlapped = await page.eval<{ sticksOut: boolean; top: string }>(`(() => {
+        const count = document.querySelector('#nav-mail-count').getBoundingClientRect();
+        const next = document.querySelector('.nav-item[data-view="webhooks"]').getBoundingClientRect();
+        const x = (Math.max(next.left, count.left) + count.right) / 2;
+        return { sticksOut: count.right > next.left, top: document.elementFromPoint(x, count.bottom - 4).id };
+    })()`);
+    expect(overlapped).toEqual({ sticksOut: true, top: 'nav-mail-count' });
+});
+
 test('⌘K finds a task as you type and opens it with Enter', async () => {
     const page = await open();
     await page.press('k', { meta: true });

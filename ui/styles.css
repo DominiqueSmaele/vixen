@@ -3542,8 +3542,10 @@ svg.provider-icon.plain {
     color: var(--accent-text);
 }
 
+/* It sticks out over the next button, whose hover would otherwise cover it. */
 .nav-count {
     position: absolute;
+    z-index: 1;
     top: -3px;
     right: -4px;
     min-width: 15px;
