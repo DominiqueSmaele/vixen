@@ -901,8 +901,8 @@ function contextMenuHtml(agent: AgentView, meter: Agents.ContextMeter): string {
         <div class="dropdown-menu context-menu-panel" role="dialog" aria-label="Context">
             <div class="context-head"><strong>Context</strong><span>${escapeHtml(meter.used)}</span></div>
             ${bar}
-            <p>${agent.summarizing ? 'Being summarized now, to make room. The agent goes on after it.' : 'What the agent remembers of this chat. Once full, it’s summarized before the agent’s next step.'}</p>
-            ${waits === null ? '' : `<button type="button" class="button" data-summarize="1" ${waits ? 'disabled' : ''} title="${escapeHtml(waits)}">Summarize Now</button>`}
+            ${agent.summarizing ? '<p><span class="spinner"></span> Being summarized now, to make room.</p>' : ''}
+            ${waits === null ? '' : `<button type="button" class="context-summarize" data-summarize="1" ${waits ? 'disabled' : ''}>${agentIcons.tokens}<span>Summarize Now${waits && !agent.summarizing ? `<small>${escapeHtml(waits)}</small>` : ''}</span></button>`}
         </div>`;
 }
 
@@ -2299,15 +2299,30 @@ function toolRowHtml(entry: ToolEntry, index: number, agent: AgentView): string 
                 <span class="tool-summary mono">${escapeHtml(entry.summary === entry.name ? '' : entry.summary)}</span>
                 ${state}
             </button>
-            ${
-                open
-                    ? `<div class="tool-detail">
-                           <pre class="tool-input">${escapeHtml(Agents.describeInput(entry.input))}</pre>
-                           ${entry.output != null ? `<pre class="tool-output ${entry.is_error ? 'error' : ''}">${escapeHtml(entry.output || '(no output)')}</pre>` : ''}
-                       </div>`
-                    : ''
-            }
+            ${open ? toolDetailHtml(entry) : ''}
         </div>`;
+}
+
+/** What an opened tool call was called with, and what came back. A change that worked says so with its check mark. */
+function toolDetailHtml(entry: ToolEntry): string {
+    const input = Agents.toolInput(entry.input, entry.summary);
+    const plain = !entry.is_error && input.changes.length > 0;
+    const output = entry.output == null || plain ? '' : `<pre class="tool-output ${entry.is_error ? 'error' : ''}">${escapeHtml(entry.output || '(no output)')}</pre>`;
+    const html = toolInputHtml(input) + output;
+    return html && `<div class="tool-detail">${html}</div>`;
+}
+
+/** A tool's input: what it's for, its command, the lines it changes and everything else by name. */
+function toolInputHtml({ note, command, changes, fields }: Agents.ToolInput): string {
+    const signs = { added: '+', removed: '−', context: ' ' };
+    const parts = [
+        note && `<p class="tool-note">${escapeHtml(note)}</p>`,
+        command && `<pre class="tool-command">${escapeHtml(command)}</pre>`,
+        fields.length && `<dl class="tool-fields">${fields.map(({ name, value }) => `<div><dt>${escapeHtml(name)}</dt><dd>${escapeHtml(value)}</dd></div>`).join('')}</dl>`,
+        changes.length &&
+            `<div class="tool-changes">${changes.map(({ kind, text }) => `<div class="${kind}"><span aria-hidden="true">${signs[kind]}</span><code>${escapeHtml(text)}</code></div>`).join('')}</div>`,
+    ].filter(Boolean);
+    return parts.length ? `<div class="tool-input">${parts.join('')}</div>` : '';
 }
 
 /** Whether a thought is still going on: the agent's last entry, while it works. */
@@ -2439,7 +2454,7 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
                         <span>Allow <strong>${escapeHtml(entry.tool_name)}</strong>?</span>
                         ${decided ? `<span class="permission-decision ${entry.decision ? 'allowed' : 'denied'}">${entry.decision ? 'Allowed' : 'Denied'}</span>` : ''}
                     </div>
-                    <pre class="tool-input">${escapeHtml(Agents.describeInput(entry.input))}</pre>
+                    ${toolInputHtml(Agents.toolInput(entry.input))}
                     ${
                         decided || agent.archived
                             ? ''
@@ -2575,10 +2590,12 @@ function planCardHtml(entry: Agents.PermissionEntry, agent: AgentView): string {
             <div class="plan-answer">
                 <textarea class="input plan-feedback" data-plan-feedback="${request}" rows="1" ${sendHint('placeholder', 'What should change? {key} sends it back.')} aria-label="What should change in the plan">${escapeHtml(draft.feedback)}</textarea>
                 <div class="plan-actions">
+                    <span class="plan-mode-label">Then work in</span>
+                    <div class="segmented plan-modes" role="group" aria-label="Mode to carry out the plan in">${modes}</div>
+                </div>
+                <div class="plan-actions">
                     <button type="button" class="button" data-plan-toggle-edit="${request}">${draft.edit === null ? 'Edit Plan' : 'Undo Edits'}</button>
                     <span class="plan-spacer"></span>
-                    <span class="plan-mode-label">Then</span>
-                    <div class="segmented plan-modes" role="group" aria-label="Mode to carry out the plan in">${modes}</div>
                     <button type="button" class="button" data-plan-revise="${request}">Keep Planning</button>
                     <button type="button" class="button button-primary" data-plan-approve="${request}">Approve</button>
                 </div>
@@ -2949,9 +2966,9 @@ function renderDiff({ focusComment = false, place = commentBoxPlace() }: { focus
                 ${totals.files} ${totals.files === 1 ? 'file' : 'files'} changed
                 <span class="additions">+${totals.additions}</span>
                 <span class="deletions">−${totals.deletions}</span>
-                ${files.length ? `<span class="diff-viewed">${escapeHtml(Viewed.viewedLabel(marks, files))}</span>` : ''}
-                ${comments.length ? `<button class="button button-primary diff-send" data-action="send-comments">Send ${comments.length === 1 ? 'comment' : `${comments.length} comments`}</button>` : '<span class="diff-tip">Comment on a line with the + beside it</span>'}
-                <button class="button button-ghost" data-action="refresh-diff">Refresh</button>
+                <span class="diff-viewed">${files.length ? escapeHtml(Viewed.viewedLabel(marks, files)) : ''}</span>
+                ${comments.length ? `<button class="button button-primary diff-send" data-action="send-comments">Send ${comments.length === 1 ? 'comment' : `${comments.length} comments`}</button>` : ''}
+                <button class="icon-button" data-action="refresh-diff" title="Refresh" aria-label="Refresh">${agentIcons.refresh}</button>
             </div>
             ${hiddenHtml(hidden, agent.id)}
             ${stray}
@@ -3036,6 +3053,7 @@ function addCommentHtml(file: FileDiff, line: Line): string {
 
 function fileDiffHtml(shown: ShownDiff, comments: DiffComment[], sideBySide: boolean, viewed: boolean, open: boolean): string {
     const { file, hidden } = shown;
+    const nameAt = file.path.lastIndexOf('/') + 1;
     const table = diffTableHtml(shown, sideBySide, {
         beside: (line) => addCommentHtml(file, line),
         under: (line) => lineCommentsHtml(file, line, comments),
@@ -3043,8 +3061,9 @@ function fileDiffHtml(shown: ShownDiff, comments: DiffComment[], sideBySide: boo
     return `
         <details class="diff-file" data-viewed="${viewed}" ${open ? 'open' : ''}>
             <summary data-path="${escapeHtml(file.path)}">
-                <span class="diff-status ${file.status}">${fileStatusLetters[file.status]}</span>
-                <span class="diff-path mono">${file.old_path ? `${escapeHtml(file.old_path)} → ` : ''}${escapeHtml(file.path)}</span>
+                <span class="diff-fold" aria-hidden="true">${agentIcons.chevron}</span>
+                <span class="diff-status ${file.status}" title="${escapeHtml(file.status)}">${fileStatusLetters[file.status]}</span>
+                <span class="diff-path mono" title="${escapeHtml(file.path)}">${file.old_path ? `<span class="diff-folder">${escapeHtml(file.old_path)} → </span>` : ''}<span class="diff-folder">${escapeHtml(file.path.slice(0, nameAt))}</span>${escapeHtml(file.path.slice(nameAt))}</span>
                 ${hidden ? `<span class="diff-tip" title="${escapeHtml(hiddenLabel(hidden))}">${hidden} hidden</span>` : ''}
                 <span class="diff-unsent">${escapeHtml(unsentOn(file, comments))}</span>
                 <span class="additions">+${file.additions}</span>
@@ -3852,8 +3871,8 @@ async function mergePullRequestNow(head: string): Promise<void> {
 async function askToMerge(agent: AgentView, typed?: string): Promise<void> {
     const result = await showDialog({
         title: 'Ask the agent to merge',
-        body: '<p class="dialog-text">It works through conflicts and failed checks in this conversation.</p>',
-        input: { value: typed ?? Finish.askToMergeText(agent, branchOf(agent.id)), rows: 9, multiline: true },
+        body: `${branchRouteHtml(agent.branch, Finish.mergesInto(agent))}<p class="dialog-text">It also fixes conflicts and failed checks.</p>`,
+        input: { value: typed ?? Finish.askToMergeText(agent, branchOf(agent.id)), rows: 8, multiline: true },
         actions: [
             { label: 'Cancel', value: null },
             { label: 'Send', value: 'send', className: 'button-primary' },
@@ -4061,6 +4080,12 @@ function keepTyped(key: string, text: string | undefined, written: string): void
     if (typed && typed !== written.trim()) typedToFinish.set(key, typed);
 }
 
+/** Which branch goes into which, over a dialog's text. */
+function branchRouteHtml(branch: string, into: string): string {
+    const name = (text: string) => `<code title="${escapeHtml(text)}">${escapeHtml(text)}</code>`;
+    return `<div class="branch-route">${agentIcons.branch}${name(branch)}<span class="branch-into" role="img" aria-label="into">${agentIcons.send}</span>${name(into)}</div>`;
+}
+
 async function openPullRequestNow(): Promise<void> {
     const agent = selectedAgent();
     if (!agent || !Agents.canFinish(agent)) return;
@@ -4076,12 +4101,13 @@ async function openPullRequestNow(): Promise<void> {
               title: pushing ? 'Commit & push to the pull request' : 'Open a pull request',
               body: pushing
                   ? `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code> and pushes it to the open pull request. The worktree stays.</p>`
-                  : `<p class="dialog-text">Commits everything on <code>${escapeHtml(agent.branch)}</code>, pushes the branch and opens a pull request into <code>${escapeHtml(agent.base_branch)}</code> with GitHub's <code>gh</code> tool. The worktree stays, so the agent can work on review comments.</p><p class="dialog-text dialog-note">The title and description are written from the changes: the first line is the title, the rest the description. Change them if you like.</p>`,
+                  : `${branchRouteHtml(agent.branch, agent.base_branch)}<p class="dialog-text">Commits and pushes everything first. The first line is the title.</p>`,
               input: {
                   value: '',
                   placeholder: pushing ? 'Commit message' : 'Title, then the description',
                   waiting: pushing ? 'Writing the commit message from the changes…' : 'Writing the title and description from the changes…',
                   multiline: true,
+                  rows: pushing ? 4 : 7,
               },
               filling: written,
               actions: [
@@ -4167,7 +4193,7 @@ async function archiveAgentNow(): Promise<void> {
     if (!agent) return;
     const result = await showDialog({
         title: 'Archive this task?',
-        body: `<p class="dialog-text">Vixen stops the agent and its app, runs the teardown, drops its database and removes its worktree. The branch <code>${escapeHtml(agent.branch)}</code>, its uncommitted changes and the conversation are kept, and Restore brings the task back.</p>${childNote(agent)}`,
+        body: `<p class="dialog-text">Stops the agent and its app, runs the teardown, and removes its worktree and database. Restore brings the task back: its branch <code>${escapeHtml(agent.branch)}</code>, uncommitted changes and conversation stay.</p>${childNote(agent)}`,
         actions: [
             { label: 'Cancel', value: null },
             { label: 'Archive', value: 'archive', className: 'button-primary' },
@@ -5426,6 +5452,7 @@ export {
     holdFromPalette,
     holdPaletteItems,
     projectBadgeHtml,
+    toolInputHtml,
     initAgents,
     interruptedCount,
     renderSidePanel,

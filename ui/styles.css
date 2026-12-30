@@ -523,9 +523,40 @@ h1 {
 }
 
 .checkbox input {
-    width: 14px;
-    height: 14px;
+    display: grid;
+    flex: none;
+    place-content: center;
+    width: 15px;
+    height: 15px;
     margin: 0;
+    border: 1px solid var(--faint);
+    border-radius: 4px;
+    background: transparent;
+    appearance: none;
+}
+
+.checkbox input:hover {
+    border-color: var(--accent);
+}
+
+.checkbox input:checked {
+    border-color: var(--accent);
+    background: var(--accent);
+}
+
+.checkbox input:checked::after {
+    width: 4px;
+    height: 8px;
+    margin-top: -2px;
+    border: solid #fff;
+    border-width: 0 1.5px 1.5px 0;
+    content: '';
+    transform: rotate(45deg);
+}
+
+.checkbox input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
 }
 
 /* ---- Mail ---------------------------------------------------------------- */
@@ -1885,6 +1916,7 @@ h1 {
 }
 
 .palette-item mark,
+.command-name mark,
 .settings-results mark {
     border-radius: 3px;
     background: var(--accent-soft);
@@ -2985,6 +3017,11 @@ svg.provider-icon.plain {
     flex-direction: column;
     align-items: flex-end;
     gap: 8px;
+}
+
+/* Above an open task's message box, so its buttons stay in reach. */
+body:has(#view-agents.active #agent-composer) .toasts {
+    bottom: 124px;
 }
 
 .toast {
@@ -4603,7 +4640,7 @@ svg.provider-icon.plain {
 
 .message-user {
     display: flex;
-    align-items: center;
+    align-items: flex-end;
     justify-content: flex-end;
     gap: 6px;
     margin-top: 6px;
@@ -4873,6 +4910,11 @@ svg.provider-icon.plain {
     transition: opacity 0.15s;
 }
 
+/* Beside the last line of the message, whatever is attached above it. */
+.message-user > .message-restore {
+    margin-bottom: 7px;
+}
+
 .message-restore svg {
     width: 13px;
     height: 13px;
@@ -4943,6 +4985,10 @@ svg.provider-icon.plain {
     margin: 0 0 8px;
 }
 
+.markdown > :first-child {
+    margin-top: 0;
+}
+
 .markdown > :last-child {
     margin-bottom: 0;
 }
@@ -4989,6 +5035,48 @@ svg.provider-icon.plain {
     font-family: var(--mono);
     font-size: calc(12px * var(--code-scale));
     line-height: 1.5;
+}
+
+/* A block of code, with a button to copy it that shows on hover. */
+.md-block {
+    position: relative;
+    margin: 0 0 8px;
+}
+
+.md-block > .md-code {
+    margin: 0;
+}
+
+.md-copy {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    background: var(--surface-2);
+    color: var(--muted);
+    opacity: 0;
+}
+
+.md-copy svg {
+    width: 13px;
+    height: 13px;
+}
+
+.md-block:hover .md-copy,
+.md-copy:focus-visible {
+    opacity: 1;
+}
+
+.md-copy:hover {
+    background: var(--surface-3);
+    color: var(--text);
 }
 
 .md-code code {
@@ -5127,10 +5215,22 @@ button.thought-row:hover {
     cursor: default;
 }
 
-.tool-row:hover,
-.tool.open .tool-row {
+.tool-row:hover {
     background: var(--surface-2);
-    border-color: var(--border);
+}
+
+/* An opened call is one card: its row on top, and what went in and came out under it. */
+.tool.open:has(.tool-detail) {
+    margin: 2px 0;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+}
+
+.tool.open:has(.tool-detail) .tool-row {
+    border-width: 0;
+    border-radius: 0;
+    background: var(--surface-2);
 }
 
 .tool-icon svg {
@@ -5171,17 +5271,13 @@ button.thought-row:hover {
 }
 
 .tool-detail {
-    margin: 4px 0 6px;
-    overflow: hidden;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
+    border-top: 1px solid var(--border);
 }
 
 .tool-input,
 .tool-output {
     max-height: 320px;
     margin: 0;
-    padding: 10px 12px;
     overflow: auto;
     font-family: var(--mono);
     font-size: calc(11.5px * var(--code-scale));
@@ -5191,13 +5287,84 @@ button.thought-row:hover {
 }
 
 .tool-output {
-    border-top: 1px solid var(--border);
-    background: var(--surface-2);
+    padding: 9px 12px;
     color: var(--muted);
+}
+
+.tool-input + .tool-output {
+    border-top: 1px solid var(--border);
 }
 
 .tool-output.error {
     color: var(--red);
+}
+
+.tool-input > * + * {
+    border-top: 1px solid var(--border);
+}
+
+.tool-note,
+.tool-command,
+.tool-fields {
+    margin: 0;
+    padding: 9px 12px;
+}
+
+.tool-note,
+.tool-fields dt {
+    color: var(--muted);
+    font-family: var(--font);
+    font-size: calc(12px * var(--text-scale));
+}
+
+.tool-command {
+    font: inherit;
+    white-space: pre-wrap;
+}
+
+.tool-fields {
+    display: grid;
+    gap: 4px;
+}
+
+.tool-fields > div {
+    display: grid;
+    grid-template-columns: minmax(70px, max-content) minmax(0, 1fr);
+    gap: 12px;
+}
+
+.tool-fields dd {
+    margin: 0;
+}
+
+.tool-changes {
+    padding: 6px 0;
+}
+
+.tool-changes > div {
+    display: grid;
+    grid-template-columns: 24px minmax(0, 1fr);
+    padding-right: 12px;
+}
+
+.tool-changes span {
+    color: var(--muted);
+    text-align: center;
+    -webkit-user-select: none;
+    user-select: none;
+}
+
+.tool-changes code {
+    min-height: 1.5em;
+    font: inherit;
+}
+
+.tool-changes .added {
+    background: var(--added-soft);
+}
+
+.tool-changes .removed {
+    background: var(--removed-soft);
 }
 
 .permission {
@@ -5312,6 +5479,10 @@ button.thought-row:hover {
 
 .plan-feedback {
     width: 100%;
+    height: auto;
+    min-height: 32px;
+    padding-block: 6px;
+    line-height: 1.4;
     resize: none;
 }
 
@@ -5709,11 +5880,24 @@ button.thought-row:hover {
 /* Composer */
 
 .composer-dock {
+    position: relative;
     flex-shrink: 0;
     width: 100%;
     max-width: 700px;
     margin: 0 auto;
     padding: 0 20px 16px;
+}
+
+/* What scrolls under it fades out rather than being cut off. */
+.composer-dock::before {
+    position: absolute;
+    right: 0;
+    bottom: 100%;
+    left: 0;
+    height: 14px;
+    background: linear-gradient(to top, var(--surface), transparent);
+    content: '';
+    pointer-events: none;
 }
 
 .agent-stage.with-panel + .composer-dock {
@@ -5837,11 +6021,11 @@ button.thought-row:hover {
     bottom: calc(100% + 6px);
     left: 0;
     z-index: 20;
-    max-height: 300px;
-    padding: 4px;
+    max-height: 340px;
+    padding: 5px;
     overflow-y: auto;
     border: 1px solid var(--border-strong);
-    border-radius: 10px;
+    border-radius: 12px;
     background: var(--surface-2);
     box-shadow: var(--shadow-md);
     animation: fade 0.12s var(--ease);
@@ -5856,12 +6040,20 @@ button.thought-row:hover {
     bottom: auto;
 }
 
+.command-group {
+    padding: 7px 9px 4px;
+    color: var(--muted);
+    font-size: calc(11px * var(--text-scale));
+    font-weight: 600;
+}
+
 .command-option {
     display: flex;
-    align-items: baseline;
-    gap: 8px;
+    align-items: center;
+    gap: 10px;
     width: 100%;
-    padding: 5px 8px;
+    min-height: 30px;
+    padding: 4px 9px;
     border: 0;
     border-radius: 6px;
     background: transparent;
@@ -5873,17 +6065,32 @@ button.thought-row:hover {
     cursor: default;
 }
 
-.command-option:hover {
+.command-option.marked {
     background: var(--surface-3);
 }
 
-.command-option.marked {
-    background: var(--accent-soft);
+.command-option svg {
+    flex: none;
+    width: 15px;
+    height: 15px;
+    color: var(--muted);
+}
+
+.command-option.marked svg {
+    color: var(--accent-text);
+}
+
+/* What is typed: a column of its own, so what the commands do lines up. */
+.command-call {
+    display: flex;
+    flex: 0 0 auto;
+    gap: 7px;
+    min-width: 150px;
+    max-width: 60%;
 }
 
 .command-name {
-    flex-shrink: 0;
-    max-width: 60%;
+    min-width: 0;
     overflow: hidden;
     font-weight: 550;
     text-overflow: ellipsis;
@@ -5891,7 +6098,7 @@ button.thought-row:hover {
 
 .command-hint {
     flex-shrink: 0;
-    max-width: 25%;
+    max-width: 50%;
     overflow: hidden;
     color: var(--faint);
     text-overflow: ellipsis;
@@ -6031,14 +6238,15 @@ button.thought-row:hover {
 /* A side question: a small conversation floating over the open task. */
 .side-chat {
     position: absolute;
-    top: 60px;
-    right: 16px;
+    /* Under the bar that finishes the task, which stays in reach. */
+    top: 111px;
+    right: 14px;
     z-index: 25;
     display: flex;
     flex-direction: column;
     width: 400px;
     max-width: calc(100% - 32px);
-    height: min(560px, calc(100% - 200px));
+    height: min(560px, calc(100% - 230px));
     padding: 0 12px 12px;
     border: 1px solid var(--border-strong);
     border-radius: var(--radius);
@@ -6056,7 +6264,18 @@ button.thought-row:hover {
     flex-shrink: 0;
     align-items: center;
     gap: 6px;
-    padding: 8px 0;
+    min-height: 44px;
+    margin: 0 -12px;
+    padding: 6px 8px 6px 14px;
+    border-bottom: 1px solid var(--border);
+}
+
+.side-chat-icon svg {
+    display: block;
+    width: 15px;
+    height: 15px;
+    margin-right: 2px;
+    color: var(--accent-text);
 }
 
 .side-chat-title {
@@ -6078,7 +6297,7 @@ button.thought-row:hover {
     flex-direction: column;
     gap: 10px;
     min-height: 0;
-    padding: 4px 2px 12px;
+    padding: 12px 2px;
     overflow-y: auto;
     -webkit-user-select: text;
     user-select: text;
@@ -6091,10 +6310,10 @@ button.thought-row:hover {
 
 .side-chat-empty {
     margin: auto;
-    max-width: 260px;
+    max-width: 240px;
+    text-align: center;
     color: var(--muted);
     font-size: calc(12.5px * var(--text-scale));
-    text-align: center;
 }
 
 .side-chat-tool {
@@ -6103,6 +6322,13 @@ button.thought-row:hover {
     font-size: calc(12px * var(--text-scale));
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+.side-chat-tool svg {
+    width: 13px;
+    height: 13px;
+    margin-right: 6px;
+    vertical-align: -2px;
 }
 
 .side-chat-tool code {
@@ -6402,7 +6628,7 @@ button.thought-row:hover {
 }
 
 /* Nothing to start yet: the button waits in grey until there's a message, as a file alone starts nothing. */
-.composer-large:has(textarea:placeholder-shown) .send-button {
+:is(.composer-large, .side-chat .composer):has(textarea:placeholder-shown) .send-button {
     background: var(--surface-3);
     color: var(--muted);
 }
@@ -6516,6 +6742,17 @@ button.thought-row:hover {
 
 .dialog-text {
     margin: 0;
+}
+
+.dialog-text + .dialog-text {
+    margin-top: 8px;
+}
+
+/* A name such as a branch moves to the next line whole, unless it's longer than one. */
+.dialog-text code {
+    display: inline-block;
+    max-width: 100%;
+    overflow-wrap: anywhere;
 }
 
 /* Before and after: a page's two pictures on top of each other with a slider. */
@@ -6744,11 +6981,8 @@ button.thought-row:hover {
 }
 
 /* What comes after the totals sits at the right, together. */
-.diff-summary > :is(.diff-send, .diff-tip) {
-    margin-left: auto;
-}
-
 .diff-viewed {
+    margin-left: auto;
     color: var(--muted);
     font-size: calc(12px * var(--text-scale));
     font-weight: 400;
@@ -6785,6 +7019,33 @@ button.thought-row:hover {
 
 .diff-file summary .checkbox {
     flex-shrink: 0;
+    color: var(--muted);
+    font-size: calc(12px * var(--text-scale));
+}
+
+.diff-file summary:hover {
+    background: var(--surface-3);
+}
+
+.diff-fold svg {
+    display: block;
+    width: 13px;
+    height: 13px;
+    margin-right: -3px;
+    color: var(--faint);
+    transition: transform 0.15s var(--ease);
+}
+
+.diff-file[open] .diff-fold svg {
+    transform: rotate(90deg);
+}
+
+.diff-file[open] summary {
+    border-bottom: 1px solid var(--border);
+}
+
+.diff-folder {
+    color: var(--muted);
 }
 
 /* Said only while the comments themselves are folded away. */
@@ -6842,9 +7103,15 @@ button.thought-row:hover {
 }
 
 .diff-edit {
-    height: 22px;
-    margin: -2px -4px -2px 0;
-    padding: 0 8px;
+    flex-shrink: 0;
+    width: 24px;
+    height: 24px;
+    margin: -2px 0;
+}
+
+.diff-edit svg {
+    width: 14px;
+    height: 14px;
 }
 
 .diff-table {
@@ -6858,9 +7125,15 @@ button.thought-row:hover {
 }
 
 .diff-hunk td {
-    padding: 4px 12px;
-    background: var(--accent-soft);
-    color: var(--accent-text);
+    padding: 5px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--muted);
+    font-family: var(--font);
+}
+
+.diff-line + .diff-hunk td {
+    border-top: 1px solid var(--border);
 }
 
 .diff-number {
@@ -6896,6 +7169,16 @@ button.thought-row:hover {
 .diff-line.removed,
 .diff-line > .removed {
     background: var(--removed-soft);
+}
+
+.diff-line.added .diff-sign,
+.diff-sign.added {
+    color: var(--added);
+}
+
+.diff-line.removed .diff-sign,
+.diff-sign.removed {
+    color: var(--removed);
 }
 
 /* The old file on the left, the new one on the right, with the same room for each. */
@@ -7022,15 +7305,25 @@ button.thought-row:hover {
     right: auto;
     left: 0;
     bottom: calc(100% + 6px);
-    width: 270px;
-    padding: 12px;
+    width: 280px;
+    padding: 0;
     font-size: calc(12px * var(--text-scale));
 }
 
 .context-head {
     display: flex;
+    align-items: baseline;
     justify-content: space-between;
     gap: 12px;
+    padding: 12px 14px 0;
+}
+
+.context-head strong {
+    font-size: calc(12.5px * var(--text-scale));
+}
+
+.context-head span {
+    font-variant-numeric: tabular-nums;
 }
 
 .context-head span,
@@ -7039,15 +7332,16 @@ button.thought-row:hover {
 }
 
 .context-menu-panel p {
-    margin: 8px 0 10px;
+    margin: 0;
+    padding: 9px 14px 0;
     line-height: 1.45;
 }
 
 .context-bar {
-    height: 4px;
-    margin-top: 10px;
+    height: 6px;
+    margin: 9px 14px 0;
     overflow: hidden;
-    border-radius: 2px;
+    border-radius: 3px;
     background: var(--surface-3);
 }
 
@@ -7062,9 +7356,48 @@ button.thought-row:hover {
     background: var(--amber);
 }
 
-.context-menu-panel .button {
-    width: 100%;
-    justify-content: center;
+/* What can be done about it, as a row of a menu rather than a loud button. */
+.context-summarize {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: calc(100% - 8px);
+    margin: 8px 4px 4px;
+    padding: 7px 10px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: calc(12.5px * var(--text-scale));
+    text-align: left;
+    cursor: default;
+}
+
+.context-menu-panel > :last-child:not(.context-summarize) {
+    margin-bottom: 12px;
+}
+
+.context-summarize svg {
+    flex: none;
+    width: 14px;
+    height: 14px;
+    color: var(--muted);
+}
+
+.context-summarize small {
+    display: block;
+    color: var(--muted);
+    font-size: calc(11.5px * var(--text-scale));
+}
+
+.context-summarize:not(:disabled):is(:hover, :focus-visible) {
+    outline: none;
+    background: var(--surface-3);
+}
+
+.context-summarize:disabled {
+    color: var(--muted);
 }
 
 /* The mode is short: it keeps its size, and the project and model names give way. */
@@ -7256,7 +7589,50 @@ button.thought-row:hover {
     min-height: 84px;
     padding: 8px 10px;
     line-height: 1.45;
-    resize: vertical;
+    resize: none;
+}
+
+/* Which branch goes into which; a long name shortens, and says it whole when pointed at. */
+.dialog:has(.branch-route) {
+    width: 480px;
+}
+
+.branch-route {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 10px 0;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface-2);
+    color: var(--text);
+}
+
+.branch-route svg {
+    display: block;
+    flex-shrink: 0;
+    width: 14px;
+    height: 14px;
+    color: var(--muted);
+}
+
+.branch-into svg {
+    transform: rotate(90deg);
+}
+
+.branch-route code {
+    min-width: 0;
+    overflow: hidden;
+    font-family: var(--mono);
+    font-size: calc(12px * var(--text-scale));
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.branch-route code:last-child {
+    flex-shrink: 0;
+    max-width: 40%;
 }
 
 .dialog-note {

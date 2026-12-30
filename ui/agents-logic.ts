@@ -131,6 +131,8 @@ function renderBlocks(text: string): string {
 }
 
 /** A safe subset of markdown: everything is escaped before any tag is added. */
+const COPY_ICON = '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>';
+
 function renderMarkdown(text: string | null | undefined): string {
     const parts = String(text ?? '').split(/^```([^\n]*)\n([\s\S]*?)^```[ \t]*$/m);
     let html = '';
@@ -138,7 +140,7 @@ function renderMarkdown(text: string | null | undefined): string {
         html += renderBlocks(parts[i]);
         if (i + 2 < parts.length) {
             const language = parts[i + 1].trim();
-            html += `<pre class="md-code"${language ? ` data-language="${escapeHtml(language)}"` : ''}><code>${escapeHtml(parts[i + 2].replace(/\n$/, ''))}</code></pre>`;
+            html += `<div class="md-block"><pre class="md-code"${language ? ` data-language="${escapeHtml(language)}"` : ''}><code>${escapeHtml(parts[i + 2].replace(/\n$/, ''))}</code></pre><button type="button" class="md-copy" data-copy-code aria-label="Copy code" title="Copy code">${COPY_ICON}</button></div>`;
         }
     }
     return html;
@@ -1119,11 +1121,89 @@ function projectBadge(name: string | null | undefined): { letters: string; color
     return { letters: letters.toUpperCase(), color: badgeColors[hash % badgeColors.length] };
 }
 
-/** Tool input shown on a permission card or an expanded tool call. */
-function describeInput(input: JsonValue | undefined): string {
-    if (input == null) return '';
-    if (typeof input === 'object' && !Array.isArray(input) && typeof input.command === 'string') return input.command;
-    return JSON.stringify(input, null, 2);
+/** A line of a change a tool makes to a file. */
+export type ChangedLine = { kind: 'added' | 'removed' | 'context'; text: string };
+
+/** What a tool was called with, in parts to read rather than as JSON. */
+export type ToolInput = {
+    /** What the agent says the call is for. */
+    note: string;
+    command: string;
+    changes: ChangedLine[];
+    /** Everything else, each with its name. */
+    fields: { name: string; value: string }[];
+};
+
+const linesOf = (text: string): string[] => (text === '' ? [] : text.replace(/\n$/, '').split('\n'));
+
+/** The lines that differ between two texts, with the ones they start and end with alike as context. */
+function changedLines(before: string, after: string): ChangedLine[] {
+    const [old, fresh] = [linesOf(before), linesOf(after)];
+    const most = Math.min(old.length, fresh.length);
+    let start = 0;
+    while (start < most && old[start] === fresh[start]) start++;
+    let end = 0;
+    while (end < most - start && old.at(-1 - end) === fresh.at(-1 - end)) end++;
+    const as = (kind: ChangedLine['kind'], lines: string[]) => lines.map((text) => ({ kind, text }));
+    return [
+        ...as('context', old.slice(0, start)),
+        ...as('removed', old.slice(start, old.length - end)),
+        ...as('added', fresh.slice(start, fresh.length - end)),
+        ...as('context', old.slice(old.length - end)),
+    ];
+}
+
+/** The lines of a diff as Codex hands it over. */
+function diffLines(diff: string): ChangedLine[] {
+    return linesOf(diff).map((line) =>
+        line.startsWith('+')
+            ? { kind: 'added', text: line.slice(1) }
+            : line.startsWith('-')
+              ? { kind: 'removed', text: line.slice(1) }
+              : { kind: 'context', text: line.replace(/^ /, '') },
+    );
+}
+
+/** `file_path` as "File path". */
+const fieldName = (key: string): string => {
+    const words = key.replaceAll('_', ' ').replace(/([a-z])([A-Z])/g, (_, before: string, after: string) => `${before} ${after.toLowerCase()}`);
+    return words.charAt(0).toUpperCase() + words.slice(1);
+};
+
+/**
+ * What a permission card or an opened tool call shows of a tool's input. Nothing in it is left out,
+ * so what's allowed is what was read; `summary`, the line already above it, isn't said twice.
+ */
+function toolInput(input: JsonValue | undefined, summary = ''): ToolInput {
+    const shown: ToolInput = { note: '', command: '', changes: [], fields: [] };
+    if (input == null) return shown;
+    const field = (name: string, value: JsonValue | undefined) => shown.fields.push({ name, value: typeof value === 'string' ? value : JSON.stringify(value, null, 2) });
+    if (typeof input !== 'object' || Array.isArray(input)) {
+        field('Input', input);
+        return shown;
+    }
+    const rest = new Map(Object.entries(input));
+    const take = (key: string): string | null => {
+        const value = rest.get(key);
+        if (typeof value !== 'string') return null;
+        rest.delete(key);
+        return value;
+    };
+    if (typeof rest.get('command') === 'string') {
+        const command = take('command') ?? '';
+        if (command !== summary) shown.command = command;
+        shown.note = take('description') ?? '';
+    }
+    if (typeof rest.get('old_string') === 'string' && typeof rest.get('new_string') === 'string') {
+        shown.changes = changedLines(take('old_string') ?? '', take('new_string') ?? '');
+    } else if (typeof rest.get('file_path') === 'string') {
+        const [content, diff] = [take('content'), take('diff')];
+        shown.changes = [...linesOf(content ?? '').map((text): ChangedLine => ({ kind: 'added', text })), ...diffLines(diff ?? '')];
+    }
+    const path = rest.get('file_path');
+    if (typeof path === 'string' && summary && (path === summary || path.endsWith(`/${summary}`))) rest.delete('file_path');
+    for (const [key, value] of rest) if (value !== summary || !summary) field(fieldName(key), value);
+    return shown;
 }
 
 /** A model the model menu lists, with the provider it's from. */
@@ -1268,7 +1348,7 @@ export {
     draftAfterStart,
     oneAtATime,
     upsertById,
-    describeInput,
+    toolInput,
     groupEntries,
     blockOf,
     activity,

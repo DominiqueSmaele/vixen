@@ -275,9 +275,29 @@ test('upserts items by id', () => {
 });
 
 test('describes tool input: a command as is, anything else as json', () => {
-    expect(logic.describeInput({ command: 'ls -la' })).toBe('ls -la');
-    expect(logic.describeInput({ file_path: '/a' })).toBe('{\n  "file_path": "/a"\n}');
-    expect(logic.describeInput(null)).toBe('');
+    const nothing = { note: '', command: '', changes: [], fields: [] };
+    expect(logic.toolInput({ command: 'ls -la', description: 'List the files', timeout: 5000 })).toEqual({
+        ...nothing,
+        command: 'ls -la',
+        note: 'List the files',
+        fields: [{ name: 'Timeout', value: '5000' }],
+    });
+    expect(logic.toolInput({ command: 'ls -la' }, 'ls -la'), 'the row above says it already').toEqual(nothing);
+    expect(logic.toolInput({ file_path: '/w/a.ts', offset: 3 }, 'a.ts').fields).toEqual([{ name: 'Offset', value: '3' }]);
+    expect(logic.toolInput({ file_path: '/w/a.ts' }).fields, 'a permission card names the whole path').toEqual([{ name: 'File path', value: '/w/a.ts' }]);
+    expect(logic.toolInput(null)).toEqual(nothing);
+    expect(logic.toolInput(['a']).fields).toEqual([{ name: 'Input', value: '[\n  "a"\n]' }]);
+});
+
+test('a tool that changes a file shows the lines it changes', () => {
+    const lines = (input: Parameters<typeof logic.toolInput>[0]) =>
+        logic.toolInput(input, 'a.ts').changes.map(({ kind, text }) => `${{ added: '+', removed: '-', context: ' ' }[kind]}${text}`);
+    expect(lines({ file_path: '/w/a.ts', old_string: 'one\ntwo\nthree', new_string: 'one\n2\nthree' })).toEqual([' one', '-two', '+2', ' three']);
+    expect(lines({ file_path: '/w/a.ts', old_string: 'x\nx', new_string: 'x' }), 'a line counts once').toEqual([' x', '-x']);
+    expect(lines({ file_path: '/w/a.ts', old_string: '', new_string: 'new' })).toEqual(['+new']);
+    expect(lines({ file_path: '/w/a.ts', content: 'a\n\nb\n' })).toEqual(['+a', '+', '+b']);
+    expect(lines({ file_path: '/w/a.ts', diff: '@@ -1 +1 @@\n-old\n+new\n same' })).toEqual([' @@ -1 +1 @@', '-old', '+new', ' same']);
+    expect(logic.toolInput({ content: 'no file' }).fields, 'content that is no file').toEqual([{ name: 'Content', value: 'no file' }]);
 });
 
 test('collapses consecutive tool calls into one block', () => {

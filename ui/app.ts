@@ -478,7 +478,9 @@ function showDialog({
         document.addEventListener('keydown', onKey);
         const typeable = field && !field.disabled ? field : null;
         (typeable ?? need('#dialog-actions').querySelector<HTMLButtonElement>('button:last-of-type'))?.focus();
-        typeable?.select();
+        // A longer text is there to change, not to be typed over by the first key.
+        if (typeable instanceof HTMLTextAreaElement) typeable.setSelectionRange(typeable.value.length, typeable.value.length);
+        else typeable?.select();
     });
 }
 
@@ -1324,6 +1326,8 @@ function bindEvents() {
     document.addEventListener('click', (event) => {
         const copy = closest(event, '[data-copy]');
         if (copy) void copyText(copy.dataset.copy ?? '');
+        const code = closest(event, '[data-copy-code]')?.parentElement?.querySelector('code');
+        if (code) void copyText(code.textContent ?? '');
     });
 
     document.addEventListener('change', (event) => {

@@ -273,10 +273,15 @@ export function canAskToMerge({ task, branch, scratch }: Pick<Situation, 'task' 
     return task.pull_request ? !['MERGED', 'CLOSED'].includes(task.pull_request_watch.state) : !!branch?.pull_requests;
 }
 
+/** The branch a task's work is merged into: its pull request's, once it has one. */
+export function mergesInto(task: AgentView): string {
+    return statusOf(task)?.base || task.base_branch;
+}
+
 /** What the agent is asked for “Ask Agent to Merge…”, for the user to change before it's sent. */
 export function askToMergeText(task: AgentView, branch: BranchState | null): string {
     const status = statusOf(task);
-    const base = status?.base || task.base_branch;
+    const base = mergesInto(task);
     const lines = [
         task.pull_request ? `Get your pull request ${task.pull_request} merged into ${base}.` : `Open a pull request for your branch into ${base}, and get it merged.`,
         'Commit and push your work first, without forcing it.',

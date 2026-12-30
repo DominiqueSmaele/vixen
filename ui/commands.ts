@@ -4,6 +4,7 @@
  * Uses call and escapeHtml from app.ts.
  */
 
+import { agentIcons } from './agents.ts';
 import { call, escapeHtml } from './app.ts';
 import { menuPlacement } from './agents-logic.ts';
 import * as Commands from './commands-logic.ts';
@@ -11,6 +12,7 @@ import type { ChatCommand } from './rust/ChatCommand.ts';
 import type { ModelChoice } from './rust/ModelChoice.ts';
 import { SelectMenu } from './select-menu-logic.ts';
 import { sendWith } from './sending.ts';
+import { markedPieces } from './settings-search-logic.ts';
 
 /** Whose commands a message box offers: an open agent's, or a new task's on the picked model. */
 export type CommandsFor = { id: string | null; projectId: string; choice: ModelChoice | null };
@@ -86,20 +88,51 @@ async function load(key: string, target: CommandsFor): Promise<void> {
     if (menuState.index > 0) mark(Math.max(0, again));
 }
 
+const effortIcon = '<svg viewBox="0 0 24 24"><path d="M4.5 18a9 9 0 1 1 15 0"/><path d="m12 14 4-5"/></svg>';
+const contextIcon = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3v9h9"/></svg>';
+
+function iconOf(command: ChatCommand): string {
+    if (command.kind === 'skill') return agentIcons.layers;
+    const icons = new Map([
+        ['skills', agentIcons.search],
+        ['model', agentIcons.bot],
+        ['effort', effortIcon],
+        ['plan', agentIcons.template],
+        ['btw', agentIcons.chat],
+        ['compact', agentIcons.tokens],
+        ['context', contextIcon],
+    ]);
+    return icons.get(command.name) ?? agentIcons.terminal;
+}
+
+function rowHtml(command: ChatCommand, index: number, typed: string): string {
+    const name = markedPieces(command.name, typed)
+        .map((piece) => (piece.hit ? `<mark>${escapeHtml(piece.text)}</mark>` : escapeHtml(piece.text)))
+        .join('');
+    return `
+        <button type="button" role="option" id="command-${index}" class="command-option" data-command="${index}" tabindex="-1" title="${escapeHtml(command.description)}">
+            ${iconOf(command)}
+            <span class="command-call">
+                <span class="command-name">/${name}</span>
+                ${command.argument_hint ? `<span class="command-hint">${escapeHtml(command.argument_hint)}</span>` : ''}
+            </span>
+            <span class="command-description">${escapeHtml(command.description)}</span>
+        </button>`;
+}
+
 function draw(query: Commands.Query): void {
     const { box, key, known } = menuState;
     const menu = box && menuOf(box);
     if (!box || !menu) return;
     const commands = known.get(key);
     menuState.shown = Commands.matching(Commands.allCommands(commands ?? [], menuState.inTask), query).slice(0, MOST_ROWS);
-    const rows = menuState.shown.map(
-        (command, index) => `
-            <button type="button" role="option" id="command-${index}" class="command-option" data-command="${index}" tabindex="-1" title="${escapeHtml(command.description)}">
-                <span class="command-name">/${escapeHtml(command.name)}</span>
-                ${command.argument_hint ? `<span class="command-hint">${escapeHtml(command.argument_hint)}</span>` : ''}
-                <span class="command-description">${escapeHtml(command.description)}</span>
-            </button>`,
-    );
+    const rows = menuState.shown.map((command, index) => rowHtml(command, index, query.text));
+    // Once something is typed the best match comes first, whichever kind it is.
+    const firstSkill = menuState.shown.findIndex((command) => command.kind === 'skill');
+    if (!query.text && firstSkill > 0) {
+        rows.splice(firstSkill, 0, '<div class="command-group" role="presentation">Skills</div>');
+        rows.unshift('<div class="command-group" role="presentation">Commands</div>');
+    }
     const what = query.skillsOnly ? 'skills' : 'commands';
     if (!commands) rows.push(`<div class="command-none"><span class="spinner"></span> Looking for ${query.skillsOnly ? 'skills' : 'more commands'}…</div>`);
     else if (!rows.length)
@@ -131,6 +164,8 @@ function mark(index: number): void {
         row.setAttribute('aria-selected', String(marked));
         if (marked) row.scrollIntoView({ block: 'nearest' });
     }
+    // The first command comes with its group's name over it.
+    if (index === 0) menu.scrollTop = 0;
     if (menuState.shown.length) box.setAttribute('aria-activedescendant', `command-${index}`);
     else box.removeAttribute('aria-activedescendant');
 }
@@ -190,6 +225,12 @@ export function initCommands(): void {
         // Pressing the mouse in the menu would take the focus from the message box.
         if (event.target.closest('.command-menu')) event.preventDefault();
         else if (event.target !== menuState.box) closeCommandMenu();
+    });
+    // One row stands out at a time: the pointer takes the mark along.
+    document.addEventListener('mousemove', (event) => {
+        if (!menuState.box || !(event.target instanceof Element)) return;
+        const row = event.target.closest<HTMLElement>('.command-menu [data-command]');
+        if (row && Number(row.dataset.command) !== menuState.index) mark(Number(row.dataset.command));
     });
     // Before the page's own click handlers, and kept from them: a click outside the model menu
     // closes it, and this one may just have opened it.

@@ -659,6 +659,7 @@ test('clicking the context meter says what it is and summarizes the chat, keepin
     await openTask(page, 'chat');
     await page.click('[data-context-menu]');
     expect(await page.text('.context-menu-panel')).toContain('272k of 400k tokens');
+    expect(await page.visible('.context-menu-panel p'), 'only the numbers and what can be done').toBe(false);
     expect(await page.onTop('[data-summarize]'), 'the panel isn’t cut off').toBe(true);
     const inside = `(() => { const panel = document.querySelector('.context-menu-panel').getBoundingClientRect(); return panel.left >= document.querySelector('#task-pane').getBoundingClientRect().right && panel.right <= innerWidth; })()`;
     expect(await page.eval<boolean>(inside), 'nor over the task list').toBe(true);
@@ -669,6 +670,7 @@ test('clicking the context meter says what it is and summarizes the chat, keepin
     await page.click('[data-context-menu]');
     await page.emit('agent-changed', { ...chat, status: 'working', running: true });
     await page.waitFor(`document.querySelector('[data-summarize]')?.disabled`, 'no summarizing during a turn');
+    expect(await page.text('[data-summarize]'), 'it says what it waits for').toContain('Possible once the agent’s turn ends.');
     await page.emit('agent-changed', chat);
     await page.waitFor(`document.querySelector('[data-summarize]')?.disabled === false`, 'the turn to end');
     await page.eval(`document.querySelector('#agent-input').value = 'Half a thought'`);
@@ -1246,6 +1248,59 @@ test('a right-click menu taller than the smallest window scrolls to its last ite
     );
     const last = `(() => { const box = [...document.querySelectorAll('.context-item')].at(-1)?.getBoundingClientRect(); return !!box && box.bottom <= innerHeight; })()`;
     expect(await page.eval<boolean>(last), 'scrolling keeps it open, down to the last item').toBe(true);
+});
+
+test('the copy button sits beside the message, not between it and its file', async () => {
+    const page = await open();
+    await openTask(page, 'ready');
+    await page.waitFor(`document.querySelector('.message-user .file-chip')`, 'the message with a file');
+    await page.hover('.message-user .bubble');
+    const [bubble, copy] = [await page.box('.message-user .bubble'), await page.box('.message-user .message-copy')];
+    expect(Math.abs(bubble.y + bubble.height / 2 - (copy.y + copy.height / 2)), 'level with a message of one line').toBeLessThan(1.5);
+    expect(copy.x + copy.width).toBeLessThanOrEqual(bubble.x);
+});
+
+test('an opened tool call reads as what it did, without JSON, and code can be copied', async () => {
+    const tool = (id: string, name: string, summary: string, input: Record<string, string>, output: string, is_error = false): Entry => ({
+        kind: 'tool',
+        id,
+        name,
+        summary,
+        input,
+        output,
+        is_error,
+    });
+    const entries: Entry[] = [
+        { kind: 'user', text: 'Round the total' },
+        tool('1', 'Edit', 'cart.ts', { file_path: '/w/cart.ts', old_string: 'let a;\nreturn sum;', new_string: 'let a;\nreturn <b>round(sum);' }, 'The file has been updated'),
+        tool('2', 'Bash', 'npm test', { command: 'npm test', description: 'Run the tests' }, 'It broke', true),
+        { kind: 'assistant', text: 'Done:\n\n```ts\nround(sum);\n```' },
+    ];
+    const page = await open({ agents: [agent({ id: 'round', project_id: 'shop', title: 'Round it', base_commit: 'abc', status: 'working' })], transcripts: { round: entries } });
+    await openTask(page, 'round');
+    await page.click('.tool-group-row');
+    await page.waitFor(`document.querySelectorAll('.tool-row').length === 2`, 'the calls');
+    await page.eval(`document.querySelector('.tool-row').click()`);
+    await page.waitFor(`document.querySelector('.tool-changes')`, 'the change');
+    await page.eval(`document.querySelectorAll('.tool-row')[1].click()`);
+    await page.waitFor(`document.querySelector('.tool-output.error')`, 'the output');
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('.tool-changes > div')].map((line) => line.className + ' ' + line.querySelector('code').textContent)`)).toEqual(
+        ['context let a;', 'removed return sum;', 'added return <b>round(sum);'],
+    );
+    expect(
+        await page.eval<string[]>(`[...document.querySelectorAll('.tool-detail')].map((detail) => detail.innerText.includes('{') || detail.innerText.includes('npm test'))`),
+        'no JSON, and nothing the row says already',
+    ).toEqual([false, false]);
+    expect(await page.text('.tool.error .tool-detail')).toMatch(/Run the tests\s+It broke/);
+    expect(await page.hardToRead('.tool-list')).toEqual([]);
+
+    await page.eval(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { window.copied = text; } } })`);
+    await page.hover('.md-block');
+    await page.click('.md-copy');
+    await page.waitFor(`window.copied === 'round(sum);'`, 'the code');
+    await page.waitFor(`document.querySelector('.toast')`, 'the notice');
+    const clear = `document.querySelector('.toasts').getBoundingClientRect().bottom <= document.querySelector('#agent-composer').getBoundingClientRect().top`;
+    expect(await page.eval<boolean>(clear), 'the notice leaves the message box free').toBe(true);
 });
 
 test('a task with a worktree shows its branch, app and Changes', async () => {
@@ -5788,6 +5843,11 @@ test('typing a slash offers the agent’s commands, and Enter runs the one marke
     await page.type('/');
     await page.waitFor(`document.querySelector('.command-menu')?.innerText.includes('/compact')`, 'the agent’s commands');
     expect(await page.clipped('.command-menu')).toEqual([]);
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('.command-group')].map((group) => group.innerText)`)).toEqual(['Commands', 'Skills']);
+    expect(await page.eval<number>(`document.querySelectorAll('.command-option:not(:has(> svg))').length`), 'every command has an icon').toBe(0);
+    await page.hover('.command-option[data-command="2"]');
+    await page.waitFor(`document.querySelector('.command-option.marked')?.dataset.command === '2'`, 'the pointer to take the mark along');
+    expect(await page.eval<number>(`document.querySelectorAll('.command-option.marked').length`), 'one row at a time').toBe(1);
     await page.type('com');
     await page.waitFor(`document.querySelector('.command-option.marked .command-name')?.textContent === '/compact'`, '/compact to be marked');
     await page.press('Enter');
@@ -6061,6 +6121,11 @@ test('the bar opens a pull request in one click, once at a time, then pushes to 
     await page.click(main);
     await page.waitFor(`document.querySelector('#dialog-body textarea')?.value.startsWith('Add a confirmation page')`, 'the written title');
     expect(await page.calls('open_pull_request'), 'nothing is pushed before the user confirms').toEqual([]);
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('.branch-route code')].map((name) => name.textContent)`), 'which branch goes where').toEqual([
+        'vixen/add-a-confirmation-page-after-signing-up',
+        'main',
+    ]);
+    expect(await page.clipped('.dialog')).toEqual([]);
     await page.clickText('#dialog-actions button', 'Open pull request');
     await page.waitFor(`window.vixenFake.callsOf('open_pull_request').length === 1`, 'the pull request');
     expect(await page.eval(`!!document.querySelector('${main}')`), 'nothing to click meanwhile').toBe(false);
@@ -6248,6 +6313,7 @@ test('a file among the changes is edited at the change on screen', async () => {
     expect(await page.eval(`[...document.querySelectorAll('[data-edit-file]')].map((button) => button.dataset.editFile)`), 'a deleted file has nothing to edit').toEqual([
         'src/cart.js',
     ]);
+    expect(await page.text('.diff-hunk'), 'where the change is, in words').toBe('Lines 149–151');
     await page.click('[data-edit-file="src/cart.js"]');
     await page.waitFor(`document.activeElement?.matches('${EDITOR}')`, 'the editor');
     expect(await page.eval(`document.querySelector('.diff-file').open`), 'the file stays unfolded').toBe(true);
@@ -7295,6 +7361,7 @@ test('the side question button opens it empty, marks an answer that came while h
     await page.click('[data-action="side"]');
     await page.waitFor(`document.activeElement?.id === 'side-input'`, 'the box to take the keyboard');
     expect(await page.text('#side-body')).toContain('never interrupts');
+    expect((await page.box('#side-chat')).height, 'room for the answer from the start').toBeGreaterThan(400);
     await page.type('Is it tested?');
     await page.press('Enter');
     await page.waitFor(`document.querySelector('#side-status .spinner')`, 'the agent to look into it');
@@ -7728,6 +7795,8 @@ test('Ask Agent to Merge shows its message first, and sends it as changed', asyn
     await page.clickText('.context-item', 'Ask Agent to Merge…');
     const field = `document.querySelector('#dialog-body textarea')`;
     await page.waitFor(`${field}?.value.includes('gh pr merge --squash')`, 'the message');
+    expect(await page.eval<string>(`document.querySelector('.branch-route code:last-child').textContent`), 'where it goes').toBe('main');
+    expect(await page.eval<boolean>(`${field}.selectionStart === ${field}.value.length`), 'the first key doesn’t replace it').toBe(true);
     expect(await page.calls('send_to_agent')).toEqual([]);
     await page.eval(`${field}.value = 'Merge it, but keep the old header.'`);
     await page.clickText('#dialog-actions button', 'Send');

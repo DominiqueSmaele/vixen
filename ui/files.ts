@@ -185,7 +185,9 @@ export async function readFile(diffs: () => FileDiff[] | null, { jump = false }:
 
 /** The button on a file among the changes that opens it to edit; nothing for one that can't be. */
 export function editButtonHtml(file: FileDiff): string {
-    return mayEdit() && canEditChanged(file) ? `<button type="button" class="button button-ghost diff-edit" data-edit-file="${escapeHtml(file.path)}">Edit file</button>` : '';
+    return mayEdit() && canEditChanged(file)
+        ? `<button type="button" class="icon-button diff-edit" data-edit-file="${escapeHtml(file.path)}" title="Edit this file" aria-label="Edit this file">${icons.pencil}</button>`
+        : '';
 }
 
 type Hooks = {

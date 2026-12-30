@@ -5,7 +5,7 @@
  */
 
 import * as Agents from './agents-logic.ts';
-import { agentIcons, agentState, answerOnce, autosize, elementFrom, loadTranscript, markdownOf, openAgent, selectAgent } from './agents.ts';
+import { agentIcons, agentState, answerOnce, autosize, elementFrom, loadTranscript, markdownOf, openAgent, selectAgent, toolInputHtml } from './agents.ts';
 import { $, call, closest, escapeHtml, need, pageCovered, showDialog, state, toast } from './app.ts';
 import { limitLine } from './spending-limit-logic.ts';
 import type { AgentView } from './rust/AgentView.ts';
@@ -274,6 +274,7 @@ function drawHead(side: AgentView | null): void {
     const head = $('#side-head');
     const leaving = side && sideState.leaving.has(side.id) ? 'disabled' : '';
     const html = `
+        <span class="side-chat-icon" aria-hidden="true">${agentIcons.chat}</span>
         <span class="side-chat-title">Side question</span>
         ${side && side.cost_usd > 0 ? `<span class="side-chat-cost" title="Counts towards the task’s cost">${escapeHtml(Agents.formatCost(side.cost_usd))}</span>` : ''}
         ${
@@ -296,7 +297,7 @@ function drawConversation(task: AgentView, side: AgentView | null): void {
     const asking = sideState.asking.get(task.id);
     // The first question shows at once; later ones come with the conversation itself.
     if (!side && asking) blocks.push(userHtml(asking));
-    if (!side && !asking) blocks.push('<p class="side-chat-empty">It knows this task so far, only reads, and never interrupts it.</p>');
+    if (!side && !asking) blocks.push('<p class="side-chat-empty">It knows this task, but never interrupts or changes it.</p>');
     const atEnd = body.scrollHeight - body.scrollTop - body.clientHeight < 24;
     const isNew = shown.blocks.length === 0;
     blocks.forEach((html, position) => {
@@ -320,7 +321,7 @@ function entryHtml(entry: Entry | undefined): string {
         case 'assistant':
             return entry.text.trim() ? `<div class="markdown">${markdownOf(entry)}</div>` : '';
         case 'tool':
-            return `<div class="side-chat-tool ${entry.is_error ? 'error' : ''}" title="${escapeHtml(entry.summary)}">${escapeHtml(Agents.toolLabel(entry.name))} <code>${escapeHtml(entry.summary)}</code></div>`;
+            return `<div class="side-chat-tool ${entry.is_error ? 'error' : ''}" title="${escapeHtml(entry.summary)}">${agentIcons.tools[entry.name] ?? agentIcons.tools.default}<span>${escapeHtml(Agents.toolLabel(entry.name))}</span> <code>${escapeHtml(entry.summary)}</code></div>`;
         case 'permission':
             return permissionHtml(entry);
         case 'notice':
@@ -340,7 +341,7 @@ function permissionHtml(entry: Extract<Entry, { kind: 'permission' }>): string {
                 <span>Allow <strong>${escapeHtml(entry.tool_name)}</strong>?</span>
                 ${decided ? `<span class="permission-decision ${entry.decision ? 'allowed' : 'denied'}">${entry.decision ? 'Allowed' : 'Denied'}</span>` : ''}
             </div>
-            <pre class="tool-input">${escapeHtml(Agents.describeInput(entry.input))}</pre>
+            ${toolInputHtml(Agents.toolInput(entry.input))}
             ${
                 decided
                     ? ''
