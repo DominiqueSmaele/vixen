@@ -87,6 +87,28 @@ test('in a wide window the new task’s controls fit on one row', async () => {
     expect(Math.max(...tops) - Math.min(...tops), 'all on one row').toBeLessThan(12);
 });
 
+test('the button that starts a new task is grey until there is a message, and the project sits in a tray under the box', async () => {
+    const page = await open();
+    const colour = () => page.eval<string>(`getComputedStyle(document.querySelector('#new-agent-composer .send-button')).backgroundColor`);
+    const waiting = await colour();
+    await page.click('#new-agent-input');
+    await page.type('Fix the footer');
+    const ready = await colour();
+    expect(ready).not.toBe(waiting);
+    await page.eval(`(() => { const box = document.querySelector('#new-agent-input'); box.value = ''; box.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    expect(await colour(), 'emptied').toBe(waiting);
+    await giveFiles(page, '#new-agent-composer', 'drop', [['slow.log', 10]]);
+    await page.waitFor(`document.querySelector('#new-agent-composer .file-chip')`, 'the file');
+    expect(await colour(), 'a file alone starts nothing').toBe(waiting);
+    await page.click('#new-agent-composer .send-button');
+    expect(await page.calls('create_agent')).toEqual([]);
+
+    const [box, tray] = await Promise.all([page.box('#new-agent-composer'), page.box('.composer-under')]);
+    expect([tray.x, tray.width]).toEqual([box.x, box.width]);
+    expect(tray.y, 'no gap between them').toBeLessThan(box.y + box.height);
+    for (const control of ['[data-agent-project-menu]', '.access-button']) expect(await page.onTop(control), control).toBe(true);
+});
+
 const fiftyProjects = Array.from({ length: 49 }, (_, index) => {
     const name = `project-${String(index + 1).padStart(2, '0')}`;
     return project({ id: name, name, path: `/Users/me/code/${name}` });

@@ -1790,7 +1790,7 @@ function permissionChipHtml(agent: AgentView | null): string {
     const value = permissionOf(agent);
     if (!agent) {
         const planKeys = currentShortcuts()['plan-mode'];
-        return `<button type="button" class="under-button access-button" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu${planKeys ? `, or press ${escapeHtml(planKeys)} for Plan` : ''}.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
+        return `<button type="button" class="under-button access-button" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu${planKeys ? `, or press ${escapeHtml(planKeys)} for Plan` : ''}.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span>${pickerChevron}</button>`;
     }
     if (value === defaultsOf(agent).permission) return '';
     return `<button type="button" class="composer-chip mode-chip" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
@@ -2193,9 +2193,7 @@ function takeModelChoices({ providers, kinds, preferences, clis }: ProvidersChan
 function renderNewTask(main: HTMLElement): void {
     const project = newTaskProject();
     main.innerHTML = `
-        <header class="topbar" data-tauri-drag-region>
-            <div class="crumbs" data-tauri-drag-region><span class="crumb-title">New agent</span></div>
-        </header>
+        <header class="topbar" data-tauri-drag-region></header>
         <div class="new-task">
             <h2 id="new-task-heading">${newTaskHeadingHtml(project)}</h2>
             <form class="composer composer-large" id="new-agent-composer" data-project="${escapeHtml(project?.id ?? '')}">

@@ -6101,7 +6101,7 @@ button.panel-row:hover {
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    padding: 20px 24px 90px;
+    padding: 20px 24px max(90px, 16vh);
 }
 
 .new-task h2 {
@@ -6109,7 +6109,7 @@ button.panel-row:hover {
     margin: 0 0 18px;
     overflow: hidden;
     font-size: calc(24px * var(--text-scale));
-    font-weight: 450;
+    font-weight: 600;
     letter-spacing: -0.02em;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -6326,7 +6326,21 @@ button.panel-row:hover {
 
 .composer-large {
     /* Wide enough that its controls fit on one row in a usual window; narrower, they wrap. */
-    width: min(860px, 100%);
+    z-index: 1;
+    width: min(760px, 100%);
+    box-shadow: var(--shadow-md);
+}
+
+.composer-large:focus-within {
+    box-shadow:
+        0 0 0 3px var(--accent-soft),
+        var(--shadow-md);
+}
+
+/* Nothing to start yet: the button waits in grey until there's a message, as a file alone starts nothing. */
+.composer-large:has(textarea:placeholder-shown) .send-button {
+    background: var(--surface-3);
+    color: var(--muted);
 }
 
 .composer-large textarea {
@@ -6388,15 +6402,18 @@ button.panel-row:hover {
     }
 }
 
-/* Under a new task's box: the project and branch on the left, what the agent may do on the right. */
+/* A tray that comes out from under a new task's box: the project and branch on the left, what the agent may do on the right. */
 .composer-under {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    width: min(860px, 100%);
-    margin-top: 6px;
-    padding: 0 4px;
+    width: min(760px, 100%);
+    margin-top: -14px;
+    padding: 19px 8px 5px;
+    border: 1px solid var(--border);
+    border-radius: 0 0 14px 14px;
+    background: color-mix(in srgb, var(--surface-2) 50%, var(--surface));
 }
 
 .composer-under .project-picker .dropdown-button,
@@ -6426,7 +6443,7 @@ button.panel-row:hover {
 }
 
 .new-task-project {
-    font-weight: 700;
+    color: var(--accent-text);
 }
 
 .empty-action {
