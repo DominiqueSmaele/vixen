@@ -83,15 +83,15 @@ export async function editTrigger(input: TriggerInput, projects: Project[]): Pro
                     <span class="field-label">Tasks a day at most</span>
                     <input class="input" id="trg-limit" type="number" min="1" max="${MAX_DAILY}" value="${input.daily_limit}">
                 </label>
-                <label class="field-check">
-                    <input type="checkbox" id="trg-plan" ${input.plan_first ? 'checked' : ''}>
-                    <span><span class="field-label">Plan first</span>
+                <label class="field-inline">
+                    <span class="field-text"><span class="field-label">Plan first</span>
                     <span class="field-help">Changes nothing until you approve the plan.</span></span>
+                    <input type="checkbox" role="switch" id="trg-plan" ${input.plan_first ? 'checked' : ''}>
                 </label>
-                <label class="field-check" id="trg-outsiders-field" ${shown.outsiders ? '' : 'hidden'}>
-                    <input type="checkbox" id="trg-outsiders" ${input.outsiders ? 'checked' : ''}>
-                    <span><span class="field-label">Also from people outside the project</span>
+                <label class="field-inline" id="trg-outsiders-field" ${shown.outsiders ? '' : 'hidden'}>
+                    <span class="field-text"><span class="field-label">Also from people outside the project</span>
                     <span class="field-help">Anyone’s text then reaches your agent.</span></span>
+                    <input type="checkbox" role="switch" id="trg-outsiders" ${input.outsiders ? 'checked' : ''}>
                 </label>
                 <span class="field-help">What’s there already starts nothing. Vixen looks every two minutes.</span>
             </div>`,

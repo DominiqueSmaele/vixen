@@ -952,11 +952,11 @@ function quietHoursRowsHtml(preferences: Preferences): string {
     );
 }
 
-/** One thing tasks notify about, with a checkbox for each device that can. */
+/** One thing tasks notify about, with a switch for each device that can. */
 function eventRowHtml(preferences: Preferences, { event, label, help, words }: (typeof Settings.notifyEvents)[number]): string {
     const boxes = Settings.notifyDevices(preferences.phone).map(
         (device) =>
-            `<label class="checkbox"><input type="checkbox" data-events="${device.key}" data-event="${event}" ${preferences[device.key][event] ? 'checked' : ''}> ${device.label}</label>`,
+            `<label class="checkbox"><input type="checkbox" role="switch" data-events="${device.key}" data-event="${event}" ${preferences[device.key][event] ? 'checked' : ''}> ${device.label}</label>`,
     );
     return rowHtml(label, help, `<div class="control-group event-devices">${boxes.join('')}</div>`, { words });
 }

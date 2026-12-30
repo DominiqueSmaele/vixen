@@ -80,10 +80,10 @@ export async function editSchedule(input: ScheduleInput, projects: Project[]): P
                         <input class="input" id="sch-time" type="time" value="${escapeHtml(input.time)}">
                     </label>
                 </div>
-                <label class="field-check">
-                    <input type="checkbox" id="sch-overlap" ${input.overlap ? 'checked' : ''}>
-                    <span><span class="field-label">Allow overlapping runs</span>
+                <label class="field-inline">
+                    <span class="field-text"><span class="field-label">Allow overlapping runs</span>
                     <span class="field-help">Start a run even while the last one isn’t done.</span></span>
+                    <input type="checkbox" role="switch" id="sch-overlap" ${input.overlap ? 'checked' : ''}>
                 </label>
                 <span class="field-help">Tasks start on their own while Vixen runs; a missed one starts once when it’s back.</span>
             </div>`,

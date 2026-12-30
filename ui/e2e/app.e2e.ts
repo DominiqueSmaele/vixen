@@ -979,6 +979,31 @@ test('a usage history recorded for only a few days charts those days, and says w
     expect(await page.clipped('.dialog')).toEqual([]);
 });
 
+test('a setting that is on or off is a switch that slides, by its label or the keyboard', async () => {
+    const page = await open();
+    await page.click('[data-project-settings="shop"]');
+    await page.click('[data-ps-section="app"]');
+    const slid = `document.querySelector('#ps-db').checked && new DOMMatrix(getComputedStyle(document.querySelector('#ps-db'), '::before').transform).m41 === 14`;
+    expect(await page.eval<boolean>(slid)).toBe(false);
+    await page.clickText('.field-label', 'Own database for each agent');
+    await page.waitFor(slid, 'the knob to slide over');
+    await page.eval(`document.querySelector('#ps-db').focus()`);
+    await page.press(' ');
+    expect(await page.eval<boolean>(`document.querySelector('#ps-db').checked`)).toBe(false);
+});
+
+test('scrollbars are thin and in the app’s colour, with nothing behind them', async () => {
+    const page = await open();
+    const [width, thumb, track, corner] = await page.eval<string[]>(`(() => {
+        const part = (name) => getComputedStyle(document.querySelector('#task-list'), '::-webkit-scrollbar' + name);
+        return [part('').width, part('-thumb').backgroundColor, part('-track').backgroundColor, part('-corner').backgroundColor];
+    })()`);
+    expect(width).toBe('10px');
+    const [red = 0, green = 0, blue = 0] = (thumb?.match(/[\d.]+/g) ?? []).map(Number);
+    expect(blue, `purple, not ${thumb}`).toBeGreaterThan(Math.max(red, green));
+    expect([track, corner]).toEqual(['rgba(0, 0, 0, 0)', 'rgba(0, 0, 0, 0)']);
+});
+
 test('opening the usage card keeps the window’s content', async () => {
     const page = await open();
     const before = await page.text('#agent-main');

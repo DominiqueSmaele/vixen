@@ -122,6 +122,42 @@ input[type='checkbox'] {
     accent-color: var(--accent);
 }
 
+/* A setting that is on or off slides, as the switches in Settings do. Checkboxes pick from a list. */
+input[type='checkbox'][role='switch'] {
+    position: relative;
+    width: 34px;
+    height: 20px;
+    margin: 0;
+    flex-shrink: 0;
+    border-radius: 10px;
+    background: var(--surface-3);
+    box-shadow: inset 0 0 0 1px var(--border-strong);
+    appearance: none;
+    transition: background 0.18s var(--ease);
+}
+
+input[type='checkbox'][role='switch']::before {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+    transition: transform 0.18s var(--ease);
+}
+
+input[type='checkbox'][role='switch']:checked {
+    background: var(--accent);
+    box-shadow: none;
+}
+
+input[type='checkbox'][role='switch']:checked::before {
+    transform: translateX(14px);
+}
+
 button {
     cursor: default;
 }
@@ -2964,6 +3000,11 @@ svg.provider-icon.plain {
 
 /* ---- Scrollbars ---------------------------------------------------------- */
 
+/* Thin, in the app's own colour, with nothing behind them: 4px of a 10px strip, so they stay easy to grab. */
+:root {
+    --scrollbar: color-mix(in srgb, var(--accent) 50%, transparent);
+}
+
 ::-webkit-scrollbar {
     width: 10px;
     height: 10px;
@@ -2972,12 +3013,34 @@ svg.provider-icon.plain {
 ::-webkit-scrollbar-thumb {
     border: 3px solid transparent;
     border-radius: 10px;
-    background: rgba(127, 127, 140, 0.35);
+    background: var(--scrollbar);
     background-clip: padding-box;
 }
 
-::-webkit-scrollbar-track {
+::-webkit-scrollbar-thumb:hover,
+::-webkit-scrollbar-thumb:active {
+    background-color: var(--accent);
+}
+
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
     background: transparent;
+}
+
+/* The terminal draws its own. terminal-logic.ts gives it the colours. */
+.xterm .xterm-scrollable-element > .scrollbar.vertical > .slider {
+    left: auto !important;
+    right: 3px;
+    width: 4px !important;
+    border-radius: 2px;
+}
+
+/* Browsers without the above, such as Firefox, when the UI is previewed in one. */
+@supports not selector(::-webkit-scrollbar) {
+    * {
+        scrollbar-width: thin;
+        scrollbar-color: var(--scrollbar) transparent;
+    }
 }
 
 /* ---- Sidebar: the task list on every page, and the other pages in its footer ---- */
