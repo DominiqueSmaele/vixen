@@ -57,16 +57,11 @@ function renderTunnel(): void {
     toggle.title = on ? 'Switch the tunnel off' : 'Switch the tunnel on';
 
     const { label, tone } = Logic.tunnelLabel(status?.state ?? 'off', providerName(status?.provider));
-    const address =
-        status?.state === 'on' && status.url
-            ? `<span class="mono webhooks-address" title="${escapeHtml(status.url)}">${escapeHtml(status.url.replace('https://', ''))}</span>`
-            : '';
-    const problem = status?.state === 'failed' && status.error ? `<div class="webhooks-problem">${escapeHtml(status.error)}</div>` : '';
-    need('#webhooks-tunnel').innerHTML = `
-        <span class="status-text ${tone}"><span class="dot"></span>${escapeHtml(status?.state === 'off' ? `Off · ${providerName(status.settings.provider)}` : label)}</span>
-        ${address}
-        <button type="button" class="link-button" data-webhook-settings>Settings</button>
-        ${problem}`;
+    const text = status?.state === 'off' ? `Off · ${providerName(status.settings.provider)}` : label;
+    need('#webhooks-tunnel').innerHTML = `<span class="status-text ${tone}" title="${escapeHtml(status?.url ?? '')}"><span class="dot"></span>${escapeHtml(text)}</span>`;
+    const problem = need('#webhooks-problem');
+    problem.textContent = status?.state === 'failed' ? status.error : '';
+    problem.hidden = !problem.textContent;
     need('#nav-webhooks-on').hidden = status?.state !== 'on';
 }
 
@@ -189,11 +184,21 @@ function tableHtml(rows: [string, string][]): string {
     return `<table class="headers-table">${rows.map(([name, value]) => `<tr><td>${escapeHtml(name)}</td><td>${escapeHtml(value)}</td></tr>`).join('')}</table>`;
 }
 
+/** One part of a webhook, such as its headers, as a card under its name; `copy` is what its Copy button takes. */
+function partHtml(title: string, content: string, copy = ''): string {
+    const button = copy ? `<button type="button" class="button button-ghost" data-copy="${escapeHtml(copy)}">Copy</button>` : '';
+    return `<section class="webhook-part"><header><h3>${title}</h3>${button}</header><div class="webhook-part-card">${content}</div></section>`;
+}
+
 function bodyHtml(body: string, contentType: string): string {
     const read = Logic.readBody(body, contentType);
-    if (read.kind === 'empty') return '<div class="webhook-section-empty">No body</div>';
-    if (read.kind === 'form') return tableHtml(read.fields);
-    return `<pre class="code-view">${escapeHtml(read.text)}</pre>`;
+    if (read.kind === 'empty') return partHtml('Body', '<div class="webhook-part-empty">No body</div>');
+    if (read.kind === 'form') return partHtml('Body', tableHtml(read.fields), body);
+    return partHtml('Body', `<pre class="code-view">${escapeHtml(read.text)}</pre>`, read.text);
+}
+
+function headersHtml(headers: [string, string][]): string {
+    return headers.length ? partHtml('Headers', tableHtml(headers)) : '';
 }
 
 function contentTypeOf(headers: [string, string][]): string {
@@ -208,30 +213,30 @@ function renderDetail(): void {
         return;
     }
     const webhook = detail.summary;
-    const answer = webhook.status == null ? escapeHtml(webhook.error ?? 'The app didn’t answer.') : `Answered in ${webhook.duration_ms} ms`;
+    const answered = webhook.status != null;
     const tab = (id: WebhookState['tab'], label: string) => `<button type="button" data-webhook-tab="${id}" class="${hooks.tab === id ? 'active' : ''}">${label}</button>`;
     const body =
         hooks.tab === 'request'
-            ? `<h3 class="webhook-section-title">Body</h3>${bodyHtml(detail.body, webhook.content_type)}<h3 class="webhook-section-title">Headers</h3>${tableHtml(detail.headers)}`
-            : webhook.status == null
-              ? `<div class="webhook-section-empty">${escapeHtml(webhook.error ?? 'The app didn’t answer.')}</div>`
-              : `<h3 class="webhook-section-title">Body</h3>${bodyHtml(detail.response_body, contentTypeOf(detail.response_headers))}<h3 class="webhook-section-title">Headers</h3>${tableHtml(detail.response_headers)}`;
+            ? bodyHtml(detail.body, webhook.content_type) + headersHtml(detail.headers)
+            : answered
+              ? bodyHtml(detail.response_body, contentTypeOf(detail.response_headers)) + headersHtml(detail.response_headers)
+              : '<div class="list-empty">The app didn’t answer.</div>';
     container.innerHTML = `
         <div class="detail-header" data-tauri-drag-region>
             <div class="detail-actions">
-                <button type="button" class="icon-button" data-webhook-replay="${escapeHtml(webhook.id)}" title="Send to the app again">${icons.replay}</button>
+                <button type="button" class="button" data-webhook-replay="${escapeHtml(webhook.id)}" title="Send to the app again">${icons.replay} Send Again</button>
                 <button type="button" class="icon-button danger" data-webhook-delete="${escapeHtml(webhook.id)}" title="Delete (⌫)">${icons.trash}</button>
             </div>
             <h2 class="detail-subject webhook-title"><span class="webhook-method">${escapeHtml(webhook.method)}</span>${escapeHtml(webhook.path)}</h2>
             <div class="webhook-facts">
                 <span class="webhook-answer ${Logic.answerTone(webhook)}">${escapeHtml(Logic.answerLabel(webhook))}</span>
-                <span>${answer}</span>
-                <span>·</span>
+                ${answered ? `<span>in ${webhook.duration_ms} ms</span><span>·</span>` : ''}
                 <span>${escapeHtml(webhook.target_label)}${webhook.project && webhook.project !== webhook.target_label ? ` (${escapeHtml(webhook.project)})` : ''}</span>
                 <span>·</span>
                 <span title="${escapeHtml(webhook.received_at)}">${escapeHtml(relativeTime(webhook.received_at))}</span>
                 ${webhook.replay_of ? '<span>·</span><span>A replay</span>' : ''}
             </div>
+            ${answered ? '' : `<div class="webhook-unanswered">${escapeHtml(webhook.error ?? 'The app didn’t answer.')}</div>`}
         </div>
         <div class="detail-tabs">
             <div class="segmented">${tab('request', 'Request')}${tab('response', 'Response')}</div>
@@ -239,9 +244,15 @@ function renderDetail(): void {
         <div class="detail-body webhook-body">${body}</div>`;
 }
 
+/** An app's row: its name, where webhooks are sent on to, and its address once the tunnel gives it one. */
 function targetHtml(target: TargetView): string {
     const url = target.url;
-    const copy = url ? `<button type="button" class="button button-ghost" data-copy="${escapeHtml(url)}">Copy</button>` : '';
+    const address = url
+        ? `<div class="webhook-target-url">
+               <span class="mono" title="${escapeHtml(url)}">${escapeHtml(url)}</span>
+               <button type="button" class="button" data-copy="${escapeHtml(url)}">Copy</button>
+           </div>`
+        : '';
     const where = target.problem
         ? `<div class="webhook-target-problem">${escapeHtml(target.problem)}</div>`
         : `<div class="webhook-target-app">Sent on to <span class="mono">${escapeHtml(target.app_url ?? '')}</span></div>`;
@@ -251,9 +262,7 @@ function targetHtml(target: TargetView): string {
                 <span class="webhook-target-name">${escapeHtml(target.label)}</span>
                 <span class="webhook-target-kind">${target.is_agent ? `Agent · ${escapeHtml(target.project)}` : 'Your checkout'}</span>
             </div>
-            <div class="webhook-target-url">
-                <span class="mono" title="${escapeHtml(url ?? '')}">${url ? escapeHtml(url) : 'Switch the tunnel on to get an address.'}</span>${copy}
-            </div>
+            ${address}
             ${where}
         </div>`;
 }
@@ -262,21 +271,22 @@ function addressesHtml(): string {
     const status = hooks.status;
     const targets = status?.targets ?? [];
     const on = status?.state === 'on';
-    const example = on ? targets.find((target) => target.url)?.url : null;
+    const starting = status?.state === 'starting';
     const intro = on
-        ? `Each app has its own address. Put its address and your app’s own path in the provider’s webhook URL, such as <span class="mono">${escapeHtml(Logic.exampleUrl(example ?? '…'))}</span> for Mollie.`
-        : 'Switch the tunnel on to give each app a public address. Services such as Mollie and Stripe send their webhooks there, and Vixen keeps them here and passes them on to the app.';
+        ? `<h2>Your apps’ webhook addresses</h2>
+           <p>Give a provider the address plus your app’s path, such as <span class="mono">/webhooks/mollie</span>.</p>`
+        : `<div class="empty-icon">${icons.webhook}</div>
+           <div class="empty-title">Catch webhooks</div>
+           <p>The tunnel gives each app a public address for services such as Mollie.</p>
+           <button type="button" class="button button-primary" data-webhook-switch-on ${hooks.busy || starting ? 'disabled' : ''}>${starting ? 'Starting…' : 'Switch On'}</button>`;
+    const apps = targets.length
+        ? `<div class="webhook-targets">${targets.map(targetHtml).join('')}</div>
+           <p class="webhook-note">Agents find theirs in <span class="mono">.env</span> as <span class="mono">VIXEN_WEBHOOK_URL</span>. Add that key to yours too.</p>`
+        : '<div class="list-empty">Add a project to give its app an address.</div>';
     return `
         <div class="webhook-addresses" data-tauri-drag-region>
-            <div class="empty-icon">${icons.webhook}</div>
-            <div class="empty-title">${on ? 'Your apps’ webhook addresses' : 'Catch webhooks'}</div>
-            <p class="webhook-intro">${intro}</p>
-            ${on ? '' : `<button type="button" class="button button-primary" data-webhook-switch-on ${hooks.busy ? 'disabled' : ''}>Switch On</button>`}
-            <div class="webhook-targets">${targets.length ? targets.map(targetHtml).join('') : '<div class="list-empty">Add a project to give its app an address.</div>'}</div>
-            <p class="webhook-note">
-                Agents’ worktrees get the address in <span class="mono">.env</span> as <span class="mono">VIXEN_WEBHOOK_URL</span>. Add that key to your own checkout’s
-                <span class="mono">.env</span> and Vixen keeps it up to date there too. Agents’ worktrees have it empty while the tunnel is off.
-            </p>
+            <div class="webhook-intro ${on ? '' : 'off'}">${intro}</div>
+            ${apps}
         </div>`;
 }
 
@@ -325,7 +335,7 @@ function webhooksSectionHtml(mailApi?: string): string {
     const provider = status.providers.find((candidate) => candidate.id === chosen);
     const program = provider?.path
         ? `<span class="mono settings-path" title="${escapeHtml(provider.path)}">${escapeHtml(provider.path)}</span>`
-        : `<span class="settings-help">${escapeHtml(provider?.install_help ?? '')}</span>${
+        : `<span class="settings-help">${Logic.withCode(escapeHtml(provider?.install_help ?? ''))}</span>${
               provider?.installable
                   ? `<button type="button" class="button" data-install-tunnel="${chosen}" ${hooks.busy === 'install' ? 'disabled' : ''}>${hooks.busy === 'install' ? 'Installing…' : 'Install'}</button>`
                   : ''
@@ -339,30 +349,31 @@ function webhooksSectionHtml(mailApi?: string): string {
         fields =
             key('ngrok_key', 'Authtoken', provider?.has_key ?? false, 'The one ngrok saved, if any') +
             field('ngrok_domain', 'Static domain', 'A new address each time') +
-            '<p class="settings-help tunnel-form-help">Free ngrok accounts get one static domain: with it, addresses stay the same across restarts.</p>';
+            '<p class="settings-help tunnel-form-help">A free account has one static domain, which keeps addresses the same.</p>';
     } else if (chosen === 'expose') {
         fields =
             field('expose_subdomain', 'Subdomain', 'A new one each time') +
             field('expose_domain', 'Domain', 'Expose’s own') +
-            '<p class="settings-help tunnel-form-help">Run <span class="mono">expose token</span> with your token once in a terminal. Subdomains and domains need Expose Pro.</p>';
-    } else {
-        fields =
-            '<p class="settings-help tunnel-form-help">Cloudflare’s quick tunnels are free and need no account. The address changes each time the tunnel starts; Vixen updates your apps’ <span class="mono">.env</span>.</p>';
+            '<p class="settings-help tunnel-form-help">Run <span class="mono">expose token</span> once in a terminal. Subdomains and domains need Expose Pro.</p>';
     }
-    const saveButtons =
-        chosen === 'cloudflared'
-            ? ''
-            : `<div class="relay-actions">${provider?.has_key ? `<button type="button" class="button button-ghost" data-remove-tunnel-key="${chosen}">Remove Key</button>` : ''}<button class="button" type="submit">Save</button></div>`;
+    const saveButtons = `<div class="relay-actions">${provider?.has_key ? `<button type="button" class="button button-ghost" data-remove-tunnel-key="${chosen}">Remove Key</button>` : ''}<button class="button" type="submit">Save</button></div>`;
+    // Cloudflare's quick tunnels have nothing to fill in.
+    const form = fields
+        ? `<div class="settings-row settings-row-stack" data-row="tunnel-form" data-label="${escapeHtml(provider?.name ?? 'Tunnel')} settings">
+               <form class="relay-form tunnel-form" id="tunnel-form">${fields}${saveButtons}</form>
+           </div>`
+        : '';
     const running = status.state === 'on' || status.state === 'starting';
+    const tunnelHelp = chosen === 'cloudflared' ? 'Free, without an account. Addresses change at each start.' : 'Which service carries webhooks to Vixen.';
     return `
         <section class="settings-section" id="settings-webhooks">
             <h2>Webhooks</h2>
-            <p class="settings-intro">A tunnel gives Vixen a public address, so services such as Mollie and Stripe can send webhooks to apps on this Mac. Switch it on in the Webhooks view.</p>
+            <p class="settings-intro">A tunnel lets services such as Mollie reach apps on this Mac.</p>
             <div class="settings-card">
                 <div class="settings-row" data-words="public address provider domain subdomain authtoken token">
                     <div class="settings-text">
                         <div class="settings-label">Tunnel</div>
-                        <div class="settings-help">${running ? 'Changes apply the next time you switch it on.' : 'Which service carries webhooks to Vixen.'}</div>
+                        <div class="settings-help">${running ? 'Changes apply the next time you switch it on.' : tunnelHelp}</div>
                     </div>
                     <div class="settings-control"><div class="segmented" role="radiogroup">${choices}</div></div>
                 </div>
@@ -370,14 +381,12 @@ function webhooksSectionHtml(mailApi?: string): string {
                     <div class="settings-text"><div class="settings-label">Program</div></div>
                     <div class="settings-control">${program}</div>
                 </div>
-                <div class="settings-row settings-row-stack" data-row="tunnel-form" data-label="${escapeHtml(provider?.name ?? 'Tunnel')} settings">
-                    <form class="relay-form tunnel-form" id="tunnel-form">${fields}${saveButtons}</form>
-                </div>
+                ${form}
                 ${keptRowHtml('webhooks')}
                 <div class="settings-row" data-words="latest wait automated">
                     <div class="settings-text">
                         <div class="settings-label">Test API</div>
-                        <div class="settings-help">Your tests read caught webhooks here: add <span class="mono">/latest?path=…</span> or <span class="mono">/wait?path=…</span>.</div>
+                        <div class="settings-help">For tests: <span class="mono">/latest?path=…</span> or <span class="mono">/wait?path=…</span>.</div>
                     </div>
                     <div class="settings-control">${
                         webhookApi

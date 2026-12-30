@@ -103,10 +103,10 @@ function curlCommand(detail: WebhookDetail, base: string): string {
     return parts.join(' ');
 }
 
-/** The example the addresses panel gives: where Mollie's `webhookUrl` points. */
-function exampleUrl(address: string): string {
-    return `${address}/webhooks/mollie`;
+/** `html`, already escaped, with what stands between backticks as code. */
+function withCode(html: string): string {
+    return html.replaceAll(/`([^`]+)`/g, '<code>$1</code>');
 }
 
-export { readBody, answerTone, answerLabel, tunnelLabel, tunnelSwitch, withArrival, filterWebhooks, shellQuote, curlCommand, exampleUrl };
+export { readBody, answerTone, answerLabel, tunnelLabel, tunnelSwitch, withArrival, filterWebhooks, shellQuote, curlCommand, withCode };
 export type { Body };

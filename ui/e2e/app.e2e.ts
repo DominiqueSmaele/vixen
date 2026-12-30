@@ -2531,6 +2531,35 @@ test('a key typed for ngrok stays while ngrok installs, and leaves its field onc
     await page.waitFor(`document.querySelector('#tunnel-form input[name="ngrok_key"]').value === ''`, 'the saved key to leave its field');
 });
 
+test('a webhook its app didn’t answer says why above its tabs, and everything about webhooks fits a narrow window', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await page.click('.nav-item[data-view="webhooks"]');
+    await page.waitFor(`document.querySelector('.webhook-target')`, 'the apps');
+    expect(await page.text('.webhook-targets'), 'said once, by the button').not.toContain('Switch');
+    await page.click('[data-webhook-switch-on]');
+    await page.waitFor(`document.querySelectorAll('.webhook-target-url [data-copy]').length === 2`, 'an address to copy for each app');
+    expect(await page.clipped('#view-webhooks .webhooks-bar'), 'the tunnel’s row').toEqual([]);
+
+    await page.click('[data-webhook-id="w0"]');
+    await page.waitFor(`document.querySelector('.webhook-unanswered')`, 'why there was no answer');
+    expect(await page.text('.webhook-unanswered')).toContain('Start the app, then replay the webhook.');
+    await page.click('[data-webhook-tab="response"]');
+    expect(await page.text('.webhook-body')).toBe('The app didn’t answer.');
+
+    await page.click('[data-webhook-id="w1"]');
+    await page.waitFor(`!document.querySelector('.webhook-unanswered') && document.querySelector('.webhook-facts')`, 'the answered one');
+    await page.click('[data-webhook-tab="request"]');
+    expect(await page.eval<string>(`document.querySelector('.webhook-part [data-copy]').dataset.copy`), 'the body as it came').toBe('id=tr_WDqYK6vllg');
+    expect(await page.clipped('#view-webhooks')).toEqual([]);
+    expect(await page.overflowsSideways()).toBe(false);
+
+    const status = await page.eval<object>(`window.__TAURI__.core.invoke('webhook_status')`);
+    await page.emit('webhooks-changed', { ...status, state: 'failed', url: null, error: 'Cloudflare gave no address. Try again in a minute.' });
+    expect(await page.text('#webhooks-problem')).toContain('Try again in a minute.');
+    await page.click('.webhooks-bar [data-webhook-settings]');
+    await page.waitFor(`document.querySelector('#view-settings.active #settings-webhooks')`, 'the tunnel’s settings');
+});
+
 test('a webhook opened while another is sent again stays open', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="webhooks"]');
