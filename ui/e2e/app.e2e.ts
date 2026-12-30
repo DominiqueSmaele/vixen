@@ -199,7 +199,7 @@ test('the project menu offers local branches and each remote’s, under their ow
     const rows = await page.eval<string[]>(
         `[...document.querySelectorAll('#project-menu-list :is(.dropdown-group, [data-agent-base])')].map((row) => row.dataset.agentBase ?? '# ' + row.textContent.trim())`,
     );
-    expect(rows).toEqual(['# Projects', '# Local', 'main', 'develop', '# origin', 'origin/release-2', 'origin/main', '# upstream', 'upstream/main']);
+    expect(rows).toEqual(['# Projects', '# Local branches', 'main', 'develop', '# origin', 'origin/release-2', 'origin/main', '# upstream', 'upstream/main']);
     const selected = await page.eval<string[]>(`[...document.querySelectorAll('#project-menu-list [data-agent-base][aria-selected="true"]')].map((row) => row.dataset.agentBase)`);
     expect(selected, 'what is pushed is the default, not the local main').toEqual(['origin/main']);
     await page.click('[data-agent-base="origin/release-2"]');
@@ -617,7 +617,7 @@ test('an open agent’s bar holds only attaching files, the side question, the c
     await page.waitFor(`document.querySelector('#agent-composer .mode-chip')?.innerText.includes('Ask first')`, 'the mode chip');
     expect((await page.calls('set_agent_permission_mode'))[0]).toMatchObject({ id: 'ready', permissionMode: 'default' });
     await page.click('#agent-composer .mode-chip');
-    await page.waitFor(`document.querySelector('#model-slot .dropdown-menu [data-agent-permission="default"].selected')`, 'the chip to open the model menu on its mode');
+    await page.waitFor(`document.querySelector('#permission-slot .access-menu [data-agent-permission="default"].selected')`, 'the chip to open its own menu on its mode');
     expect(await page.clipped('#agent-composer')).toEqual([]);
 });
 
@@ -630,7 +630,7 @@ test('the context meter fills as the chat grows, keeps what is being typed, and 
     await page.eval(`document.querySelector('#agent-input').value = 'Half a thought'`);
 
     await page.emit('agent-changed', { ...chat, context: { used: 135_000, limit: 150_000 } });
-    await page.waitFor(`document.querySelector('.context-picker.high')?.innerText.includes('Context 90%')`, 'a nearly full meter');
+    await page.waitFor(`document.querySelector('.context-picker.high')?.innerText.includes('90%')`, 'a nearly full meter');
     expect(await page.eval<string>(`document.querySelector('#agent-input').value`)).toBe('Half a thought');
     expect(await page.clipped('#agent-composer')).toEqual([]);
 
@@ -857,14 +857,53 @@ test('the model and project menus stay inside a short window', async () => {
         );
     await page.click('#model-slot [data-agent-model-menu]');
     expect(await inWindow('#model-slot .dropdown-menu'), 'the whole model menu shows').toBe(true);
-    expect(await inWindow('[data-agent-permission="auto"]'), 'its permissions stay in view').toBe(true);
+    expect(await inWindow('.model-menu [data-agent-permission="auto"]'), 'its permissions stay in view').toBe(true);
     expect(await inWindow('#model-search'), 'its search stays in view').toBe(true);
     expect(await page.clipped('#model-slot .dropdown-menu')).toEqual([]);
+    await page.press('Escape');
+
+    await page.click('.access-button');
+    expect(await inWindow('.access-menu'), 'the whole permission menu shows').toBe(true);
     await page.press('Escape');
 
     await page.click('[data-agent-project-menu]');
     expect(await inWindow('.project-menu'), 'the whole project menu shows').toBe(true);
     expect(await inWindow('#project-search')).toBe(true);
+});
+
+test('the menus of the message box open at their own button, say what each choice does, and leave the box in view', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await page.click('[data-action="composer-more"]');
+    const [plus, more] = await Promise.all([page.box('[data-action="composer-more"]'), page.box('.context-menu')]);
+    expect(more.y + more.height, 'over its button').toBeLessThanOrEqual(plus.y);
+    expect(await page.eval<number>(`document.querySelectorAll('.context-menu .context-item:not(:has(small)), .context-menu .context-item:not(:has(svg))').length`)).toBe(0);
+    await page.press('Escape');
+
+    await page.click('.access-button');
+    const [access, modes] = await Promise.all([page.box('.access-button'), page.box('.access-menu')]);
+    expect(Math.abs(modes.x + modes.width - (access.x + access.width)), 'in line with its button').toBeLessThan(2);
+    expect(await page.text('.access-menu')).toContain('Nothing changes until you approve a plan.');
+    expect(await page.eval<string>(`document.querySelector('.access-menu [aria-checked="true"]').dataset.agentPermission`)).toBe('auto');
+    expect(await page.clipped('.access-menu')).toEqual([]);
+    await page.click('.access-button');
+    expect(await page.visible('.access-menu'), 'its button closes it').toBe(false);
+
+    await page.click('[data-agent-project-menu]');
+    for (const action of ['add-project', 'new-project']) expect(await page.onTop(`.project-menu [data-action="${action}"]`), action).toBe(true);
+    expect(await page.clipped('.project-menu')).toEqual([]);
+    await page.press('Escape');
+
+    await page.click('#model-slot [data-agent-model-menu]');
+    for (const part of ['#model-search', '[data-agent-effort="high"]', '.model-menu [data-agent-permission="allowAll"]']) expect(await page.onTop(part), part).toBe(true);
+    expect(await page.clipped('.model-menu'), 'even the model’s name beside Effort is whole').toEqual([]);
+    expect(await page.eval<boolean>(`(() => { const name = document.querySelector('.model-col-model'); return name.scrollWidth <= name.clientWidth; })()`)).toBe(true);
+    await page.press('Escape');
+
+    await openTask(page, 'ready');
+    const tops = await page.eval<number[]>(
+        `[...document.querySelectorAll('#agent-composer .composer-bar button')].map((button) => button.getBoundingClientRect()).map((box) => Math.round(box.top + box.height / 2))`,
+    );
+    expect(Math.max(...tops) - Math.min(...tops), 'an open task’s buttons are on one row').toBeLessThan(4);
 });
 
 test('effort is picked in the model menu and named next to the model', async () => {

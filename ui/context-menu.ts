@@ -5,7 +5,19 @@ const SEPARATOR = '-' as const;
 const CHECK = '<svg viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>';
 
 /** Something a menu offers. */
-export type MenuItem = { label: string; run: () => unknown; shortcut?: string; danger?: boolean; disabled?: boolean; hidden?: boolean; checked?: boolean };
+export type MenuItem = {
+    label: string;
+    run: () => unknown;
+    shortcut?: string;
+    danger?: boolean;
+    disabled?: boolean;
+    hidden?: boolean;
+    checked?: boolean;
+    /** Vixen's own SVG, before the label. */
+    icon?: string;
+    /** What it does, in a few words under the label. */
+    help?: string;
+};
 
 /** A few words of explanation, wrapped over as many lines as they need. */
 export type MenuNote = { label: string; note: true; hidden?: boolean };
@@ -103,8 +115,14 @@ function onKey(event: KeyboardEvent): void {
     event.stopPropagation();
 }
 
-/** Show a menu of items at a point in the window. */
-function open(x: number, y: number, items: MenuEntry[]): void {
+/** Show a menu of items over a button, or under it when there's no room above. */
+function openOver(button: Element, items: MenuEntry[]): void {
+    const box = button.getBoundingClientRect();
+    open(box.left, box.bottom + 4, items, box.top - 6);
+}
+
+/** Show a menu of items at a point in the window; with `above`, ending there instead if it fits. */
+function open(x: number, y: number, items: MenuEntry[], above = 0): void {
     close();
     const list = tidy(items);
     if (!list.length) return;
@@ -119,8 +137,8 @@ function open(x: number, y: number, items: MenuEntry[]): void {
                 ? '<div class="context-separator" role="separator"></div>'
                 : 'note' in item
                   ? `<p class="context-note">${escapeHtml(item.label)}</p>`
-                  : `<button class="context-item ${item.danger ? 'danger' : ''}" role="${item.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}" ${item.checked === undefined ? '' : `aria-checked="${item.checked}"`} data-index="${index}" ${item.disabled ? 'disabled' : ''}>
-                       <span>${escapeHtml(item.label)}</span>${item.shortcut ? `<span class="context-shortcut">${escapeHtml(item.shortcut)}</span>` : ''}${item.checked ? `<span class="context-check">${CHECK}</span>` : ''}
+                  : `<button class="context-item ${item.danger ? 'danger' : ''} ${item.help ? 'with-help' : ''}" role="${item.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}" ${item.checked === undefined ? '' : `aria-checked="${item.checked}"`} data-index="${index}" ${item.disabled ? 'disabled' : ''}>
+                       ${item.icon ?? ''}<span>${escapeHtml(item.label)}${item.help ? `<small>${escapeHtml(item.help)}</small>` : ''}</span>${item.shortcut ? `<span class="context-shortcut">${escapeHtml(item.shortcut)}</span>` : ''}${item.checked ? `<span class="context-check">${CHECK}</span>` : ''}
                    </button>`,
         )
         .join('');
@@ -141,7 +159,8 @@ function open(x: number, y: number, items: MenuEntry[]): void {
 
     const { left, top } = place(x, y, shown.offsetWidth, shown.offsetHeight, window.innerWidth, window.innerHeight);
     shown.style.left = `${left}px`;
-    shown.style.top = `${top}px`;
+    const over = above - shown.offsetHeight;
+    shown.style.top = `${above && over >= 6 ? over : top}px`;
     document.addEventListener('keydown', onKey, true);
 }
 
@@ -297,4 +316,4 @@ export function installContextMenu() {
     document.addEventListener('scroll', close, true);
 }
 
-export const ContextMenu = { SEPARATOR, tidy, join, place, register, offerEverywhere, open, close, copyQuietly, linkAndSelectionItems };
+export const ContextMenu = { SEPARATOR, tidy, join, place, register, offerEverywhere, open, openOver, close, copyQuietly, linkAndSelectionItems };

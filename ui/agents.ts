@@ -96,7 +96,7 @@ type CommentDraft = DiffComment & { agentId: string };
 type PlanDraft = { mode: string | null; feedback: string; edit: string | null };
 
 /** The composer's menus. */
-type Menu = 'model' | 'project' | 'context';
+type Menu = 'model' | 'project' | 'context' | 'access';
 
 /** What the Settings page announces when the models agents can use change. */
 type ProvidersChanged = { providers: Provider[]; kinds: Kind[]; preferences: Preferences; clis: CliView[] };
@@ -863,9 +863,8 @@ function composerHtml(agent: AgentView): string {
             ${attachmentsHtml(agent.id)}
             <textarea id="agent-input" rows="1" placeholder="${escapeHtml(placeholder)}" spellcheck="false">${escapeHtml(messageShown(agent.id))}</textarea>
             <div class="composer-bar">
-                <div class="composer-options">${attachButtonHtml()}</div>
+                <div class="composer-options">${attachButtonHtml()}<span id="side-slot">${sideButtonHtml(agent)}</span></div>
                 <div class="composer-actions">
-                    <span id="side-slot">${sideButtonHtml(agent)}</span>
                     <span id="context-slot">${contextMeterHtml(agent)}</span>
                     <span id="permission-slot">${permissionChipHtml(agent)}</span>
                     <span id="model-slot">${modelPickerHtml(agent)}</span>
@@ -887,7 +886,7 @@ function contextMeterHtml(agent: AgentView | null): string {
             : `<svg class="context-ring" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><circle class="context-fill" cx="8" cy="8" r="6" pathLength="100" stroke-dasharray="${meter.percent} 100"/></svg>`;
     return `
         <div class="dropdown context-picker ${meter.high ? 'high' : ''} ${open ? 'open' : ''}">
-            <button type="button" class="dropdown-button" data-context-menu="1" aria-haspopup="dialog" aria-expanded="${open}" title="${escapeHtml(meter.used)}">${ring}<span>Context ${escapeHtml(meter.label)}</span></button>
+            <button type="button" class="dropdown-button" data-context-menu="1" aria-haspopup="dialog" aria-expanded="${open}" title="Context: ${escapeHtml(meter.used)}" aria-label="Context ${escapeHtml(meter.label)}">${ring}<span>${ring ? '' : 'Context '}${escapeHtml(meter.label)}</span></button>
             ${open ? contextMenuHtml(agent, meter) : ''}
         </div>`;
 }
@@ -1674,7 +1673,7 @@ function modelMenuHtml(agent: AgentView | null, value: string, label: string, ef
                     ${effortListHtml(effort)}
                 </div>
             </div>
-            <div class="model-menu-foot" role="group" aria-label="Permissions">${agentIcons.shield}<div class="effort-row">${modes}</div></div>
+            <div class="model-menu-foot" role="group" aria-label="Permissions"><span class="model-foot-label">${agentIcons.shield}Permissions</span><div class="effort-row">${modes}</div></div>
         </div>`;
 }
 
@@ -1790,10 +1789,26 @@ function permissionChipHtml(agent: AgentView | null): string {
     const value = permissionOf(agent);
     if (!agent) {
         const planKeys = currentShortcuts()['plan-mode'];
-        return `<button type="button" class="under-button access-button" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu${planKeys ? `, or press ${escapeHtml(planKeys)} for Plan` : ''}.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span>${pickerChevron}</button>`;
+        return accessPickerHtml(value, 'under-button access-button', planKeys ? ` Press ${planKeys} for Plan.` : '');
     }
     if (value === defaultsOf(agent).permission) return '';
-    return `<button type="button" class="composer-chip mode-chip" data-agent-model-menu="1" title="${escapeHtml(Settings.permissionHelp(value))} Change it in the model menu.">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span></button>`;
+    return accessPickerHtml(value, 'composer-chip mode-chip');
+}
+
+/** The permission mode's button and, once pressed, the modes with what each lets the agent do. */
+function accessPickerHtml(value: string, className: string, more = ''): string {
+    const open = agentState.openMenu === 'access';
+    const modes = Settings.permissionModes
+        .map(
+            (mode) =>
+                `<button type="button" role="menuitemradio" aria-checked="${mode.value === value}" class="access-option ${mode.value === value ? 'selected' : ''}" data-agent-permission="${escapeHtml(mode.value)}"><span>${escapeHtml(mode.label)}<small>${escapeHtml(mode.help)}</small></span>${mode.value === value ? agentIcons.check : ''}</button>`,
+        )
+        .join('');
+    return `
+        <div class="dropdown model-picker access-picker ${open ? 'open' : ''}">
+            <button type="button" class="${className}" data-access-menu="1" aria-haspopup="menu" aria-expanded="${open}" title="${escapeHtml(Settings.permissionHelp(value) + more)}">${agentIcons.shield}<span>${escapeHtml(permissionLabel(value))}</span>${pickerChevron}</button>
+            ${open ? `<div class="dropdown-menu dropdown-menu-right access-menu" role="menu" aria-label="Permissions">${modes}</div>` : ''}
+        </div>`;
 }
 
 async function pickPermission(value: string): Promise<void> {
@@ -1923,8 +1938,10 @@ function projectPickerHtml(project: Project | null): string {
                     ? `<div class="dropdown-menu dropdown-menu-left project-menu" role="listbox">
                            <input class="project-search" id="project-search" type="text" placeholder="Find a project or branch" value="${escapeHtml(agentState.projectQuery)}" autocomplete="off" spellcheck="false">
                            <div class="project-menu-list" id="project-menu-list">${projectMenuListHtml(project)}</div>
+                           <div class="project-menu-foot">
                            <button type="button" class="dropdown-option add-project-option" data-action="add-project">${agentIcons.folderPlus}<span class="dropdown-option-label">Add project…</span></button>
                            <button type="button" class="dropdown-option add-project-option" data-action="new-project">${agentIcons.plus}<span class="dropdown-option-label">New project…</span></button>
+                           </div>
                        </div>`
                     : ''
             }
@@ -1970,7 +1987,7 @@ function projectMenuListHtml(project: Project | null): string {
     const branched = project && !Agents.isScratch(project);
     const sections = [
         projects && `<div class="dropdown-group">Projects</div>${projects}`,
-        localRows && branched && `<div class="dropdown-group">Local</div>${localRows}`,
+        localRows && branched && `<div class="dropdown-group">Local branches</div>${localRows}`,
         ...(branched ? remoteGroups : []),
     ];
     return sections.filter(Boolean).join('') || `<p class="dropdown-empty">No project or branch matches “${escapeHtml(query)}”.</p>`;
@@ -2034,28 +2051,44 @@ function composerChipsHtml(project: Project | null): string {
 /** The + menu: templates, leading a team, and waiting for another task. */
 function openComposerMore(button: HTMLElement | null): void {
     if (!button) return;
-    const box = button.getBoundingClientRect();
     const followable = Agents.followable(agentState.agents, newTaskProject()?.id ?? '');
     const stackable = Agents.stackable(agentState.agents, newTaskProject()?.id ?? '');
-    ContextMenu.open(box.left, box.bottom + 4, [
-        { label: 'Templates…', run: () => openTemplates(button) },
-        { label: 'Schedule…', disabled: !newTaskProject(), run: () => void scheduleTyped().catch(() => {}) },
+    ContextMenu.openOver(button, [
+        { label: 'Templates…', icon: agentIcons.template, help: 'Start from a prompt you saved.', run: () => openTemplates(button) },
+        {
+            label: 'Schedule…',
+            icon: agentIcons.clock,
+            help: 'Start this task at a set time.',
+            disabled: !newTaskProject(),
+            run: () => void scheduleTyped().catch(() => {}),
+        },
         ContextMenu.SEPARATOR,
-        { label: 'Lead a team', checked: agentState.leadChoice, run: () => handleAction('toggle-lead', null) },
-        { label: 'Start after another task…', hidden: followable.length === 0, run: () => openStartAfter(button, followable) },
-        { label: 'Build on another task…', hidden: stackable.length === 0, run: () => openBuildOn(button, stackable) },
+        { label: 'Lead a team', icon: agentIcons.team, help: 'Splits the work over other agents.', checked: agentState.leadChoice, run: () => handleAction('toggle-lead', null) },
+        {
+            label: 'Start after another task…',
+            icon: agentIcons.corner,
+            help: 'Waits until that task is merged.',
+            hidden: followable.length === 0,
+            run: () => openStartAfter(button, followable),
+        },
+        {
+            label: 'Build on another task…',
+            icon: agentIcons.layers,
+            help: 'Starts from that task’s branch.',
+            hidden: stackable.length === 0,
+            run: () => openBuildOn(button, stackable),
+        },
     ]);
 }
 
 /** Pick the task the new one builds on: it starts from that task's branch, with its work so far. */
 function openBuildOn(button: HTMLElement, stackable: AgentView[]): void {
-    const box = button.getBoundingClientRect();
     const choose = (id: string | null) => {
         agentState.stackChoice = id;
         renderPickers();
         $<HTMLTextAreaElement>('#new-agent-input')?.focus();
     };
-    ContextMenu.open(box.left, box.bottom + 4, [
+    ContextMenu.openOver(button, [
         { label: 'Start from the project’s branch', checked: !agentState.stackChoice, run: () => choose(null) },
         ContextMenu.SEPARATOR,
         ...stackable.map((agent) => ({ label: `On top of “${agent.title}”`, checked: agent.id === agentState.stackChoice, run: () => choose(agent.id) })),
@@ -2083,13 +2116,12 @@ async function scheduleTyped(): Promise<void> {
 }
 
 function openStartAfter(button: HTMLElement, followable: AgentView[]): void {
-    const box = button.getBoundingClientRect();
     const choose = (id: string | null) => {
         agentState.afterChoice = id;
         renderPickers();
         $<HTMLTextAreaElement>('#new-agent-input')?.focus();
     };
-    ContextMenu.open(box.left, box.bottom + 4, [
+    ContextMenu.openOver(button, [
         { label: 'Start now', checked: !agentState.afterChoice, run: () => choose(null) },
         ContextMenu.SEPARATOR,
         ...followable.map((agent) => ({ label: `After “${agent.title}” is merged`, checked: agent.id === agentState.afterChoice, run: () => choose(agent.id) })),
@@ -2151,7 +2183,7 @@ function renderPickers(): void {
 
 /** Size an open composer menu to the room the window has, and open it the way there's more of it. */
 function fitMenu(menu: HTMLElement): void {
-    const button = menu.parentElement?.querySelector('.dropdown-button');
+    const button = menu.parentElement?.querySelector('button');
     if (!button) return;
     // The stylesheet's limit still holds when the window has room for more.
     const limit = Number.parseFloat(getComputedStyle(menu).maxHeight) || Number.POSITIVE_INFINITY;
@@ -4496,6 +4528,10 @@ function bindAgentEvents(): void {
             if (agent) summarizeChat(agent).catch(() => {});
             return;
         }
+        if (target.dataset.accessMenu) {
+            toggleMenu('access');
+            return;
+        }
         if (target.dataset.agentModelMenu) {
             toggleMenu('model');
             return;
@@ -4835,7 +4871,7 @@ function bindAgentEvents(): void {
         if (event instanceof CustomEvent) takeModelChoices(event.detail as ProvidersChanged);
     });
     document.addEventListener('click', (event) => {
-        if (agentState.openMenu && event.target instanceof Node && event.target.isConnected && !closest(event, '.model-picker, .context-picker, .mode-chip, .access-button')) {
+        if (agentState.openMenu && event.target instanceof Node && event.target.isConnected && !closest(event, '.model-picker, .context-picker')) {
             agentState.openMenu = null;
             renderPickers();
         }
