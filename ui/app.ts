@@ -1,4 +1,4 @@
-import { ContextMenu } from './context-menu.ts';
+import { ContextMenu, type MenuEntry } from './context-menu.ts';
 import { fileSize } from './attachments-logic.ts';
 import * as EnvLogic from './env-logic.ts';
 import type { EnvLine } from './env-logic.ts';
@@ -124,6 +124,7 @@ const icons: Record<string, string> = {
     copy: '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>',
     logs: '<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h13"/></svg>',
     folder: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>',
+    more: '<svg viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="2.6"/></svg>',
     plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
     code: '<svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4"/></svg>',
     redis: '<svg viewBox="0 0 24 24"><path d="m12 3 9 4.5-9 4.5-9-4.5Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></svg>',
@@ -945,54 +946,80 @@ const statusLabels: Record<Status['state'], string> = {
 };
 
 function renderServices() {
-    const grid = need('#service-grid');
-    grid.innerHTML = state.services.map(serviceCard).join('');
+    const installed = state.services.filter((service) => service.installed);
+    const available = state.services.filter((service) => !service.installed);
+    const group = (title: string, help: string, rows: string[]) =>
+        rows.length
+            ? `<section class="service-group"><header><h2>${title}</h2>${help ? `<span>${help}</span>` : ''}</header><div class="service-list">${rows.join('')}</div></section>`
+            : '';
+    need('#service-groups').innerHTML = group('Installed', '', installed.map(serviceRow)) + group('Available', 'Homebrew installs them', available.map(availableRow));
 
-    const running = state.services.filter((service) => service.status.state === 'running').length;
-    need('#services-subtitle').textContent = `${running} of ${state.services.length} running · installed with Homebrew`;
+    need('#services-subtitle').textContent = ServicesLogic.servicesSummary(state.services);
+    need('#start-all').toggleAttribute('disabled', !state.services.some(ServicesLogic.canStart));
+    need('#stop-all').toggleAttribute('disabled', !state.services.some(ServicesLogic.isOn));
     renderCounts();
 }
 
-function serviceCard(service: ServiceView): string {
-    const status = service.status.state;
-    const busy = ['installing', 'starting', 'stopping'].includes(status);
-    const on = status === 'running' || status === 'starting';
-    const pillClass = status === 'running' ? 'running' : busy ? 'busy' : status === 'error' ? 'error' : '';
-    const portLocked = on || status === 'stopping';
-
-    const footer = service.installed
-        ? `
-            <label class="checkbox"><input type="checkbox" data-autostart="${service.id}" ${service.autostart ? 'checked' : ''}> Start with Vixen</label>
-            ${service.can_create_database ? `<button class="button button-ghost" data-databases="${service.id}" ${status === 'running' ? '' : 'disabled title="Start it to see its databases"'}>Databases</button>` : ''}
-            ${service.kind === 's3' ? `<button class="button button-ghost" data-new-bucket="${service.id}" ${status === 'running' ? '' : 'disabled title="Start it to add a bucket"'}>New bucket</button>` : ''}
-            ${ServicesLogic.isAddedVersion(service) ? `<button class="button button-ghost" data-remove-version="${escapeHtml(service.id)}" ${on || busy ? 'disabled title="Stop it to remove it"' : ''}>Remove</button>` : ''}
-            ${['redis', 'mongodb'].includes(service.kind) ? `<button class="button button-ghost" data-browse="${service.id}" ${status === 'running' ? '' : 'disabled title="Start it to browse it"'}>Browse</button>` : ''}
-            <button class="button button-ghost" data-env="${service.id}">${icons.code} .env</button>
-            <button class="button button-ghost" data-logs="${service.id}">${icons.logs} Logs</button>
-            <button class="icon-button" data-folder="${service.id}" title="Open data folder">${icons.folder}</button>`
-        : `
-            <span class="install-hint">Installs <code>${escapeHtml(service.install)}</code> with Homebrew</span>
-            ${status === 'installing' ? `<button class="button button-ghost" data-logs="${service.id}">${icons.logs} Progress</button>` : ''}
-            <button class="button button-primary" data-install="${service.id}" ${status === 'installing' ? 'disabled' : ''}>${status === 'installing' ? 'Installing…' : 'Install'}</button>`;
-
+/** What every service's row starts with: its icon, its name and version, and `detail` under them. */
+function serviceHeadHtml(service: ServiceView, detail: string): string {
+    const version = service.version ? `<span class="version" title="${escapeHtml(service.version)}">${escapeHtml(ServicesLogic.shownVersion(service.version))}</span>` : '';
     return `
-        <article class="service-card ${status === 'running' ? 'running' : ''}" data-service="${service.id}">
-            <div class="service-main">
-                <div class="service-icon" style="background:${serviceColors[service.kind]}">${icons[service.kind]}</div>
-                <div class="service-info">
-                    <div class="service-name">${escapeHtml(service.name)} ${service.version ? `<span class="version" title="${escapeHtml(service.version)}">${escapeHtml(ServicesLogic.shownVersion(service.version))}</span>` : ''}${service.installed && service.addable.length ? `<button class="icon-button" data-add-version="${escapeHtml(service.id)}" title="Run another version beside it">${icons.plus}</button>` : ''}</div>
-                    <div class="service-description">${escapeHtml(service.description)}</div>
-                </div>
-                <button class="switch ${on ? 'on' : ''} ${busy ? 'busy' : ''}" data-toggle="${service.id}" title="${on ? 'Stop' : 'Start'}"
-                    ${!service.installed || status === 'installing' || status === 'stopping' ? 'disabled' : ''}></button>
+        <div class="service-icon" style="background:${serviceColors[service.kind]}">${icons[service.kind]}</div>
+        <div class="service-info">
+            <div class="service-name">${escapeHtml(service.name)}${version}</div>
+            <div class="service-detail">${detail}</div>
+        </div>`;
+}
+
+/** What went wrong, under the service's row. */
+function serviceErrorHtml(service: ServiceView): string {
+    return service.status.state === 'error' ? `<div class="service-error">${escapeHtml(service.status.message)}</div>` : '';
+}
+
+/** An installed service: how it stands, what to do with it, and its switch. The rest is in its menu. */
+function serviceRow(service: ServiceView): string {
+    const id = escapeHtml(service.id);
+    const status = service.status.state;
+    const running = status === 'running';
+    const on = ServicesLogic.isOn(service);
+    const busy = ['installing', 'starting', 'stopping'].includes(status);
+    const tone = running ? 'ok' : busy ? 'warning' : status === 'error' ? 'error' : 'off';
+    const whileRunning = (attribute: string, label: string, help: string) =>
+        `<button type="button" class="button" data-${attribute}="${id}" ${running ? '' : `disabled title="${help}"`}>${label}</button>`;
+    const detail = `
+        <span class="status-text ${tone}"><span class="dot"></span>${statusLabels[status]}</span>
+        <button type="button" class="port-button" data-port="${id}" ${on || busy ? 'disabled title="Stop the service to change its port"' : 'title="Change port"'}>Port <strong>${service.port}</strong></button>
+        ${service.autostart ? '<span>Starts with Vixen</span>' : ''}
+        <span class="service-description" title="${escapeHtml(service.description)}">${escapeHtml(service.description)}</span>`;
+    return `
+        <article class="service-row" data-service="${id}">
+            ${serviceHeadHtml(service, detail)}
+            <div class="service-actions">
+                ${service.can_create_database ? whileRunning('databases', 'Databases', 'Start it to see its databases') : ''}
+                ${service.kind === 's3' ? whileRunning('new-bucket', 'New Bucket', 'Start it to add a bucket') : ''}
+                ${['redis', 'mongodb'].includes(service.kind) ? whileRunning('browse', 'Browse', 'Start it to browse it') : ''}
+                <button type="button" class="icon-button" data-env="${id}" title=".env lines for your app">${icons.code}</button>
+                <button type="button" class="icon-button" data-logs="${id}" title="Logs">${icons.logs}</button>
+                <button type="button" class="icon-button" data-service-menu="${id}" aria-haspopup="menu" title="More">${icons.more}</button>
+                <button type="button" class="switch ${on ? 'on' : ''} ${busy ? 'busy' : ''}" data-toggle="${id}" role="switch" aria-checked="${on}" aria-label="${escapeHtml(service.name)}" title="${on ? 'Stop' : 'Start'}"
+                    ${busy && status !== 'starting' ? 'disabled' : ''}></button>
             </div>
-            ${service.status.state === 'error' ? `<div class="service-error">${escapeHtml(service.status.message)}</div>` : ''}
-            <div class="service-meta">
-                <span>Port <button class="port-button" data-port="${service.id}" ${portLocked ? 'disabled title="Stop the service to change its port"' : 'title="Change port"'}><strong>${service.port}</strong></button></span>
-                <span>Host <strong>127.0.0.1</strong></span>
-                <span class="status-pill ${pillClass}"><span class="dot"></span>${statusLabels[status]}</span>
+            ${serviceErrorHtml(service)}
+        </article>`;
+}
+
+/** A service that can be installed. */
+function availableRow(service: ServiceView): string {
+    const id = escapeHtml(service.id);
+    const installing = service.status.state === 'installing';
+    return `
+        <article class="service-row" data-service="${id}">
+            ${serviceHeadHtml(service, `<span class="service-description" title="${escapeHtml(service.description)}">${escapeHtml(service.description)}</span>`)}
+            <div class="service-actions">
+                ${installing ? `<button type="button" class="button button-ghost" data-logs="${id}">Show Progress</button>` : ''}
+                <button type="button" class="button" data-install="${id}" title="brew install ${escapeHtml(service.install)}" ${installing ? 'disabled' : ''}>${installing ? '<span class="spinner"></span> Installing…' : 'Install'}</button>
             </div>
-            <div class="service-footer">${footer}</div>
+            ${serviceErrorHtml(service)}
         </article>`;
 }
 
@@ -1048,22 +1075,18 @@ async function createBucket(id: string): Promise<void> {
     toast(await call<string>('create_database', { id, name: result.value.trim() }));
 }
 
-/** The versions that can run beside a service, as a menu under its button. */
-function showVersionMenu(button: HTMLElement, id: string): void {
+/** Run another version beside a service. */
+async function addVersion(id: string): Promise<void> {
+    state.services = await call<ServiceView[]>('add_service_version', { id });
+    renderServices();
+}
+
+/** A service's menu, under its button. */
+function showServiceMenu(button: HTMLElement, id: string): void {
     const service = serviceById(id);
     if (!service) return;
     const box = button.getBoundingClientRect();
-    ContextMenu.open(
-        box.left,
-        box.bottom + 4,
-        ServicesLogic.versionChoices(service).map((choice) => ({
-            label: choice.label,
-            run: async () => {
-                state.services = await call<ServiceView[]>('add_service_version', { id: choice.id });
-                renderServices();
-            },
-        })),
-    );
+    ContextMenu.open(box.left, box.bottom + 4, serviceMenu(service));
 }
 
 async function removeVersion(id: string): Promise<void> {
@@ -1088,7 +1111,7 @@ function showEnv(id: string): void {
     if (!service) return;
     void showDialog({
         title: `${service.name} in your app`,
-        body: `<p>Add these lines to your project's <code>.env</code>:</p>${stackEnvHtml(service.id)}`,
+        body: `<p>Add this to your project’s <code>.env</code>.</p>${stackEnvHtml(service.id)}`,
         actions: [{ label: 'Done', value: 'done', className: 'button-primary' }],
     });
 }
@@ -1262,7 +1285,7 @@ function bindEvents() {
         }
     });
 
-    need('#service-grid').addEventListener('click', (event) => {
+    need('#service-groups').addEventListener('click', (event) => {
         const target = closest(event, 'button');
         if (!target) return;
 
@@ -1276,25 +1299,16 @@ function bindEvents() {
         if (target.dataset.port) void changePort(target.dataset.port);
         if (target.dataset.databases) void openDatabases(target.dataset.databases);
         if (target.dataset.newBucket) void createBucket(target.dataset.newBucket).catch(() => {});
-        if (target.dataset.addVersion) showVersionMenu(target, target.dataset.addVersion);
-        if (target.dataset.removeVersion) void removeVersion(target.dataset.removeVersion).catch(() => {});
+        if (target.dataset.serviceMenu) showServiceMenu(target, target.dataset.serviceMenu);
         if (target.dataset.browse) void openBrowser(target.dataset.browse);
-        if (target.dataset.folder) void call('open_data_folder', { id: target.dataset.folder });
-    });
-
-    need('#service-grid').addEventListener('change', (event) => {
-        const box = event.target;
-        if (!(box instanceof HTMLInputElement)) return;
-        const id = box.dataset.autostart;
-        if (id) void call('set_service_autostart', { id, autostart: box.checked });
     });
 
     need('#start-all').addEventListener('click', () => {
-        state.services.filter((service) => service.installed && ['stopped', 'error'].includes(service.status.state)).forEach((service) => void toggleService(service.id));
+        state.services.filter(ServicesLogic.canStart).forEach((service) => void toggleService(service.id));
     });
 
     need('#stop-all').addEventListener('click', () => {
-        state.services.filter((service) => ['running', 'starting'].includes(service.status.state)).forEach((service) => void toggleService(service.id));
+        state.services.filter(ServicesLogic.isOn).forEach((service) => void toggleService(service.id));
     });
 
     need('#log-close').addEventListener('click', closeLogs);
@@ -1522,9 +1536,8 @@ async function restartService(id: string): Promise<void> {
     await call('start_service', { id });
 }
 
-ContextMenu.register('.service-card[data-service]', (card) => {
-    const service = serviceById(card.dataset.service ?? '');
-    if (!service) return [];
+/** What can be done with a service: its row's right-click menu, and the one under its More button. */
+function serviceMenu(service: ServiceView): MenuEntry[] {
     const status = service.status.state;
     const busy = ['installing', 'starting', 'stopping'].includes(status);
     const running = status === 'running';
@@ -1562,8 +1575,15 @@ ContextMenu.register('.service-card[data-service]', (card) => {
         { label: 'Change Port…', disabled: running || busy, run: () => changePort(service.id) },
         { label: 'Open Data Folder', run: () => call('open_data_folder', { id: service.id }) },
         ContextMenu.SEPARATOR,
-        { label: service.autostart ? "Don't Start with Vixen" : 'Start with Vixen', run: () => call('set_service_autostart', { id: service.id, autostart: !service.autostart }) },
+        { label: 'Start with Vixen', checked: service.autostart, run: () => call('set_service_autostart', { id: service.id, autostart: !service.autostart }) },
+        ...ServicesLogic.versionChoices(service).map((choice) => ({ label: choice.label, run: () => addVersion(choice.id) })),
+        { label: 'Remove…', danger: true, hidden: !ServicesLogic.isAddedVersion(service), disabled: running || busy, run: () => removeVersion(service.id) },
     ];
+}
+
+ContextMenu.register('.service-row[data-service]', (row) => {
+    const service = serviceById(row.dataset.service ?? '');
+    return service ? serviceMenu(service) : [];
 });
 
 ContextMenu.register('.stack-env', (block) => [{ label: 'Copy All Lines', run: () => copyText(block.querySelector<HTMLElement>('[data-copy]')?.dataset.copy ?? '') }]);

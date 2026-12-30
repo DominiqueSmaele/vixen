@@ -36,3 +36,13 @@ test('a version shows without the Homebrew rebuild number', () => {
     expect(logic.shownVersion('18.7')).toBe('18.7');
     expect(logic.shownVersion('8.2.2_12')).toBe('8.2.2');
 });
+
+test('the page counts how many of the installed services run, and Start all leaves the others alone', () => {
+    const running: ServiceView = { ...service('mysql', 'MySQL'), status: { state: 'running' } };
+    const failed: ServiceView = { ...service('redis', 'Redis'), status: { state: 'error', message: 'Port in use' } };
+    const missing: ServiceView = { ...service('mongodb', 'MongoDB'), installed: false, status: { state: 'not_installed' } };
+    expect(logic.servicesSummary([running, failed, missing])).toBe('1 of 2 running');
+    expect(logic.servicesSummary([missing])).toBe('Install a service to use it in your apps.');
+    expect([running, failed, missing].filter(logic.canStart)).toEqual([failed]);
+    expect([running, failed, missing].filter(logic.isOn)).toEqual([running]);
+});

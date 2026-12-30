@@ -2877,9 +2877,8 @@ test('a task waiting on a permission question says so and takes the answer', asy
     await page.waitFor(`document.querySelector('.task-card[data-agent="asking"]')?.innerText.includes('Working')`, 'the card to say it works again');
 });
 
-test('opened in a plain browser, as an agent previews its worktree, the UI shows sample data and says so', async () => {
+test('opened in a plain browser, as an agent previews its worktree, the UI shows sample data', async () => {
     const page = await open(null);
-    expect(await page.text('.preview-notice')).toContain('Sample data');
     await page.click('[data-toggle-group="settled"]');
     expect(await page.text('#task-pane')).toContain('Add a confirmation page after signing up');
 });
@@ -3601,11 +3600,56 @@ test('a database list that arrives after another server’s drawer opened stays 
     await page.waitFor(`!document.querySelector('#db-list [data-snapshot]:disabled')`, 'the snapshot to finish');
 });
 
+test('installed services come before the ones to install, and each has a menu with the rest of what it does', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await page.click('.nav-item[data-view="services"]');
+    await page.waitFor(`document.querySelector('.service-row')`, 'the services');
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('.service-group h2')].map((title) => title.innerText)`)).toEqual(['Installed', 'Available']);
+    expect(await page.text('#services-subtitle')).toBe('1 of 1 running');
+    expect(await page.text('[data-service="redis"]'), 'what it is for').toContain('Cache, sessions and queues');
+    expect(await page.eval<boolean>(`document.querySelector('#start-all').disabled`), 'nothing left to start').toBe(true);
+
+    const mysql = (await page.eval<{ id: string }[]>(`window.__TAURI__.core.invoke('list_services')`)).find((service) => service.id === 'mysql');
+    await page.emit('service-changed', { ...mysql, status: { state: 'error', message: 'Port 3306 is already in use.' }, autostart: true, addable: ['8.0'] });
+    await page.waitFor(`document.querySelector('.service-error')?.innerText === 'Port 3306 is already in use.'`, 'what went wrong');
+    expect(await page.text('[data-service="mysql"]')).toContain('Starts with Vixen');
+    expect(await page.clipped('#view-services')).toEqual([]);
+
+    await page.click('[data-service-menu="mysql"]');
+    await page.waitFor(`document.querySelector('.context-menu')?.innerText.includes('Add MySQL 8.0')`, 'the menu');
+    await page.clickText('.context-menu button', 'Start with Vixen');
+    await page.waitFor(`window.vixenFake.callsOf('set_service_autostart').length === 1`, 'the change');
+    expect(await page.calls('set_service_autostart')).toEqual([{ id: 'mysql', autostart: false }]);
+});
+
+test('a service stops, starts and installs from its row, and the page keeps count', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="services"]');
+    await page.click('[data-toggle="mysql"]');
+    await page.waitFor(`document.querySelector('[data-service="mysql"]').innerText.includes('Stopped')`, 'MySQL to stop');
+    expect(await page.text('#services-subtitle')).toBe('0 of 1 running');
+    expect(await page.eval<boolean>(`document.querySelector('#stop-all').disabled`), 'nothing left to stop').toBe(true);
+
+    await page.click('[data-toggle="mysql"]');
+    await page.waitFor(`document.querySelector('[data-service="mysql"]').innerText.includes('Running')`, 'MySQL to start');
+    await page.click('[data-install="redis"]');
+    await page.waitFor(`document.querySelector('[data-toggle="redis"]')`, 'Redis to be installed');
+    expect(await page.text('#services-subtitle')).toBe('1 of 2 running');
+});
+
+test('a server without databases says to create one', async () => {
+    const page = await open();
+    await page.click('.nav-item[data-view="services"]');
+    await page.click('[data-databases="mysql"]');
+    await page.waitFor(`document.querySelector('#db-list .empty')`, 'the empty list');
+    expect(await page.text('#db-list')).toBe('No databases yet. Create one for your app.');
+});
+
 test('S3 storage gives an app its .env lines and gets a new bucket', async () => {
     const page = await open({ storage: true });
     await page.click('.nav-item[data-view="services"]');
     await page.waitFor(`document.querySelector('[data-new-bucket="s3"]')`, 'the S3 card');
-    expect(await page.clipped('.service-card[data-service="s3"]')).toEqual([]);
+    expect(await page.clipped('.service-row[data-service="s3"]')).toEqual([]);
 
     await page.click('[data-new-bucket="s3"]');
     await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the dialog');

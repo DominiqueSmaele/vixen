@@ -5,6 +5,7 @@ import * as Logic from './database-logic.ts';
 import type { DatabaseView } from './rust/DatabaseView.ts';
 
 const icons = {
+    database: '<svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>',
     camera: '<svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>',
     open: '<svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5H5V6h5"/></svg>',
     trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>',
@@ -59,7 +60,12 @@ async function refresh(): Promise<void> {
 }
 
 function render(): void {
-    need('#db-subtitle').textContent = Logic.databasesSummary(drawer.databases);
+    const summary = Logic.databasesSummary(drawer.databases);
+    need('#db-subtitle').textContent = drawer.databases.length ? summary : '';
+    if (!drawer.databases.length) {
+        need('#db-list').innerHTML = `<div class="empty"><div class="empty-icon">${icons.database}</div><div>${escapeHtml(summary)}</div></div>`;
+        return;
+    }
     need('#db-list').innerHTML = drawer.databases
         .map((database) => {
             const name = escapeHtml(database.name);
