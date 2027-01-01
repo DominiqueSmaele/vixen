@@ -73,7 +73,7 @@ impl AgentManager {
 
     /// Change how a task is listed, save it and tell the screen. Unlike `update`, it doesn't count
     /// as something happening in the task, which would move it up the list.
-    fn arrange(&self, id: &str, change: impl FnOnce(&mut Agent) -> Result<(), String>) -> Result<(), String> {
+    pub(super) fn arrange(&self, id: &str, change: impl FnOnce(&mut Agent) -> Result<(), String>) -> Result<(), String> {
         let pending = {
             let mut agents = self.agents.lock().unwrap();
             let saved = agents.get_mut(id).ok_or("That agent no longer exists.")?;

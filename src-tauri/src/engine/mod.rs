@@ -293,6 +293,20 @@ pub const SHORT_ANSWER: Room = Room { timeout: Duration::from_secs(60), max_toke
 /// One question without tools or history, for jobs such as naming a task or describing a
 /// pull request. Asked at low effort; the answer's text comes back.
 pub async fn ask_once(endpoint: Endpoint, model: String, system: &str, question: &str, room: Room) -> Result<String, String> {
+    ask_once_priced(endpoint, model, system, question, room).await.map(|answer| answer.text.unwrap_or_default())
+}
+
+/// What a model answered a one-off question, and what that cost.
+#[derive(Debug)]
+pub struct OneAnswer {
+    /// None when it failed after all.
+    pub text: Option<String>,
+    /// In US dollars; 0 when the provider doesn't say and Vixen doesn't know its prices.
+    pub cost_usd: f64,
+}
+
+/// `ask_once`, with what it cost.
+pub async fn ask_once_priced(endpoint: Endpoint, model: String, system: &str, question: &str, room: Room) -> Result<OneAnswer, String> {
     let mut client = Client {
         http: reqwest::Client::builder().timeout(room.timeout).build().unwrap_or_default(),
         endpoint,
@@ -303,7 +317,7 @@ pub async fn ask_once(endpoint: Endpoint, model: String, system: &str, question:
     };
     let history = [Item::User { text: question.to_string() }];
     match client.send(system, &history, &[], false, None).await {
-        Ok(reply) => Ok(reply.text),
+        Ok(reply) => Ok(OneAnswer { text: Some(reply.text), cost_usd: reply.cost.unwrap_or(0.0) }),
         Err(Failure::Other(error)) => Err(error),
         Err(_) => Err("The model couldn't answer.".into()),
     }

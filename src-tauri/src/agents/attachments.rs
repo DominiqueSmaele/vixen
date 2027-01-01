@@ -81,6 +81,8 @@ pub(super) struct Along<'a> {
     /// Images and files the conversation has already, for a message that's asked again.
     pub kept_images: &'a [PathBuf],
     pub kept_files: &'a [AttachedFile],
+    /// The user's own words in the message, without what they pasted; None when nobody can tell.
+    pub own_words: Option<&'a str>,
 }
 
 impl Along<'_> {

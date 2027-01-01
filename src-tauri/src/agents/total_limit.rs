@@ -192,7 +192,7 @@ impl AgentManager {
     }
 
     /// Change what agent `id` cost by `by` dollars.
-    fn correct_cost(&self, id: &str, by: f64) {
+    pub(super) fn correct_cost(&self, id: &str, by: f64) {
         if by != 0.0 && self.update(id, |saved| saved.agent.cost_usd = (saved.agent.cost_usd + by).max(0.0)).is_ok() {
             self.emit_agent(id);
         }

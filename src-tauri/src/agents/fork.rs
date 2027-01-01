@@ -87,8 +87,8 @@ impl AgentManager {
     /// with `entry`, as they were before that user message. It is set up in the background and
     /// then waits for the user's next message.
     pub fn fork(self: &Arc<Self>, id: &str, entry: Option<usize>) -> Result<AgentView, String> {
-        let (source, entries, carried, source_total) =
-            self.with_agent(id, |saved| (saved.agent.clone(), saved.transcript.entries.clone(), saved.savings.carried(), saved.claude_total()))?;
+        let (source, entries, carried, source_total, own_words) =
+            self.with_agent(id, |saved| (saved.agent.clone(), saved.transcript.entries.clone(), saved.savings.carried(), saved.claude_total(), saved.own_words.clone()))?;
         let title = &source.title;
         match source.status {
             AgentStatus::Queued => return Err(format!("“{title}” hasn't started yet, so there's nothing to fork. Start it, or run it again instead.")),
@@ -216,6 +216,8 @@ impl AgentManager {
             // The source's ratings: counted there, and not again here.
             ratings: Vec::new(),
             writers: source.writers.iter().filter(|writer| writer.from < cut).cloned().collect(),
+            // The source's offer, answered there.
+            instruction_offer: None,
             // One from the files as they are has the user's own edits in them, which its agent hasn't heard of.
             note: if entry.is_none() { super::edit_file::with_edits_of(note, source.note.as_deref()) } else { note },
             interrupted: false,
@@ -261,6 +263,7 @@ impl AgentManager {
             held_back: super::total_limit::HeldBack::default(),
             viewed: std::collections::BTreeMap::new(),
             subagents: Vec::new(),
+            own_words: own_words.into_iter().filter(|(entry, _)| *entry < cut).collect(),
         };
         self.persist(&saved);
         let created = self.view(&saved, super::RunState::default());

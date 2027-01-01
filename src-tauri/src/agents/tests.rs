@@ -16,6 +16,7 @@ mod cli_agents;
 mod cli_updates;
 mod commands;
 mod continue_all;
+mod corrections;
 mod dev_servers;
 mod edit_file;
 mod engine_refusals;
@@ -59,6 +60,14 @@ case "$*" in *"--output-format json"*)
       # Held while the test says so, as a slow model.
       while [ -f "$FAKE_CLAUDE_LOG.hold-commit" ]; do sleep 0.05; done
       printf '%s\n' '{"type":"result","is_error":false,"result":"```\nAdd made.txt.\n\nThe task needed the file to exist.\n```"}' ;;
+    *"You decide whether what a user told a coding agent"*)
+      # Looking for a correction to keep: the rule the test wrote, or none. Held or failing while
+      # the test says so; it costs 2 cents either way.
+      echo "$@" >> "$FAKE_CLAUDE_LOG.correction"
+      while [ -f "$FAKE_CLAUDE_LOG.hold-correction" ]; do sleep 0.05; done
+      failed=false
+      if [ -f "$FAKE_CLAUDE_LOG.models-fail" ]; then failed=true; fi
+      printf '{"type":"result","is_error":%s,"total_cost_usd":0.02,"result":"%s"}\n' "$failed" "$(cat "$FAKE_CLAUDE_LOG.rule" 2>/dev/null || echo NONE)" ;;
     *"titles and descriptions of GitHub pull requests"*)
       # Describing a pull request: a title with a label, then markdown sections. The model
       # called broken fails, as the agent's own model may; every model does while the test says so.
@@ -2061,6 +2070,7 @@ async fn an_agent_can_change_its_model_and_permission_mode_between_messages() {
         stacked_on: None,
         images: Vec::new(),
         files: Vec::new(),
+        own_words: None,
         existing: None,
     };
     assert!(fixture.manager.create_picked(&fixture.project.id, "Tidy up", Picks { permission_mode: Some("bypassPermissions".into()), ..picks.clone() }).is_err());
@@ -5891,6 +5901,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 checkpoints: Vec::new(),
                 ratings: Vec::new(),
                 writers: Vec::new(),
+                instruction_offer: None,
                 note: None,
                 interrupted: false,
                 continuing: None,
@@ -5954,6 +5965,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
             held_back: crate::agents::total_limit::HeldBack::default(),
             viewed: BTreeMap::new(),
             subagents: Vec::new(),
+            own_words: std::collections::BTreeMap::new(),
         };
         std::fs::write(data.join("agents").join(format!("{id}.json")), serde_json::to_string(&saved).unwrap()).unwrap();
     };

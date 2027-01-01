@@ -5981,6 +5981,31 @@ button.thought-row:hover {
     margin-right: auto;
 }
 
+.instruction-offer {
+    display: grid;
+    gap: 8px;
+    margin-bottom: 10px;
+    padding: 10px 12px 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    background: var(--surface-2);
+}
+
+.instruction-offer-title {
+    color: var(--muted);
+    font-size: calc(12px * var(--text-scale));
+}
+
+.instruction-offer-row {
+    display: flex;
+    gap: 8px;
+}
+
+.instruction-offer-row .input {
+    flex: 1;
+    min-width: 0;
+}
+
 .status-line {
     display: flex;
     align-items: center;

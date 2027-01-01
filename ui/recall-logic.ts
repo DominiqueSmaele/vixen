@@ -28,7 +28,7 @@ const WRITTEN_BY_VIXEN = [
 ];
 
 /** Whether the user typed this message. In older conversations of workers and reviewers nobody can tell, so none counts. */
-function typedByUser(entry: Entry & { kind: 'user' }, role: AgentView['role']): boolean {
+export function typedByUser(entry: Entry & { kind: 'user' }, role: AgentView['role']): boolean {
     if (typeof entry.typed_by_user === 'boolean') return entry.typed_by_user;
     return role !== 'worker' && role !== 'reviewer' && !WRITTEN_BY_VIXEN.some((start) => entry.text.startsWith(start));
 }

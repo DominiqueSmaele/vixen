@@ -124,7 +124,7 @@ function putWords(session: Session, box: HTMLTextAreaElement, text: string): voi
     box.value = dictated.value;
     box.setSelectionRange(unmoved ? caret - selected : caret, caret);
     // As if typed: the draft is kept and the box grows.
-    box.dispatchEvent(new Event('input', { bubbles: true }));
+    box.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
 }
 
 function takeSwitch(on: boolean): void {

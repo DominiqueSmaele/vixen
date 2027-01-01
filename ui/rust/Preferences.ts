@@ -143,6 +143,10 @@ split_requests: boolean,
  */
 tell_conflicts: boolean, 
 /**
+ * Offer to keep the user's corrections as instructions of the project. On in older settings too.
+ */
+offer_instructions: boolean, 
+/**
  * Start a task's app when its worktree is ready and when the task is opened. Projects
  * with their own setting keep it.
  */

@@ -748,10 +748,12 @@ async fn create_agent(
     files: Option<Vec<String>>,
     on_branch: Option<String>,
     pull_request: Option<String>,
+    own_words: Option<String>,
 ) -> Result<AgentView, String> {
     let after = after.filter(|id| !id.is_empty());
     let (images, files) = (images.unwrap_or_default(), files.unwrap_or_default());
-    let picks = Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, stacked_on, images, files, existing: None, ..Picks::default() };
+    let picks =
+        Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, stacked_on, images, files, existing: None, own_words, ..Picks::default() };
     match (pull_request, on_branch) {
         (Some(url), _) => manager.create_on(&project_id, &prompt, picks, WorkOn::PullRequest(url)).await,
         (None, Some(branch)) => manager.create_on(&project_id, &prompt, picks, WorkOn::Branch(branch)).await,
@@ -1006,8 +1008,15 @@ async fn chat_commands(
 }
 
 #[tauri::command]
-fn send_to_agent(manager: State<Arc<AgentManager>>, id: String, text: String, images: Option<Vec<agents::Upload>>, files: Option<Vec<String>>) -> Result<(), String> {
-    manager.send_with_files(&id, &text, &images.unwrap_or_default(), &files.unwrap_or_default())
+fn send_to_agent(
+    manager: State<Arc<AgentManager>>,
+    id: String,
+    text: String,
+    images: Option<Vec<agents::Upload>>,
+    files: Option<Vec<String>>,
+    own_words: Option<String>,
+) -> Result<(), String> {
+    manager.send_typed(&id, &text, &images.unwrap_or_default(), &files.unwrap_or_default(), own_words.as_deref())
 }
 
 /// Attach a file to a message that's still being written: gives the id its bytes and its message go by.
@@ -1194,6 +1203,24 @@ fn restore_checkpoint(manager: State<Arc<AgentManager>>, id: String, entry: usiz
 #[tauri::command]
 fn rate_reply(manager: State<Arc<AgentManager>>, id: String, entry: usize, good: Option<bool>) -> Result<(), String> {
     manager.rate_reply(&id, entry, good)
+}
+
+/// What to start from when the user wants one of their messages kept as a project instruction.
+#[tauri::command]
+fn suggest_instruction(manager: State<Arc<AgentManager>>, id: String, entry: usize) -> Result<String, String> {
+    manager.suggest_instruction(&id, entry)
+}
+
+/// Keep an instruction for the agent's project: one Vixen offered from the message at `offered`, or the user's own.
+#[tauri::command]
+fn keep_instruction(manager: State<Arc<AgentManager>>, id: String, text: String, offered: Option<usize>) -> Result<agents::KeptInstruction, String> {
+    manager.keep_instruction(&id, &text, offered)
+}
+
+/// Don't offer the instruction from the message at `entry` again.
+#[tauri::command]
+fn dismiss_instruction(manager: State<Arc<AgentManager>>, id: String, entry: usize) -> Result<(), String> {
+    manager.dismiss_instruction(&id, entry)
 }
 
 /// Have an agent answer again what its last reply answered, from the files as they were then.
@@ -2522,6 +2549,9 @@ fn main() {
             revise_plan,
             restore_checkpoint,
             rate_reply,
+            suggest_instruction,
+            keep_instruction,
+            dismiss_instruction,
             redo_reply,
             fork_agent,
             ask_side,

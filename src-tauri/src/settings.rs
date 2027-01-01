@@ -57,6 +57,7 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
         pull_base: preferences.pull_base_branch,
         split_requests: preferences.split_requests,
         tell_conflicts: preferences.tell_conflicts,
+        offer_instructions: preferences.offer_instructions,
         auto_start_dev_servers: preferences.auto_start_dev_servers,
         runtime_context: preferences.runtime_context,
         update_coding_tools: preferences.update_coding_tools,
