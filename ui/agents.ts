@@ -1544,6 +1544,7 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
         check_tries: Number($<HTMLInputElement>('#ps-check-tries')?.value ?? 3),
         merge_method: $<HTMLInputElement>('#ps-merge')?.value ?? '',
         actions: actions.typed(),
+        languages: settings.languages,
         defaults: {
             model: ProjectDefaults.modelPickOf(need<HTMLInputElement>('#ps-model').value),
             effort: ProjectDefaults.pickOf(need<HTMLInputElement>('#ps-effort').value),

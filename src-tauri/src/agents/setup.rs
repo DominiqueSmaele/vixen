@@ -82,6 +82,10 @@ pub struct ProjectSettings {
     /// What its agents start with instead of what the Settings page says. Older settings follow
     /// that page.
     pub defaults: ProjectDefaults,
+    /// The version of each language it runs with, by the language's id: see
+    /// `languages::Picks`. One without a pick, as all are in older settings, follows what the
+    /// project's files ask for.
+    pub languages: crate::languages::Picks,
 }
 
 impl Default for ProjectSettings {
@@ -101,6 +105,7 @@ impl Default for ProjectSettings {
             merge_method: String::new(),
             actions: Vec::new(),
             defaults: ProjectDefaults::default(),
+            languages: crate::languages::Picks::new(),
         }
     }
 }
@@ -128,6 +133,7 @@ impl ProjectSettings {
         }
         actions::validate(&self.actions)?;
         self.defaults.validate()?;
+        crate::languages::check_picks(&self.languages)?;
         self.rules.validate()
     }
 }

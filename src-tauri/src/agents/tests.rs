@@ -23,6 +23,7 @@ mod engine_refusals;
 mod engine_replies;
 mod finish;
 mod hold;
+mod languages;
 mod limits;
 mod on_existing_branch;
 mod outside_agents;
@@ -433,6 +434,11 @@ impl Fixture {
         ];
         let claude = test.root.join("fake-claude");
         AgentManager::new(host, test.root.join(data), test.root.join("worktrees"), move || Launch { claude, env })
+    }
+
+    /// The fixture's project as it's saved now.
+    fn project_now(&self) -> Project {
+        self.manager.project(&self.project.id).unwrap()
     }
 
     fn log(&self) -> String {

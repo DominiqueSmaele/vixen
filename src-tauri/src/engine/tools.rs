@@ -1657,6 +1657,9 @@ async fn found_by_grep(folder: &Path, pattern: &str, args: &[String]) -> Result<
 /// `bash -c command` in `root` with the environment `env`, in the sandbox if one is given, in
 /// its own process group, with its output piped.
 pub(super) fn bash_command(root: &Path, env: &[(String, String)], sandbox: Option<&super::sandbox::Sandbox>, command: &str) -> Result<tokio::process::Command, String> {
+    if let Some(gone) = crate::languages::gone_since(env) {
+        return Err(gone);
+    }
     let mut bash = if let Some(sandbox) = sandbox {
         sandbox.bash(command)?
     } else {

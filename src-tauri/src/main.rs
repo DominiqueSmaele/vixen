@@ -11,6 +11,7 @@ mod hub;
 mod instance;
 mod json;
 mod kept;
+mod languages;
 mod lines;
 mod mail;
 mod mail_check;
@@ -2385,12 +2386,14 @@ fn main() {
                 eprintln!("{error}");
             }
             let worktree_root = config::worktree_root(&home, custom_data_dir.as_deref());
+            let languages = Arc::new(languages::Languages::of_this_mac(home.clone(), data_dir.join("languages")));
             let agents = AgentManager::new(Arc::new(TauriHost { app: app.handle().clone() }), data_dir.clone(), worktree_root, move || {
                 let env = agents::shell_env::login_environment();
                 let fallback = home.join(".local").join("bin").join("claude");
                 let claude = agents::shell_env::find_executable("claude", &env, std::slice::from_ref(&fallback)).unwrap_or(fallback);
                 Launch { claude, env }
             });
+            agents.set_languages(languages);
             // Before anything below puts a new date on a task: those tell it whether the clock can be right.
             agents.clean_up_by_itself();
             // Copy first: apply_preferences locks the config itself.

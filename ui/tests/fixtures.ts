@@ -124,6 +124,7 @@ export function project(fields: Partial<Project> = {}): Project {
             check_command: '',
             check_tries: 3,
             merge_method: '',
+            languages: {},
             actions: [],
             defaults: { model: null, effort: null, permission_mode: null, agent_budget: null, instructions: '', branch_prefix: null },
         },
