@@ -5,7 +5,8 @@
 //! - `Bash(npm test:*)`: commands; `*` matches anything, and `:*` at the end too.
 //! - `Edit(src/**)`, `Read(.env)`: paths in the worktree; `*` matches within a folder, `**`
 //!   across folders, and a pattern without a slash matches a file's name in any folder. Never
-//!   allowed, `Edit` stands for every tool that changes files and `Read` for Grep of a file too.
+//!   allowed, `Edit` stands for every tool that changes files, and `Read` for Grep of a file and
+//!   for uploading one in the browser too.
 //! - `WebFetch(domain:github.com)`: pages on a site and its subdomains.
 //! - `mail_read`: any tool, on its own.
 
@@ -57,7 +58,7 @@ impl Rules {
         // A command line is judged by the commands in it: one denied part refuses it all,
         // and it runs without asking only if every part is allowed.
         let command = input["command"].as_str().unwrap_or_default();
-        let parts: Vec<Value> = if name == "Bash" { command_parts(command).into_iter().map(|part| json!({ "command": part })).collect() } else { file_parts(input) };
+        let parts: Vec<Value> = if name == "Bash" { command_parts(command).into_iter().map(|part| json!({ "command": part })).collect() } else { file_parts(name, input) };
         let matching = |rule: &String, part: &Value| parse(rule).is_ok_and(|rule| rule.matches(name, part, root));
         // What's never allowed is refused however it's written: `git -C . push` pushes as well.
         // So does one behind `then`, `timeout 60` or `bash -c`.
@@ -130,11 +131,11 @@ fn parse(rule: &str) -> Result<Rule<'_>, String> {
 
 impl Rule<'_> {
     /// Whether a denied path is refused to another tool as well, as Claude Code does with these rules:
-    /// `Edit(.env)` to every tool that changes files, and `Read(.env)` to a Grep of that file.
+    /// `Edit(.env)` to every tool that changes files, and `Read(.env)` to a Grep or an upload of that file.
     fn denies_too(&self, name: &str, input: &Value, root: &Path) -> bool {
         let Some(pattern) = self.pattern else { return false };
         let key = match (self.tool, name) {
-            ("Edit", "Write" | "MultiEdit" | "NotebookEdit") => "file_path",
+            ("Edit", "Write" | "MultiEdit" | "NotebookEdit") | ("Read", "browser_upload") => "file_path",
             ("Read", "Grep") if input["path"].as_str().is_some_and(|path| !path.trim().is_empty()) => "path",
             _ => return false,
         };
@@ -193,9 +194,11 @@ fn command_parts(command: &str) -> Vec<&str> {
 }
 
 /// A call as the rules judge it: one part for each file a change to several files names in
-/// `paths` (as Codex's do), so one denied file refuses it all; else the call as it is.
-fn file_parts(input: &Value) -> Vec<Value> {
-    let Some(paths) = input["paths"].as_array().filter(|paths| !paths.is_empty()) else { return vec![input.clone()] };
+/// `paths` (as Codex's do), or an upload in `files`, so one denied file refuses it all; else the
+/// call as it is.
+fn file_parts(name: &str, input: &Value) -> Vec<Value> {
+    let key = if name == "browser_upload" { "files" } else { "paths" };
+    let Some(paths) = input[key].as_array().filter(|paths| !paths.is_empty()) else { return vec![input.clone()] };
     input["file_path"].as_str().into_iter().chain(paths.iter().filter_map(Value::as_str)).map(|path| json!({ "file_path": path })).collect()
 }
 
@@ -322,6 +325,21 @@ mod tests {
         let rules = rules(&["Bash"], &["Bash(git push:*)"]);
         assert_eq!(bash(&rules, "cd app && git push --force"), Some(Ruling::Deny("Bash(git push:*)".into())));
         assert_eq!(bash(&rules, "git pull"), Some(Ruling::Allow));
+    }
+
+    #[test]
+    fn a_file_that_may_never_be_read_is_never_uploaded_either() {
+        let rules = rules(&["browser_upload"], &["Read(.env)"]);
+        let upload = |files: Value| rules.decide("browser_upload", &json!({ "ref": "e1", "files": files }), Path::new("/work"));
+        let denied = Some(Ruling::Deny("Read(.env)".into()));
+        for files in [json!([".env"]), json!(["cat.png", "./x/../.env"]), json!(["/work/.env"])] {
+            assert_eq!(upload(files.clone()), denied, "{files}");
+        }
+        assert_eq!(upload(json!(["cat.png", "dog.png"])), Some(Ruling::Allow));
+        assert_eq!(
+            self::rules(&[], &["browser_upload"]).decide("browser_upload", &json!({ "files": ["cat.png"] }), Path::new("/work")),
+            Some(Ruling::Deny("browser_upload".into()))
+        );
     }
 
     #[test]

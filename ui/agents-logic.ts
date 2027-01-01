@@ -519,12 +519,16 @@ const TOOL_VERBS: Record<string, string> = {
     Agent: 'Delegating',
     TodoWrite: 'Updating the task list',
     browser_open: 'Browsing',
+    browser_size: 'Resizing the page to',
     browser_snapshot: 'Reading the page',
     browser_click: 'Clicking',
+    browser_hover: 'Hovering over',
     browser_type: 'Typing',
     browser_select: 'Choosing',
+    browser_upload: 'Uploading',
     browser_press: 'Pressing',
     browser_screenshot: 'Taking a screenshot',
+    browser_accessibility: 'Checking accessibility',
     browser_console: 'Reading the console',
     browser_close: 'Closing the tab',
 };
@@ -796,12 +800,16 @@ function besideSources(families: Family[]): Family[] {
 /** What the browser tools are called in the conversation. */
 const TOOL_LABELS: Record<string, string> = {
     browser_open: 'Open page',
+    browser_size: 'Page size',
     browser_snapshot: 'Read page',
     browser_click: 'Click',
+    browser_hover: 'Hover',
     browser_type: 'Type',
     browser_select: 'Choose',
+    browser_upload: 'Upload',
     browser_press: 'Press',
     browser_screenshot: 'Screenshot',
+    browser_accessibility: 'Accessibility',
     browser_console: 'Console',
     browser_close: 'Close tab',
 };

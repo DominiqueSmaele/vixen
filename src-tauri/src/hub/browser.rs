@@ -6,9 +6,11 @@ use super::Hub;
 use super::team::Def;
 use crate::agents::comparison::Compared;
 use crate::agents::stream::SCREENSHOT_SAVED;
+use crate::browser::size::Size;
 use crate::engine::Attachment;
 use crate::engine::tools::{Outcome, Spec, fail};
 use serde_json::{Value, json};
+use std::path::Path;
 
 pub const DEFS: &[Def] = &[
     Def {
@@ -16,6 +18,18 @@ pub const DEFS: &[Def] = &[
         description: "Open a page in your own headless browser (it keeps cookies between calls) and wait for it to load. Returns the page as an outline: elements you can act on carry a ref such as [ref=e12]. A path such as /login opens on this worktree's app; start the app with dev_server first.",
         schema: || json!({"type": "object", "properties": {"url": {"type": "string", "description": "A full URL, or a path on this worktree's app."}}, "required": ["url"]}),
         read_only: false,
+    },
+    Def {
+        name: "browser_size",
+        description: "Show pages in your tab at another size from now on: desktop (1280×800), tablet (820×1180) or phone (390×844). Tablet and phone have a touch screen and a mobile browser. Returns the new outline.",
+        schema: || {
+            json!({"type": "object", "properties": {
+                "size": {"type": "string", "enum": ["desktop", "tablet", "phone"]},
+                "width": {"type": "integer", "description": "Instead of the size's own, 200 to 4000."},
+                "height": {"type": "integer", "description": "Instead of the size's own, 200 to 4000."}
+            }, "required": ["size"]})
+        },
+        read_only: true,
     },
     Def {
         name: "browser_snapshot",
@@ -33,6 +47,17 @@ pub const DEFS: &[Def] = &[
             }, "required": ["ref"]})
         },
         read_only: false,
+    },
+    Def {
+        name: "browser_hover",
+        description: "Rest the pointer on an element by its ref, for a menu or tooltip that shows on hover, and return the new outline.",
+        schema: || {
+            json!({"type": "object", "properties": {
+                "ref": {"type": "string", "description": "Such as e12."},
+                "element": {"type": "string", "description": "What it is in a few words, for the user following along."}
+            }, "required": ["ref"]})
+        },
+        read_only: true,
     },
     Def {
         name: "browser_type",
@@ -60,6 +85,18 @@ pub const DEFS: &[Def] = &[
         read_only: false,
     },
     Def {
+        name: "browser_upload",
+        description: "Fill a file field with files from the folder you work in, by its ref or that of the button that asks for them. They replace what it held. Returns the new outline.",
+        schema: || {
+            json!({"type": "object", "properties": {
+                "ref": {"type": "string", "description": "Such as e12."},
+                "element": {"type": "string", "description": "What it is in a few words, for the user following along."},
+                "files": {"type": "array", "items": {"type": "string"}, "description": "Their paths."}
+            }, "required": ["ref", "files"]})
+        },
+        read_only: false,
+    },
+    Def {
         name: "browser_press",
         description: "Press a key on whatever has focus: Enter, Tab, Escape, Backspace, Delete, Space, the arrow keys, Home, End, PageUp or PageDown. Returns the new outline.",
         schema: || json!({"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}),
@@ -78,6 +115,12 @@ pub const DEFS: &[Def] = &[
         read_only: true,
     },
     Def {
+        name: "browser_accessibility",
+        description: "Check the open page for common accessibility problems: missing names, labels and alt text, low contrast, heading order, language and zoom. Each comes with a ref and how to fix it.",
+        schema: || json!({"type": "object", "properties": {}}),
+        read_only: true,
+    },
+    Def {
         name: "browser_console",
         description: "What the page logged since you last asked: console messages, uncaught errors, failed requests and HTTP errors.",
         schema: || json!({"type": "object", "properties": {}}),
@@ -92,8 +135,8 @@ pub const DEFS: &[Def] = &[
 ];
 
 /// For the agent's system prompt.
-pub const INSTRUCTIONS: &str = "\n- browser_open opens a page in a headless browser of your own; browser_click, browser_type, browser_select and browser_press act on elements by the refs its outline shows, and browser_console shows what the page logged. Use them to try a change end to end the way a person would: start the app with dev_server, open it, go through the flow, and follow mail it sends with mail_wait.\
-    \n- When you change how a page looks, let the user compare. Before your first edit, start the app with dev_server, open the page and call browser_screenshot with before set to a short name for it, such as “Checkout”. Once you're done, open it again and call browser_screenshot with after set to the same name, with the page in the same state and the same full_page. Do this for each page the change shows on, up to about five. Skip it when your model can't see images, the app can't run or nothing visible changes.";
+pub const INSTRUCTIONS: &str = "\n- browser_open opens a page in a headless browser of your own; browser_click, browser_hover, browser_type, browser_select, browser_upload and browser_press act on elements by the refs its outline shows, and browser_console shows what the page logged. browser_size shows pages as a tablet or phone does; check a change to a page's layout there too. browser_accessibility lists a page's accessibility problems; run it on pages you build or change. Use them to try a change end to end the way a person would: start the app with dev_server, open it, go through the flow, and follow mail it sends with mail_wait.\
+    \n- When you change how a page looks, let the user compare. Before your first edit, start the app with dev_server, open the page and call browser_screenshot with before set to a short name for it, such as “Checkout”. Once you're done, open it again and call browser_screenshot with after set to the same name, with the page in the same state, at the same size and with the same full_page. Do this for each page the change shows on, up to about five. Skip it when your model can't see images, the app can't run or nothing visible changes.";
 
 pub fn offered(hub: &Hub) -> bool {
     hub.browser().is_some()
@@ -145,22 +188,22 @@ pub async fn screenshot_for(hub: &Hub, owner: &str, input: &Value, with_agent: b
         Ok(compared) => compared.filter(|_| with_agent),
         Err(error) => return fail(error),
     };
-    let taken = async {
+    let taken: Result<(Attachment, Size), String> = async {
         let tab = hub.browser().and_then(|browser| browser.open_tab(owner)).ok_or("No page is open. Open one with browser_open first.")?;
-        let jpeg = tab.screenshot(input["full_page"].as_bool().unwrap_or(false)).await?;
+        let (jpeg, size) = tab.screenshot(input["full_page"].as_bool().unwrap_or(false)).await?;
         if with_agent && let Some(agents) = hub.agents() {
-            return agents.store_screenshot(owner, &jpeg);
+            return Ok((agents.store_screenshot(owner, &jpeg)?, size));
         }
         let name: String = owner.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect();
         let path = std::env::temp_dir().join(format!("vixen-screenshot-{name}-{}-{}.jpg", std::process::id(), super::random_token()));
         std::fs::write(&path, &jpeg).map_err(|e| format!("Vixen couldn't save the screenshot: {e}"))?;
-        Ok(Attachment { media_type: "image/jpeg".into(), path })
+        Ok((Attachment { media_type: "image/jpeg".into(), path }, size))
     }
     .await;
     match taken {
-        Ok(image) => {
+        Ok((image, size)) => {
             let mut output = format!("{SCREENSHOT_SAVED}{}\n", image.path.display());
-            if let Some(compared) = compared {
+            if let Some(compared) = compared.map(|compared| compared.at(size)) {
                 output.push_str(&compared.note());
                 output.push('\n');
                 let entries = hub.agents().and_then(|agents| agents.transcript(owner).ok()).unwrap_or_default();
@@ -168,6 +211,8 @@ pub async fn screenshot_for(hub: &Hub, owner: &str, input: &Value, with_agent: b
                     output.push_str(&unmatched);
                     output.push('\n');
                 }
+            } else {
+                output.push_str(&format!("Size: {size}.\n"));
             }
             output.push_str("The picture follows.");
             Outcome { output, is_error: false, image: Some(image) }
@@ -178,11 +223,22 @@ pub async fn screenshot_for(hub: &Hub, owner: &str, input: &Value, with_agent: b
 
 pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Result<String, String> {
     let app = hub.agents().and_then(|agents| agents.agent(agent).ok()).and_then(|found| found.env.url());
-    call_for(hub, agent, app.as_deref(), name, input).await
+    // Its worktree, or the project's own folder while it only looks.
+    let folder = hub.agents().and_then(|agents| agents.rules_for(agent)).map(|(_, folder)| folder);
+    call_for(hub, agent, Workplace { app: app.as_deref(), folder: folder.as_deref() }, name, input).await
 }
 
-/// A browser tool on `owner`'s tab, where a path opens on `app`.
-pub async fn call_for(hub: &Hub, owner: &str, app: Option<&str>, name: &str, input: &Value) -> Result<String, String> {
+/// Where whoever uses the browser works.
+#[derive(Clone, Copy)]
+pub struct Workplace<'a> {
+    /// The address of its app, on which a path opens.
+    pub app: Option<&'a str>,
+    /// The folder uploads come from, and never from outside.
+    pub folder: Option<&'a Path>,
+}
+
+/// A browser tool on `owner`'s tab.
+pub async fn call_for(hub: &Hub, owner: &str, workplace: Workplace<'_>, name: &str, input: &Value) -> Result<String, String> {
     let browser = hub.browser().ok_or("The browser isn't available in this Vixen.")?;
     let text = |key: &str| input[key].as_str().map(str::trim).unwrap_or_default().to_string();
     let reference = || {
@@ -192,23 +248,53 @@ pub async fn call_for(hub: &Hub, owner: &str, app: Option<&str>, name: &str, inp
     let open_tab = || browser.open_tab(owner).ok_or("No page is open. Open one with browser_open first.".to_string());
     match name {
         "browser_open" => {
-            let url = address(&text("url"), app)?;
+            let url = address(&text("url"), workplace.app)?;
             browser.tab(owner).await?.open(&url).await
+        }
+        "browser_size" => {
+            let size = Size::asked(input)?;
+            match browser.set_size(owner, size).await? {
+                Some(tab) => Ok(format!("Your tab is now {size}. A page that picks its layout while it loads needs opening again.\n\n{}", tab.snapshot().await?)),
+                None => Ok(format!("The next page you open shows at {size}.")),
+            }
         }
         "browser_snapshot" => open_tab()?.snapshot().await,
         "browser_click" => open_tab()?.click(&reference()?).await,
+        "browser_hover" => open_tab()?.hover(&reference()?).await,
         "browser_type" => open_tab()?.type_text(&reference()?, input["text"].as_str().unwrap_or_default(), input["submit"].as_bool().unwrap_or(false)).await,
         "browser_select" => open_tab()?.select(&reference()?, &text("option")).await,
+        "browser_upload" => {
+            let (tab, reference) = (open_tab()?, reference()?);
+            let folder = workplace.folder.ok_or("Vixen doesn't know which project's files to take. Pass project.")?;
+            tab.upload(&reference, browser.copies(folder, files(input)?).await?).await
+        }
         "browser_press" => open_tab()?.press(&text("key")).await,
+        "browser_accessibility" => open_tab()?.accessibility().await,
         "browser_console" => Ok(open_tab()?.console()),
         "browser_close" => Ok(if browser.close_tab(owner).await { "Closed the tab; its cookies are gone." } else { "No tab was open." }.to_string()),
         _ => Err(format!("There is no browser tool called {name}.")),
     }
 }
 
+/// The paths a `browser_upload` call names.
+fn files(input: &Value) -> Result<Vec<String>, String> {
+    let paths: Option<Vec<String>> = input["files"].as_array().map(|paths| paths.iter().filter_map(Value::as_str).map(str::to_string).collect());
+    paths
+        .filter(|paths| !paths.is_empty() && paths.len() == input["files"].as_array().map_or(0, Vec::len) && paths.iter().all(|path| !path.trim().is_empty()))
+        .ok_or_else(|| "files is required: a list of paths in the folder you work in, such as [\"tests/photo.png\"].".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_upload_names_its_files_in_a_list() {
+        assert_eq!(files(&json!({"files": ["a.png", "b/c.png"]})).unwrap(), ["a.png", "b/c.png"]);
+        for wrong in [json!({}), json!({"files": "a.png"}), json!({"files": []}), json!({"files": ["a.png", 1]}), json!({"files": [" "]})] {
+            assert!(files(&wrong).unwrap_err().contains("a list of paths"), "{wrong}");
+        }
+    }
 
     #[test]
     fn addresses_are_completed_the_way_people_type_them() {

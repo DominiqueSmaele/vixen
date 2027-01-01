@@ -1695,6 +1695,34 @@ test('a page shown wider than the pane still gets clicks where they were made', 
     expect(Math.abs(x - 640)).toBeLessThan(2);
 });
 
+test('a page shown as on a phone is told so, and a comment lands on the element of a page zoomed out to fit', async () => {
+    const page = await open();
+    await openBrowserPane(page);
+    await page.click('[data-pane="size"]');
+    await page.clickText('.context-menu button', 'Phone');
+    await page.waitFor(`window.vixenFake.callsOf('resize_browser_pane').at(-1)?.args.device === 'phone'`, 'the phone');
+    expect((await page.calls('resize_browser_pane')).at(-1)).toMatchObject({ width: 390, device: 'phone' });
+    await page.waitFor(`document.querySelector('.browser-page').getBoundingClientRect().width === 390`, 'the page as wide as a phone');
+
+    // A page that isn't made for phones: 1 of its points is half a point of the screen.
+    await page.eval(`window.vixenFake.zoomPage(0.5)`);
+    await page.waitFor(`document.querySelector('.browser-page img').naturalWidth === 780`, 'its picture');
+    await page.click('[data-pane="pick"]');
+    const box = await page.box('.browser-page');
+    const at = { x: box.x + 50, y: box.y + 100, button: 'left', clickCount: 1 };
+    await page.mouse('mousePressed', at);
+    await page.mouse('mouseReleased', at);
+    await page.waitFor(`document.activeElement?.dataset.part === 'comment'`, 'the comment box');
+    const asked = (await page.calls('inspect_browser_pane')).at(-1);
+    expect([Math.round(Number(asked?.x)), Math.round(Number(asked?.y))], 'in the page’s own points').toEqual([100, 200]);
+    const outline = await page.box('.browser-outline');
+    expect([outline.x - box.x, outline.width], 'the button at 24, 120 wide, drawn at half').toEqual([12, 60]);
+
+    await page.click('[data-pane="size"]');
+    await page.clickText('.context-menu button', 'Fit the Pane');
+    await page.waitFor(`window.vixenFake.callsOf('resize_browser_pane').at(-1)?.args.device === 'desktop'`, 'the desktop again');
+});
+
 test('in the smallest window the browser leaves the chat room, and all its buttons and a comment fit', async () => {
     const page = await open({}, { width: 940, height: 640, scheme: 'light' });
     await openBrowserPane(page);
@@ -5931,8 +5959,8 @@ const CHECKBOXES_IN_ACCENT = `(() => {
 })()`;
 
 /** A screenshot the agent kept as one side of `page`, saved at `image`. */
-function kept(id: string, side: 'before' | 'after', page: string, image: string): Entry {
-    return { kind: 'tool', id, name: 'browser_screenshot', summary: `${page}, ${side}`, input: {}, output: 'Taken', is_error: false, image, compared: { side, page } };
+function kept(id: string, side: 'before' | 'after', page: string, image: string, size?: string): Entry {
+    return { kind: 'tool', id, name: 'browser_screenshot', summary: `${page}, ${side}`, input: {}, output: 'Taken', is_error: false, image, compared: { side, page, size } };
 }
 
 test('before and after pictures lie under a slider, each named only while it shows', async () => {
@@ -6007,6 +6035,31 @@ test('before and after pictures lie under a slider, each named only while it sho
     await page.waitFor(`document.querySelector('.compare-after img')?.naturalWidth > 0`, 'the pictures again');
     expect(await split()).toBeCloseTo(left, 3);
     expect(await page.visible('.compare-handle')).toBe(true);
+    expect(await page.overflowsSideways()).toBe(false);
+});
+
+test('pictures of different sizes never share a slider, and a phone’s are no wider than the phone', async () => {
+    const restyled = agent({ id: 'restyled', project_id: 'shop', title: 'Restyle the checkout', status: 'idle' });
+    const phone = 'phone 390×844';
+    const transcript: Entry[] = [
+        { kind: 'user', text: 'Restyle the checkout.' },
+        kept('t1', 'before', 'Checkout', '/compare-before.jpg'),
+        kept('t2', 'after', 'Checkout', '/compare-after.jpg', phone),
+        kept('t3', 'before', 'Cart', '/compare-before.jpg', phone),
+        kept('t4', 'after', 'Cart', '/compare-after.jpg', phone),
+    ];
+    const page = await open({ agents: [restyled], transcripts: { restyled: transcript } });
+    await openTask(page, 'restyled');
+    await page.click('#view-tabs [data-agent-view="compare"]');
+    await page.waitFor(`[...document.querySelectorAll('.compare img')].filter((image) => image.naturalWidth > 0).length === 4`, 'the pictures');
+    const heads = await page.eval<string[]>(`[...document.querySelectorAll('.compare-head')].map((head) => head.innerText.replace(/\\s+/g, ' '))`);
+    expect(heads).toEqual([
+        'Checkout After picture is at another size: phone 390×844',
+        'Checkout Phone 390×844 Before picture is at another size: desktop 1280×800',
+        'Cart Phone 390×844',
+    ]);
+    expect(await page.eval(`document.querySelectorAll('.compare-stage').length`), 'only the pair that fits').toBe(1);
+    expect((await page.box('.compare-stage')).width).toBe(390);
     expect(await page.overflowsSideways()).toBe(false);
 });
 

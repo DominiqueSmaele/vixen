@@ -795,13 +795,23 @@ pub fn tool_summary(name: &str, input: &Value, worktree: &str) -> String {
         "Task" | "Agent" => field("description"),
         "TodoWrite" => "Updated the task list".to_string(),
         "ExitPlanMode" => "Handed you its plan".to_string(),
-        "browser_click" => element(input),
+        "browser_click" | "browser_hover" => element(input),
         "browser_type" => {
             let typed = if field("text").is_empty() { format!("Cleared {}", element(input)) } else { format!("“{}” into {}", field("text"), element(input)) };
             if input["submit"].as_bool().unwrap_or(false) { format!("{typed}, then Enter") } else { typed }
         }
         "browser_select" => format!("{} in {}", field("option"), element(input)),
+        "browser_upload" => {
+            let files: Vec<String> = input["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|path| relative_path(path, worktree)).collect();
+            format!("{} into {}", files.join(", "), element(input))
+        }
         "browser_press" => field("key"),
+        "browser_size" => match (input["width"].as_u64(), input["height"].as_u64()) {
+            (None, None) => field("size"),
+            (Some(width), Some(height)) => format!("{} {width}×{height}", field("size")),
+            (Some(width), None) => format!("{}, {width} wide", field("size")),
+            (None, Some(height)) => format!("{}, {height} high", field("size")),
+        },
         "browser_screenshot" if !field("before").is_empty() => format!("{}, before", field("before")),
         "browser_screenshot" if !field("after").is_empty() => format!("{}, after", field("after")),
         "browser_screenshot" if input["full_page"].as_bool().unwrap_or(false) => "Whole page".to_string(),
@@ -1175,7 +1185,7 @@ mod tests {
     #[test]
     fn a_before_picture_is_kept_as_one_even_when_the_cli_leaves_out_what_was_asked() {
         let mut transcript = Transcript::default();
-        let kept = Compared { side: crate::agents::comparison::Side::Before, page: "Checkout".into() };
+        let kept = Compared { side: crate::agents::comparison::Side::Before, page: "Checkout".into(), size: Some("phone 390×844".into()) };
         let answer = format!("{SCREENSHOT_SAVED}/shot.jpg\n{}\nThe picture follows.", kept.note());
         transcript.apply(&Event::ToolUse { id: "t1".into(), name: "browser_screenshot".into(), input: json!({"title": "browser_screenshot"}) }, "/w");
         transcript.apply(&Event::ToolResult { tool_use_id: "t1".into(), output: answer.clone(), is_error: false }, "/w");
@@ -1217,6 +1227,7 @@ mod tests {
         assert_eq!(tool_summary("browser_open", &json!({"url": "http://127.0.0.1:8001/register"}), "/w"), "http://127.0.0.1:8001/register");
         assert_eq!(tool_summary("browser_click", &json!({"ref": "e12", "element": "Sign up button"}), "/w"), "Sign up button");
         assert_eq!(tool_summary("browser_click", &json!({"ref": "e12"}), "/w"), "e12");
+        assert_eq!(tool_summary("browser_hover", &json!({"ref": "e12", "element": "Products menu"}), "/w"), "Products menu");
         assert_eq!(
             tool_summary("browser_type", &json!({"ref": "e3", "element": "email field", "text": "ada@example.com", "submit": true}), "/w"),
             "“ada@example.com” into email field, then Enter"
@@ -1225,6 +1236,12 @@ mod tests {
         assert_eq!(tool_summary("browser_select", &json!({"ref": "e5", "option": "Pro"}), "/w"), "Pro in e5");
         assert_eq!(tool_summary("browser_screenshot", &json!({"full_page": true}), "/w"), "Whole page");
         assert_eq!(tool_summary("browser_screenshot", &json!({"before": "Checkout", "full_page": true}), "/w"), "Checkout, before");
+        assert_eq!(
+            tool_summary("browser_upload", &json!({"ref": "e7", "element": "photo field", "files": ["/w/tests/cat.png", "dog.png"]}), "/w"),
+            "tests/cat.png, dog.png into photo field"
+        );
+        assert_eq!(tool_summary("browser_size", &json!({"size": "phone"}), "/w"), "phone");
+        assert_eq!(tool_summary("browser_size", &json!({"size": "phone", "width": 320}), "/w"), "phone, 320 wide");
         assert_eq!(tool_summary("browser_snapshot", &json!({}), "/w"), "browser_snapshot");
     }
 

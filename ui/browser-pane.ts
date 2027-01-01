@@ -15,6 +15,7 @@ import type { ArchivedTask } from './rust/ArchivedTask.ts';
 import type { BrowserStatus } from './rust/BrowserStatus.ts';
 import type { BrowserStep } from './rust/BrowserStep.ts';
 import type { BrowserView } from './rust/BrowserView.ts';
+import type { Device } from './rust/Device.ts';
 import type { PageInput } from './rust/PageInput.ts';
 import type { PickedElement } from './rust/PickedElement.ts';
 import { sendsMessage } from './sending.ts';
@@ -218,6 +219,12 @@ function layoutOf(session: Session): Pane.Size & { scale: number } {
     return Pane.layout(session.width, { width: clientWidth || 600, height: clientHeight || 700 });
 }
 
+/** What the page shows on, and the size to tell it. */
+function screenOf(session: Session): Pane.Size & { device: Device } {
+    const { width, height } = layoutOf(session);
+    return { width, height, device: Pane.deviceAt(session.width) };
+}
+
 /** Open `url` in the pane; null is the page it had, or else the task's app. */
 async function openPage(session: Session, url: string | null): Promise<void> {
     const turn = ++session.turn;
@@ -234,9 +241,9 @@ async function openPage(session: Session, url: string | null): Promise<void> {
             draw(session);
             return;
         }
-        const { width, height } = layoutOf(session);
-        session.told = `${width}x${height}`;
-        await invoke('open_browser_pane', { id: session.id, url, width, height });
+        const screen = screenOf(session);
+        session.told = JSON.stringify(screen);
+        await invoke('open_browser_pane', { id: session.id, url, ...screen });
         if (turn !== session.turn) return;
         session.phase = 'ready';
         session.view = null;
@@ -295,12 +302,12 @@ async function follow(session: Session): Promise<void> {
 /** Tell the page the size it has now. One at a time, so the last one told is the last one meant. */
 function fit(session: Session): void {
     if (session.phase !== 'ready' || session.resizing || !inSight(session)) return;
-    const { width, height } = layoutOf(session);
-    const told = `${width}x${height}`;
+    const screen = screenOf(session);
+    const told = JSON.stringify(screen);
     if (told === session.told) return;
     session.told = told;
     session.resizing = true;
-    invoke('resize_browser_pane', { id: session.id, width, height })
+    invoke('resize_browser_pane', { id: session.id, ...screen })
         .catch(() => {})
         .finally(() => {
             session.resizing = false;
@@ -364,11 +371,12 @@ function drawPage(session: Session): void {
     const pick = session.host.querySelector('[data-pane="pick"]');
     pick?.classList.toggle('active', session.picking);
     pick?.setAttribute('aria-pressed', String(session.picking));
-    drawOutline(session, scale);
+    drawOutline(session);
 }
 
 /** The outline around the element pointed at, or the one being commented on. */
-function drawOutline(session: Session, scale: number): void {
+function drawOutline(session: Session): void {
+    const scale = Pane.pointScale(layoutOf(session).scale, session.view);
     const element = session.draft?.element ?? (session.picking ? session.hovered : null);
     const outline = part(session, 'outline');
     outline.hidden = !element;
@@ -466,7 +474,7 @@ async function hover(session: Session, at: { x: number; y: number }): Promise<vo
         const element = await invoke<PickedElement | null>('inspect_browser_pane', { id: session.id, x, y }).catch(() => null);
         if (turn === session.turn && session.picking) {
             session.hovered = element;
-            drawOutline(session, layoutOf(session).scale);
+            drawOutline(session);
         }
     }
     session.looking = false;
@@ -495,7 +503,7 @@ function outlined(session: Session, element: PickedElement): Pane.Picture | null
     const context = canvas.getContext('2d');
     if (!context || !view?.width || !canvas.width) return null;
     context.drawImage(picture, 0, 0);
-    const scale = canvas.width / view.width;
+    const scale = Pane.pointScale(canvas.width / view.width, view);
     context.strokeStyle = '#ff2d78';
     context.lineWidth = 3 * scale;
     context.strokeRect(element.x * scale, element.y * scale, element.width * scale, element.height * scale);
@@ -534,7 +542,7 @@ async function sendComments(session: Session): Promise<void> {
 /** Where on the page an event is. */
 function placeOf(session: Session, event: MouseEvent): { x: number; y: number } {
     const box = part(session, 'page').getBoundingClientRect();
-    const { scale } = layoutOf(session);
+    const scale = Pane.pointScale(layoutOf(session).scale, session.view);
     return { x: (event.clientX - box.left) / scale, y: (event.clientY - box.top) / scale };
 }
 

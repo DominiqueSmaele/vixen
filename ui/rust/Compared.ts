@@ -8,4 +8,9 @@ export type Compared = { side: Side,
 /**
  * The agent's name for the page, the same on both pictures.
  */
-page: string, };
+page: string, 
+/**
+ * The size the page was shown at, such as `phone 390×844`: only pictures of one size are
+ * compared. None in conversations from before there was another size than the desktop's.
+ */
+size?: string, };

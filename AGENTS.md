@@ -56,7 +56,7 @@ VIXEN_DATA_DIR=$(mktemp -d) VIXEN_HUB_PORT=26999 ./target/debug/vixen
 | `src-tauri/src/agents/` | `AgentManager`: worktrees, the Claude Code runtime, teams (`team.rs`), the built-in terminal (`terminal.rs`), queue, sync |
 | `src-tauri/src/pty.rs` | Pseudo-terminals for the built-in terminal |
 | `src-tauri/src/engine/` | Vixen's own agent engine: provider wire formats, streaming, tools |
-| `src-tauri/src/browser/` | The headless Chrome agents try their app in: download, the pipe to it, tabs, page outlines; `pane.rs` shows one to the user beside the chat |
+| `src-tauri/src/browser/` | The headless Chrome agents try their app in: download, the pipe to it, tabs, page outlines, the accessibility check (`audit.rs`); `pane.rs` shows one to the user beside the chat |
 | `src-tauri/src/hub/` | MCP/HTTP server on 127.0.0.1 that gives agents Vixen's tools |
 | `src-tauri/src/local_https/` | HTTPS addresses for tasks' apps: the certificate authority, the proxy on this Mac, and switching them; `agents/app_address.rs` gives each task its name and keeps its `.env` in line. `names.rs` is the choice of `.test` names, the only part that uses `/etc/resolver/test` and port 443, and never while Herd or Valet is installed |
 | `src-tauri/src/code_map/` | The code map agents look things up in (`code_*` tools in `hub/code.rs`): tree-sitter grammars and queries per language, saved per project; `lookup.rs` answers by name, `links.rs` finds uses, tests and calls, `search.rs` answers questions (measure a change to it with `cargo test search_quality -- --ignored --nocapture`), `printed.rs` tells which lines a shell command prints |

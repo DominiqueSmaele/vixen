@@ -7110,6 +7110,12 @@ button.thought-row:hover {
     font-size: calc(12px * var(--text-scale));
 }
 
+/* No larger than the page was: a phone's picture isn't blown up. */
+.compare-stage,
+.compare-single {
+    max-width: var(--shown-width, none);
+}
+
 .compare figure,
 .tool-shot {
     min-width: 0;

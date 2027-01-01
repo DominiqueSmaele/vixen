@@ -18,6 +18,10 @@ frame: number,
  */
 image: string | null, 
 /**
- * The size of the page in the picture, in the page's own points.
+ * The size of the screen in the picture, in points.
  */
-width: number, height: number, url: string, loading: boolean, dialog: PageDialog | null, };
+width: number, height: number, 
+/**
+ * How much smaller the page's own points are drawn: a phone zooms out a page that isn't made for it.
+ */
+zoom: number, url: string, loading: boolean, dialog: PageDialog | null, };

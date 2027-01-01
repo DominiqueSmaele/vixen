@@ -1,6 +1,8 @@
 // The browser pane's rules: how a page is laid out and drawn in it, which keys go to the page,
 // how the user's mouse and keys are passed on in order, and the message comments become. No DOM.
 
+import type { BrowserView } from './rust/BrowserView.ts';
+import type { Device } from './rust/Device.ts';
 import type { PageInput } from './rust/PageInput.ts';
 import type { PickedElement } from './rust/PickedElement.ts';
 
@@ -12,13 +14,18 @@ export type Picture = { media_type: string; data: string };
 /** A comment on an element of the page, until it's sent. */
 export type PageComment = { element: PickedElement; text: string; picture: Picture | null };
 
-/** The widths a page can be shown at; null is the pane's own. */
-export const WIDTHS: { label: string; width: number | null }[] = [
-    { label: 'Fit the Pane', width: null },
-    { label: 'Phone (390)', width: 390 },
-    { label: 'Tablet (820)', width: 820 },
-    { label: 'Desktop (1280)', width: 1280 },
+/** The widths a page can be shown at, and on what; null is the pane's own. Agents get the same (`Size::of` in Rust). */
+export const WIDTHS: { label: string; width: number | null; device: Device }[] = [
+    { label: 'Fit the Pane', width: null, device: 'desktop' },
+    { label: 'Phone (390)', width: 390, device: 'phone' },
+    { label: 'Tablet (820)', width: 820, device: 'tablet' },
+    { label: 'Desktop (1280)', width: 1280, device: 'desktop' },
 ];
+
+/** What a page shown at `width` shows on. */
+export function deviceAt(width: number | null): Device {
+    return WIDTHS.find((choice) => choice.width === width)?.device ?? 'desktop';
+}
 
 /** The most images one message carries. */
 export const MAX_PICTURES = 6;
@@ -28,6 +35,11 @@ export function layout(width: number | null, place: Size): Size & { scale: numbe
     const wanted = width ?? place.width;
     const scale = Math.min(1, place.width / wanted);
     return { width: Math.round(wanted), height: Math.round(place.height / scale), scale };
+}
+
+/** How large the page's own points are drawn: a phone zooms out a page that isn't made for it. */
+export function pointScale(scale: number, view: Pick<BrowserView, 'zoom'> | null): number {
+    return scale * (view?.zoom || 1);
 }
 
 /** What a key press has that the page needs, as a KeyboardEvent has it. */

@@ -4,6 +4,7 @@
 use super::{Hub, browser::address};
 use crate::browser::page::Page;
 use crate::browser::pane::{PickedElement, owner};
+use crate::browser::size::Device;
 use crate::runtime_context::Report;
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ const NOT_OPEN: &str = "This page was closed. Open it again.";
 impl Hub {
     /// Open task `id`'s browser pane at `url`, laid out for its size. Without a `url` it keeps
     /// the page it has, or opens the task's app. The app is started first if it isn't running.
-    pub async fn open_pane(&self, id: &str, url: Option<&str>, width: u32, height: u32) -> Result<(), String> {
+    pub async fn open_pane(&self, id: &str, url: Option<&str>, width: u32, height: u32, device: Device) -> Result<(), String> {
         let browser = self.browser().ok_or("The browser isn't available in this Vixen.")?;
         let agents = self.agents().ok_or("Vixen is still starting. Try again in a moment.")?;
         let env = agents.agent(id)?.env;
@@ -25,7 +26,7 @@ impl Hub {
         if url.is_none()
             && let Some(tab) = browser.open_tab(&owner(id))
         {
-            return tab.resize(width, height).await;
+            return tab.resize(width, height, device).await;
         }
         let url = match url {
             Some(url) => address(url, app.as_deref())?,
@@ -41,7 +42,7 @@ impl Hub {
             return Err("This task is archived. Restore it to open its app.".into());
         }
         tab.show();
-        tab.resize(width, height).await?;
+        tab.resize(width, height, device).await?;
         tab.go_to(&url).await
     }
 

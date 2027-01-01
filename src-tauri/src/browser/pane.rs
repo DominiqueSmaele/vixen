@@ -16,6 +16,7 @@
 
 use super::cdp::{Connection, Event, STOPPED};
 use super::page::Page;
+use super::size::{Device, SIDES, Size};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -29,12 +30,10 @@ const UNSEEN: Duration = Duration::from_secs(15);
 /// How long the page must be still before the sharp picture is taken.
 const STILL: Duration = Duration::from_millis(120);
 /// Pixels per point of the sharp picture, as on a Retina screen.
-const SHARPNESS: u32 = 2;
+pub(super) const SHARPNESS: u32 = 2;
 /// JPEG quality of the pictures: moving ones are gone in a blink.
 const MOVING_QUALITY: u8 = 70;
 const STILL_QUALITY: u8 = 88;
-/// The smallest and largest side a page is laid out for.
-const SIDES: (u32, u32) = (200, 4000);
 /// What says which element is at a place on the page.
 const INSPECT: &str = include_str!("inspect.js");
 /// What the user selected on the page, but nothing from a password field.
@@ -67,9 +66,11 @@ pub struct BrowserView {
     pub frame: u64,
     /// The picture as a JPEG in base64, unless the window has it already.
     pub image: Option<String>,
-    /// The size of the page in the picture, in the page's own points.
+    /// The size of the screen in the picture, in points.
     pub width: f64,
     pub height: f64,
+    /// How much smaller the page's own points are drawn: a phone zooms out a page that isn't made for it.
+    pub zoom: f64,
     pub url: String,
     pub loading: bool,
     pub dialog: Option<PageDialog>,
@@ -158,9 +159,19 @@ pub enum BrowserStep {
 }
 
 impl PageInput {
-    /// The command that does it in Chrome.
-    fn command(&self) -> (&'static str, Value) {
-        match self {
+    /// The command that does it in Chrome, if any. On a touch screen the mouse is a finger: it
+    /// taps and drags, and moving it without pressing does nothing.
+    fn command(&self, touch: bool) -> Option<(&'static str, Value)> {
+        Some(match self {
+            Self::Mouse { action, x, y, buttons, .. } if touch => {
+                let (kind, points) = match action {
+                    MouseAction::Down => ("touchStart", json!([{ "x": x, "y": y }])),
+                    MouseAction::Move if *buttons == 0 => return None,
+                    MouseAction::Move => ("touchMove", json!([{ "x": x, "y": y }])),
+                    MouseAction::Up => ("touchEnd", json!([])),
+                };
+                ("Input.dispatchTouchEvent", json!({ "type": kind, "touchPoints": points }))
+            }
             Self::Mouse { action, x, y, button, buttons, clicks, modifiers } => {
                 let kind = match action {
                     MouseAction::Down => "mousePressed",
@@ -189,7 +200,7 @@ impl PageInput {
                 ("Input.dispatchKeyEvent", params)
             }
             Self::Text { text } => ("Input.insertText", json!({ "text": text })),
-        }
+        })
     }
 }
 
@@ -200,6 +211,8 @@ struct State {
     image: String,
     /// The last one Chrome streamed: a page that's still can send the same one again.
     streamed: String,
+    /// The width the page was last laid out for, and the screen's pixels per point.
+    screen: (f64, f64),
     /// Chrome was told to stream pictures.
     streaming: bool,
     /// When the window last looked.
@@ -216,6 +229,9 @@ pub struct Pane {
     state: Mutex<State>,
     /// The view's version, for looks to wait on.
     version: watch::Sender<u64>,
+    /// Held while the user's input is played, and while a sharp picture is taken: Chrome puts
+    /// clicks and taps in the wrong place during one.
+    turn: tokio::sync::Mutex<()>,
 }
 
 /// Close the windows the page in tab `target` opened.
@@ -233,8 +249,17 @@ impl Pane {
             connection,
             session,
             target,
-            state: Mutex::new(State { view: BrowserView::default(), image: String::new(), streamed: String::new(), streaming: false, looked: Instant::now(), ended: false }),
+            state: Mutex::new(State {
+                view: BrowserView::default(),
+                image: String::new(),
+                streamed: String::new(),
+                screen: (0.0, 1.0),
+                streaming: false,
+                looked: Instant::now(),
+                ended: false,
+            }),
             version: watch::Sender::new(0),
+            turn: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -260,6 +285,11 @@ impl Pane {
             // Under the lock, so versions are told in order.
             self.version.send_replace(state.view.version);
         }
+    }
+
+    /// Note the size the page is laid out for now.
+    pub(super) fn laid_out(&self, width: u32, density: u32) {
+        self.state.lock().unwrap().screen = (f64::from(width), f64::from(density));
     }
 
     /// The tab is gone: whoever waits hears so.
@@ -320,8 +350,12 @@ impl Pane {
             state.streamed = data.to_string();
             state.image = data.to_string();
             state.view.frame += 1;
-            state.view.width = size("deviceWidth");
-            state.view.height = size("deviceHeight");
+            // While a sharp picture is taken, Chrome measures these in pixels instead of points.
+            let (width, density) = state.screen;
+            let points = if (size("deviceWidth") - width * density).abs() < 1.0 { density } else { 1.0 };
+            state.view.width = size("deviceWidth") / points;
+            state.view.height = size("deviceHeight") / points;
+            state.view.zoom = Some(size("pageScaleFactor")).filter(|zoom| *zoom > 0.0).unwrap_or(1.0);
             frame = Some(state.view.frame);
         });
         if let Some(frame) = frame {
@@ -338,15 +372,21 @@ impl Pane {
             if !newest() {
                 return;
             }
-            let Ok(answer) = pane.call("Page.captureScreenshot", json!({ "format": "jpeg", "quality": STILL_QUALITY })).await else { return };
-            let Some(data) = answer["data"].as_str().filter(|data| !data.is_empty()) else { return };
+            let Some(data) = pane.still().await else { return };
             pane.change(|state| {
                 if state.view.frame == frame {
-                    state.image = data.to_string();
+                    state.image = data;
                     state.view.frame += 1;
                 }
             });
         });
+    }
+
+    /// A sharp picture of what the pane shows.
+    pub(super) async fn still(&self) -> Option<String> {
+        let _turn = self.turn.lock().await;
+        let answer = self.call("Page.captureScreenshot", json!({ "format": "jpeg", "quality": STILL_QUALITY })).await.ok()?;
+        answer["data"].as_str().filter(|data| !data.is_empty()).map(str::to_string)
     }
 
     /// A link that opens a new window opens here instead: the pane has one page.
@@ -400,11 +440,10 @@ impl Page {
         self.pane().ok_or_else(|| STOPPED.to_string())
     }
 
-    /// Lay the page out for a pane of this size.
-    pub async fn resize(&self, width: u32, height: u32) -> Result<(), String> {
+    /// Lay the page out for a pane of this size, as `device` shows it.
+    pub async fn resize(&self, width: u32, height: u32, device: Device) -> Result<(), String> {
         let side = |points: u32| points.clamp(SIDES.0, SIDES.1);
-        self.call("Emulation.setDeviceMetricsOverride", json!({ "width": side(width), "height": side(height), "deviceScaleFactor": SHARPNESS, "mobile": false })).await?;
-        Ok(())
+        self.set_size(Size { device, width: side(width), height: side(height) }).await
     }
 
     /// What the pane shows, once that's newer than version `seen`.
@@ -446,8 +485,10 @@ impl Page {
     /// Play what the user did, in order. One the page doesn't take is skipped, as a browser would.
     pub async fn play(&self, inputs: &[PageInput]) -> Result<(), String> {
         self.touch();
+        let pane = self.shown()?;
+        let _turn = pane.turn.lock().await;
         for input in inputs {
-            let (method, params) = input.command();
+            let Some((method, params)) = input.command(self.size().device.touch()) else { continue };
             let played = self.call(method, params).await;
             if self.is_closed() {
                 return played.map(|_| ());
@@ -485,7 +526,7 @@ impl Page {
     }
 
     /// A place for Vixen's scripts to run where the page's own can't change what they see.
-    async fn own_world(&self) -> Result<Value, String> {
+    pub(super) async fn own_world(&self) -> Result<Value, String> {
         Ok(self.call("Page.createIsolatedWorld", json!({ "frameId": self.target(), "worldName": "vixen" })).await?["executionContextId"].clone())
     }
 }
@@ -544,6 +585,19 @@ mod tests {
         let next = waiting.await.unwrap().unwrap();
         assert!(next.version > first.version);
         assert_eq!((next.url.as_str(), next.image), ("http://localhost/#cart", None), "the picture it has isn't sent again");
+    }
+
+    #[tokio::test]
+    async fn a_picture_measured_in_pixels_is_shown_at_its_size_in_points() {
+        let (page, pane, _sent) = pane().await;
+        page.resize(250, 300, Device::Desktop).await.unwrap();
+        pane.note(&picture("in pixels"));
+        let view = page.look(0, 0).await.unwrap();
+        assert_eq!((view.width, view.height), (250.0, 300.0));
+        page.resize(500, 600, Device::Desktop).await.unwrap();
+        pane.note(&picture("in points"));
+        let view = page.look(0, 0).await.unwrap();
+        assert_eq!((view.width, view.height), (500.0, 600.0));
     }
 
     #[tokio::test]
@@ -610,6 +664,17 @@ mod tests {
         page.play(&[mouse(MouseAction::Down), mouse(MouseAction::Up), key(true), key(false), PageInput::Text { text: "é".into() }]).await.unwrap();
         let played: Vec<String> = sent.lock().unwrap().iter().map(|command| command["params"]["type"].as_str().unwrap_or("text").to_string()).collect();
         assert_eq!(played, ["mousePressed", "mouseReleased", "keyDown", "keyUp", "text"]);
+    }
+
+    #[tokio::test]
+    async fn on_a_phone_the_mouse_is_a_finger() {
+        let (page, _pane, sent) = pane().await;
+        page.resize(390, 700, Device::Phone).await.unwrap();
+        sent.lock().unwrap().clear();
+        let mouse = |action, buttons| PageInput::Mouse { action, x: 1.0, y: 2.0, button: "left".into(), buttons, clicks: 1, modifiers: 0 };
+        page.play(&[mouse(MouseAction::Move, 0), mouse(MouseAction::Down, 1), mouse(MouseAction::Move, 1), mouse(MouseAction::Up, 0)]).await.unwrap();
+        let played: Vec<String> = sent.lock().unwrap().iter().map(|command| command["params"]["type"].as_str().unwrap_or_default().to_string()).collect();
+        assert_eq!(played, ["touchStart", "touchMove", "touchEnd"], "a finger that isn't down does nothing");
     }
 
     #[test]

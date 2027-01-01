@@ -330,6 +330,9 @@ impl Hub {
         self.tokens.lock().unwrap().retain(|_, caller| caller.agent != agent_id);
         self.cancel_calls(agent_id);
         self.runtime.forget(agent_id);
+        if let Some(browser) = self.browser() {
+            browser.forget_size(agent_id);
+        }
     }
 
     /// Where task `agent_id`'s app sends what it did on each request, and the token it sends with.
