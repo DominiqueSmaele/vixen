@@ -29,6 +29,7 @@ import type { ScheduleView } from '../rust/ScheduleView.ts';
 import type { TriggerInput } from '../rust/TriggerInput.ts';
 import type { TriggerView } from '../rust/TriggerView.ts';
 import type { ServiceView } from '../rust/ServiceView.ts';
+import type { StartSnapshots } from '../rust/StartSnapshots.ts';
 import type { SettingsView } from '../rust/SettingsView.ts';
 import type { CodingToolView } from '../rust/CodingToolView.ts';
 import type { SetupView } from '../rust/SetupView.ts';
@@ -63,6 +64,8 @@ export type Scenario = {
     /** Why Vixen keeps old archived tasks when it cleans up by itself, by id. */
     keeps?: Record<string, string>;
     transcripts?: Record<string, Entry[]>;
+    /** What a project's tasks can start with; without it the project has no local database. */
+    startSnapshots?: StartSnapshots;
     /** The files marked as viewed before Vixen opened: by task, their fingerprints by path. */
     viewed?: Record<string, Record<string, string>>;
     usage?: Usage | null;
@@ -1617,7 +1620,13 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
         }
         case 'project_settings': {
             const project = state.projects.find((candidate) => candidate.id === args.projectId);
-            return { settings: project?.settings, repo_script: false, repo_teardown: false, suggested_check: 'npm test -- --run --maxWorkers=$VIXEN_TEST_PROCESSES' };
+            return {
+                settings: project?.settings,
+                repo_script: false,
+                repo_teardown: false,
+                suggested_check: 'npm test -- --run --maxWorkers=$VIXEN_TEST_PROCESSES',
+                start_snapshots: scenario.startSnapshots ?? null,
+            };
         }
         case 'rename_project': {
             const project = state.projects.find((candidate) => candidate.id === args.id);

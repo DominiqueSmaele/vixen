@@ -4446,6 +4446,44 @@ test('a project’s check is set in its settings, says when it runs, and a failu
     expect(saved.settings).toMatchObject({ check_command: 'npm run lint\nnpm test', check_tries: 5 });
 });
 
+test('a project picks the snapshot its new tasks start with, and a task shows how far the copy is', async () => {
+    const pick = { service: 'postgres', database: 'shop', snapshot: '1765880000000.dump' };
+    const older = { ...pick, snapshot: '1765000000000.dump' };
+    const step = (summary: string, output: string | null): Entry => ({ kind: 'tool', id: 'setup-database', name: 'Setup', summary, input: {}, output, is_error: false });
+    const page = await open({
+        agents: [agent({ id: 'filling', project_id: 'shop', title: 'Add a checkout page', status: 'preparing', base_commit: '' })],
+        transcripts: { filling: [step('Database from the snapshot of shop', null)] },
+        startSnapshots: {
+            service: 'PostgreSQL',
+            snapshots: [
+                { pick, taken_at: '2025-12-16T10:13:20+00:00', size: 1_288_490_189 },
+                { pick: older, taken_at: '2025-12-06T05:46:40+00:00', size: 734_003_200 },
+            ],
+        },
+    });
+    await page.click('[data-project-settings="shop"]');
+    await page.click('[data-ps-section="app"]');
+    expect(await page.visible('#ps-snapshot-row'), 'only for tasks with a database of their own').toBe(false);
+    await page.clickText('.field-label', 'Own database for each agent');
+    await page.waitFor(`document.querySelector('#ps-snapshot-row').offsetParent`, 'the snapshots to pick from');
+    expect(await page.text('#ps-snapshot-label'), 'off unless picked').toBe('None');
+    await page.pick('ps-snapshot', 'postgres/shop/1765880000000.dump');
+    expect(await page.text('#ps-snapshot-label')).toContain('1.2 GB');
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.clickText('#dialog button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('save_project_settings').length === 1`, 'the settings to be saved');
+    expect((await page.calls('save_project_settings'))[0]?.settings).toMatchObject({ own_database: true, start_snapshot: pick });
+
+    await openTask(page, 'filling');
+    await page.waitFor(`document.querySelector('#status-line').innerText.includes('Database from the snapshot of shop…')`, 'the copy to show as under way');
+    const far = step('Database from the snapshot of shop · loading it once for all tasks, 45%', null);
+    await page.emit('agent-entry', { agent_id: 'filling', index: 0, entry: far });
+    await page.waitFor(`document.querySelector('#status-line').innerText.includes('45%')`, 'how far it is');
+    expect(await page.clipped('#status-line')).toEqual([]);
+    await page.emit('agent-entry', { agent_id: 'filling', index: 0, entry: step('Database from the snapshot of shop', 'Done.') });
+    await page.waitFor(`document.querySelector('#status-line').innerText.includes('Setting up the worktree…')`, 'the rest of the setup');
+});
+
 test('a plan reads as Markdown and is approved in the mode picked, edited, or sent back with what should change', async () => {
     const planning = agent({
         id: 'planning',

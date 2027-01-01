@@ -117,6 +117,7 @@ export function project(fields: Partial<Project> = {}): Project {
             setup_script: '',
             teardown_script: '',
             own_database: false,
+            start_snapshot: null,
             dev_command: '',
             auto_start_dev_server: null,
             clone_build_output: true,

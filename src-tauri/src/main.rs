@@ -679,6 +679,21 @@ impl agents::Host for TauriHost {
         Box::pin(async move { manager.create_agent_database(database.port, &database.name).await })
     }
 
+    fn create_filled_database(
+        &self,
+        database: &agents::environment::Database,
+        start: &agents::environment::StartSnapshot,
+        progress: agents::environment::Progress,
+    ) -> engine::tools::BoxFuture<'static, Result<agents::environment::Created, String>> {
+        let manager = self.app.state::<Arc<ServiceManager>>().inner().clone();
+        let (database, start) = (database.clone(), start.clone());
+        Box::pin(async move { manager.create_filled_agent_database(database.port, &database.name, &start, &progress).await })
+    }
+
+    fn start_snapshots_changed(&self, wanted: Vec<agents::environment::StartSnapshot>) {
+        self.app.state::<Arc<ServiceManager>>().keep_templates(wanted);
+    }
+
     fn drop_database(&self, database: &agents::environment::Database) -> engine::tools::BoxFuture<'static, Result<(), String>> {
         let manager = self.app.state::<Arc<ServiceManager>>().inner().clone();
         let database = database.clone();
@@ -826,12 +841,16 @@ struct ProjectSettingsView {
     repo_teardown: bool,
     /// A check guessed from the project's test runner, run in parallel when it can be.
     suggested_check: Option<String>,
+    /// What its tasks' databases can start as a copy of; None without a local MySQL or PostgreSQL.
+    start_snapshots: Option<services::templates::StartSnapshots>,
 }
 
 #[tauri::command]
-fn project_settings(manager: State<Arc<AgentManager>>, project_id: String) -> Result<ProjectSettingsView, String> {
+fn project_settings(manager: State<Arc<AgentManager>>, services: State<Arc<ServiceManager>>, project_id: String) -> Result<ProjectSettingsView, String> {
     let project = manager.projects().into_iter().find(|project| project.id == project_id).ok_or("That project no longer exists.")?;
+    let database = std::fs::read_to_string(project.path.join(".env")).ok().and_then(|env| agents::environment::named_database(&env));
     Ok(ProjectSettingsView {
+        start_snapshots: database.and_then(|database| services.start_snapshots(database.port, &database.name)),
         suggested_check: agents::test_runner::suggested_check(&project.path),
         settings: project.settings,
         repo_script: manager.has_repo_script(&project_id)?,
@@ -2402,6 +2421,7 @@ fn main() {
             });
             // Before anything below puts a new date on a task: those tell it whether the clock can be right.
             agents.clean_up_by_itself();
+            agents.tell_start_snapshots();
             // Copy first: apply_preferences locks the config itself.
             let preferences = config.lock().unwrap().preferences.clone();
             apply_preferences(app.handle(), &agents, &preferences);

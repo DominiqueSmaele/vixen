@@ -34,6 +34,7 @@ mod redo;
 mod rewritten;
 mod setup_scripts;
 mod side;
+mod start_snapshot;
 mod title;
 mod total_limit;
 mod unfinished;
@@ -358,6 +359,10 @@ struct RecordingHost {
     caught: std::sync::OnceLock<Arc<crate::webhooks::WebhookStore>>,
     /// How long making a database takes, as on a busy server.
     create_delay: Mutex<Duration>,
+    /// Why copying a snapshot fails; None while it works.
+    refuses_to_fill: Mutex<Option<String>>,
+    /// The snapshots projects start with, each time the services were told.
+    start_snapshots: Mutex<Vec<Vec<environment::StartSnapshot>>>,
 }
 
 impl Host for RecordingHost {
@@ -388,6 +393,25 @@ impl Host for RecordingHost {
             tokio::time::sleep(delay).await;
             Ok(Created::Made)
         })
+    }
+    fn create_filled_database(
+        &self,
+        database: &environment::Database,
+        start: &environment::StartSnapshot,
+        progress: environment::Progress,
+    ) -> BoxFuture<'static, Result<Created, String>> {
+        progress("loading it once for all tasks, 45%");
+        if let Some(error) = self.refuses_to_fill.lock().unwrap().clone() {
+            return Box::pin(async { Err(error) });
+        }
+        let made = self.create_database(database);
+        if let Some(last) = self.databases.lock().unwrap().last_mut().filter(|last| **last == format!("create {}", database.name)) {
+            last.push_str(&format!(" from {}", start.database));
+        }
+        made
+    }
+    fn start_snapshots_changed(&self, wanted: Vec<environment::StartSnapshot>) {
+        self.start_snapshots.lock().unwrap().push(wanted);
     }
     fn drop_database(&self, database: &environment::Database) -> BoxFuture<'static, Result<(), String>> {
         self.databases.lock().unwrap().push(format!("drop {}", database.name));
