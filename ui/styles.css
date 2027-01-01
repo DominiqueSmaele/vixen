@@ -1967,6 +1967,21 @@ h1 {
     margin-left: 0;
 }
 
+.project-language {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    align-items: flex-start;
+}
+
+.project-language > .field-inline {
+    align-self: stretch;
+}
+
+.field-help.warning {
+    color: var(--amber-text);
+}
+
 /* ---- Settings ------------------------------------------------------------ */
 
 .settings {

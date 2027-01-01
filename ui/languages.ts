@@ -1,11 +1,14 @@
 // Languages: the versions on this Mac in the Services view, which Homebrew installs, updates and
-// removes. Uses call, listen, need, showDialog and toast from app.ts.
+// removes, and the version each project runs with, in its settings. Uses call, listen, need,
+// showDialog and toast from app.ts.
 import type { LanguagesView } from './rust/LanguagesView.ts';
 import type { LanguageView } from './rust/LanguageView.ts';
+import type { ProjectLanguage } from './rust/ProjectLanguage.ts';
 import type { VersionView } from './rust/VersionView.ts';
 import { $, call, closest, copyText, escapeHtml, listen, need, showDialog, toast } from './app.ts';
 import { ContextMenu } from './context-menu.ts';
 import * as Logic from './languages-logic.ts';
+import { selectMenuHtml } from './select-menu.ts';
 
 const languagesState: {
     view: LanguagesView | null;
@@ -24,6 +27,9 @@ const languageColors: Record<string, string> = {
     ruby: 'linear-gradient(135deg, #e0443e, #9b111e)',
     go: 'linear-gradient(135deg, #35c5e0, #007d9c)',
 };
+
+/** What to call after the versions on this Mac changed, while a project's settings are open. */
+let projectSettingsShown: (() => void) | null = null;
 
 // ---- Services view ------------------------------------------------------------
 
@@ -200,6 +206,66 @@ function showVersionMenu(button: HTMLElement, language: LanguageView, version: V
     ]);
 }
 
+// ---- Project settings -----------------------------------------------------------
+
+/**
+ * The language menus in a project's settings, drawn in `element`: what the project asks for, what
+ * runs and what to install. `picks` gives those to save; `close` is for when the dialog goes.
+ */
+function editProjectLanguages(element: HTMLElement, projectId: string, saved: Record<string, string | undefined>): { picks: () => Record<string, string>; close: () => void } {
+    let picks = Logic.withPick(saved, '', Logic.FOLLOW);
+    let asked = 0;
+    const load = async () => {
+        // Only the latest answer counts: picks change faster than they're looked up.
+        const turn = ++asked;
+        const languages = await call<ProjectLanguage[]>('project_languages', { projectId, picks });
+        if (turn === asked && element.isConnected) element.innerHTML = languages.map(projectLanguageHtml).join('');
+    };
+    const reload = () => void load().catch(() => {});
+    element.innerHTML = '<span class="field-help">Looking at the project…</span>';
+    element.onchange = (event) => {
+        const input = closest<HTMLInputElement>(event, '[data-project-language]')?.querySelector<HTMLInputElement>('input[type="hidden"]');
+        const language = closest(event, '[data-project-language]')?.dataset.projectLanguage;
+        if (!input || !language) return;
+        picks = Logic.withPick(picks, language, input.value);
+        reload();
+    };
+    element.onclick = (event) => {
+        const button = closest<HTMLButtonElement>(event, '[data-project-install]');
+        const language = closest(event, '[data-project-language]')?.dataset.projectLanguage;
+        if (!button || !language) return;
+        button.disabled = true;
+        button.textContent = 'Installing…';
+        // Homebrew's steps tell this page to look again, which shows how it ended.
+        installLanguage(language, button.dataset.projectInstall ?? '')
+            .catch(() => {})
+            .finally(reload);
+    };
+    projectSettingsShown = () => {
+        if (!element.querySelector('[data-project-install]:disabled')) reload();
+    };
+    reload();
+    return { picks: () => picks, close: () => (projectSettingsShown = null) };
+}
+
+function projectLanguageHtml(language: ProjectLanguage): string {
+    const missing = Logic.isMissing(language);
+    return `
+        <div class="project-language" data-project-language="${escapeHtml(language.id)}">
+            <div class="field-inline">
+                <span class="field-text"><span class="field-label">${escapeHtml(language.name)}</span><span class="field-help ${missing ? 'warning' : ''}">${escapeHtml(Logic.projectLanguageText(language))}</span></span>
+                ${selectMenuHtml({ id: `ps-language-${language.id}`, name: language.name, value: language.pick ?? Logic.FOLLOW, options: Logic.pickOptions(language) })}
+            </div>
+            ${
+                language.install
+                    ? `<button type="button" class="button" data-project-install="${escapeHtml(language.install)}">Install ${escapeHtml(language.name)} ${escapeHtml(language.install)}</button>`
+                    : missing
+                      ? '<span class="field-help">Homebrew doesn’t have it. Pick another version.</span>'
+                      : ''
+            }
+        </div>`;
+}
+
 // ---- Events -----------------------------------------------------------------------
 
 async function initLanguages(): Promise<void> {
@@ -230,7 +296,8 @@ async function initLanguages(): Promise<void> {
     });
     await listen('languages-changed', () => {
         if ($('#view-services.active')) void loadLanguages().catch(() => {});
+        projectSettingsShown?.();
     });
 }
 
-export { initLanguages };
+export { editProjectLanguages, initLanguages };

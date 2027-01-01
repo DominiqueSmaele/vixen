@@ -20,6 +20,7 @@ import type { FileDiff } from '../rust/FileDiff.ts';
 import type { FoundProject } from '../rust/FoundProject.ts';
 import type { LanguagesView } from '../rust/LanguagesView.ts';
 import type { LanguageJob } from '../rust/LanguageJob.ts';
+import type { ProjectLanguage } from '../rust/ProjectLanguage.ts';
 import type { Kind } from '../rust/Kind.ts';
 import type { MailDetail } from '../rust/MailDetail.ts';
 import type { MailSummary } from '../rust/MailSummary.ts';
@@ -524,6 +525,22 @@ function installLanguage(id: unknown, line: unknown): Promise<null> {
             }));
             done(null);
         }, 400);
+    });
+}
+
+/** What shop runs with: it asks for PHP 8.3, which Herd has, and for Node 22, which isn't here until it's installed. */
+function projectLanguages(picks: Record<string, string>): ProjectLanguage[] {
+    return languages.languages.map((one) => {
+        const options = one.versions.map((version) => ({ id: version.id, label: `${version.version} from ${version.source}` }));
+        const pick = picks[one.id] ?? null;
+        const shown = { id: one.id, name: one.name, pick, options, asked: null, version: null, install: null };
+        if (pick === 'shell') return { ...shown, state: 'shell' };
+        if (pick) return { ...shown, state: 'own', version: options.find((option) => option.id === pick)?.label ?? null };
+        if (one.id === 'php') return { ...shown, asked: { file: 'composer.json', text: '~8.3.0', understood: true }, state: 'own', version: '8.3.20 from Herd' };
+        if (one.id !== 'node') return { ...shown, state: 'shell' };
+        const asked = { file: '.nvmrc', text: '22.21', understood: true };
+        const here = options.find((option) => option.id === 'homebrew:22');
+        return here ? { ...shown, asked, state: 'own', version: here.label } : { ...shown, asked, state: 'none_fits', install: '22' };
     });
 }
 
@@ -1175,6 +1192,8 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
             return servicesNow();
         case 'list_languages':
             return languages;
+        case 'project_languages':
+            return projectLanguages(args.picks as Record<string, string>);
         case 'refresh_languages':
             languages = { ...languages, listed: true };
             return null;

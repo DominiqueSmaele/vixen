@@ -78,7 +78,7 @@ MySQL, PostgreSQL, Redis, Memcached, Meilisearch, Typesense, MongoDB and S3 stor
 - Start and stop each one, or have it start with Vixen. Run several versions side by side.
 - Copy the `.env` lines for your project and read the logs.
 - Browse databases, open them in TablePlus, Sequel Ace or Postico, and take snapshots you can restore.
-- **Languages:** see every version of PHP, Node, Python, Ruby and Go on your Mac, and install, update and remove Homebrew's. Each project runs on the version its own files ask for, such as `.nvmrc` or `composer.json`, in everything Vixen starts for it. Versions from Herd, nvm, mise and other tools are used, never changed.
+- **Languages:** see every version of PHP, Node, Python, Ruby and Go on your Mac, and install, update and remove Homebrew's. Each project runs on the version its own files ask for, such as `.nvmrc` or `composer.json`, in everything Vixen starts for it; its settings show which that is and let you pick another. Versions from Herd, nvm, mise and other tools are used, never changed.
 
 Close the window and Vixen keeps running in the menu bar, with your services and agents still going. Its menu shows how much of your Claude and Codex plans' session and weekly limits is used, and when they reset.
 

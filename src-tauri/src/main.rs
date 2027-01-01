@@ -866,6 +866,12 @@ async fn remove_language(manager: State<'_, Arc<AgentManager>>, language: String
     manager.remove_language(&language, &id, even_in_use).await
 }
 
+/// What a project runs with of each language, with the picks on the screen.
+#[tauri::command]
+async fn project_languages(manager: State<'_, Arc<AgentManager>>, project_id: String, picks: languages::Picks) -> Result<Vec<languages::ProjectLanguage>, String> {
+    manager.project_languages(&project_id, &picks).await
+}
+
 /// The project's own `.env`, in its main checkout, for the editor.
 #[tauri::command]
 fn project_env(manager: State<Arc<AgentManager>>, project_id: String) -> Result<project_env::ProjectEnv, String> {
@@ -2674,6 +2680,7 @@ fn main() {
             install_language,
             update_language,
             remove_language,
+            project_languages,
             project_env,
             save_project_env,
             agent_dev_server,

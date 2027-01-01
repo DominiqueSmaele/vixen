@@ -11,6 +11,7 @@ import { cancelDictation, dictateOnlyIn, dictationButtonHtml, toggleDictation } 
 import { diffTableHtml, drawsSideBySide, shownDiff, toggleWhitespace, whitespaceAsked } from './diff.ts';
 import * as Attachments from './attachments.ts';
 import { attachable, fileSize } from './attachments-logic.ts';
+import { editProjectLanguages } from './languages.ts';
 import { look } from './look.ts';
 import { canEdit } from './edit-file-logic.ts';
 import { rememberScroll, withoutUnsaved, worktreeGone } from './edit-file.ts';
@@ -1304,6 +1305,7 @@ const PROJECT_SECTIONS = [
     { id: 'permissions', label: 'Permissions' },
     { id: 'worktrees', label: 'Worktrees' },
     { id: 'app', label: 'App' },
+    { id: 'languages', label: 'Languages' },
     { id: 'git', label: 'Checks and Git' },
     { id: 'actions', label: 'Actions' },
 ];
@@ -1450,6 +1452,10 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
                     <input type="checkbox" role="switch" id="ps-db" ${settings.own_database ? 'checked' : ''}>
                 </label>
                 </section>
+                <section class="form-stack" id="ps-section-languages" hidden>
+                <span class="field-help">For all that runs in this project, its tasks included.</span>
+                <div class="form-stack" id="ps-languages"></div>
+                </section>
                 <section class="form-stack" id="ps-section-git" hidden>
                 <div class="field">
                     <label class="field-label" for="ps-check">Check</label>
@@ -1508,6 +1514,7 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
         if (section) showProjectSection(section);
     };
     const actions = editActions(need('#ps-actions'), settings.actions ?? []);
+    const languages = editProjectLanguages(need('#ps-languages'), project.id, settings.languages);
     const prefixFrom = need<HTMLInputElement>('#ps-prefix-from');
     const prefix = need<HTMLInputElement>('#ps-prefix');
     prefixFrom.onchange = () => {
@@ -1524,6 +1531,7 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
         };
     const result = await dialog;
     actions.close();
+    languages.close();
     if (!result) return;
     const list = (id: string) =>
         ($<HTMLTextAreaElement>(id)?.value ?? '')
@@ -1544,7 +1552,7 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
         check_tries: Number($<HTMLInputElement>('#ps-check-tries')?.value ?? 3),
         merge_method: $<HTMLInputElement>('#ps-merge')?.value ?? '',
         actions: actions.typed(),
-        languages: settings.languages,
+        languages: languages.picks(),
         defaults: {
             model: ProjectDefaults.modelPickOf(need<HTMLInputElement>('#ps-model').value),
             effort: ProjectDefaults.pickOf(need<HTMLInputElement>('#ps-effort').value),

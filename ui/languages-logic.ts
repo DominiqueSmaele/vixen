@@ -1,8 +1,14 @@
-// Pure helpers for the languages in the Services view. No DOM, no Tauri, so they can be tested
-// without a browser.
+// Pure helpers for languages: the versions in the Services view and a project's picks. No DOM,
+// no Tauri, so they can be tested without a browser.
 import type { LanguageJob } from './rust/LanguageJob.ts';
 import type { LanguageView } from './rust/LanguageView.ts';
+import type { ProjectLanguage } from './rust/ProjectLanguage.ts';
 import type { VersionView } from './rust/VersionView.ts';
+
+/** The pick that leaves a language to the login shell. `languages/mod.rs` has the same. */
+const AS_SHELL = 'shell';
+/** The menu value without a pick: the project's own files decide. */
+const FOLLOW = '';
 
 /** `Shop`, `Shop and Blog`, or `Shop, Blog and Docs`. */
 function listed(names: string[]): string {
@@ -58,4 +64,35 @@ function inUseWarning(version: VersionView): string | null {
     return version.used_by.length ? `${listed(version.used_by)} ${version.used_by.length === 1 ? 'runs' : 'run'} on it.` : null;
 }
 
-export { dropsText, inUseWarning, isBusy, jobText, updateLabel, versionNotes, versionsToShow };
+/** What a project can run a language with: what it asks for, the login shell's, or a version. */
+function pickOptions(language: ProjectLanguage): { value: string; label: string }[] {
+    const versions = language.options.map(({ id, label }) => ({ value: id, label }));
+    return [{ value: FOLLOW, label: 'As the project asks' }, { value: AS_SHELL, label: 'Your login shell’s' }, ...versions];
+}
+
+/** What a project runs a language with and why, under its name. */
+function projectLanguageText(language: ProjectLanguage): string {
+    const { asked, state, version, name } = language;
+    const wants = asked ? `Asks for ${asked.text} in ${asked.file}` : '';
+    const shell = 'Runs your login shell’s';
+    const then = (runs: string) => (wants ? `${wants}. ${runs}.` : `${runs}.`);
+    if (state === 'gone') return 'The version you picked isn’t installed, so nothing runs.';
+    if (state === 'none_fits') return `${wants}, which isn’t installed. ${shell}.`;
+    if (state === 'own') return then(`Runs ${language.pick ? 'your pick, ' : ''}${version ?? name}`);
+    if (state === 'shell_fits') return then(`${shell} ${version ?? name}`);
+    if (asked && !asked.understood && !language.pick) return `${wants}, which Vixen can’t read. ${shell}.`;
+    return then(shell);
+}
+
+/** Whether something is missing that the user should see to. */
+function isMissing(language: ProjectLanguage): boolean {
+    return language.state === 'gone' || language.state === 'none_fits';
+}
+
+/** The picks to save, after the user picked `value` for `language`. */
+function withPick(picks: Record<string, string | undefined>, language: string, value: string): Record<string, string> {
+    const kept = Object.entries(picks).filter((entry): entry is [string, string] => entry[0] !== language && entry[1] !== undefined);
+    return Object.fromEntries(value === FOLLOW ? kept : [...kept, [language, value]]);
+}
+
+export { AS_SHELL, dropsText, FOLLOW, inUseWarning, isBusy, isMissing, jobText, pickOptions, projectLanguageText, updateLabel, versionNotes, versionsToShow, withPick };

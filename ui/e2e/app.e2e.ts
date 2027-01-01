@@ -397,7 +397,7 @@ test('a project’s settings show one section at a time, each in full, and keep 
     await openTask(page, 'ready');
     await page.click('.side-panel [data-action="project-settings"]');
     const sections = await page.eval<string[]>(`[...document.querySelectorAll('[data-ps-section]')].map((button) => button.dataset.psSection)`);
-    expect(sections).toEqual(['agents', 'permissions', 'worktrees', 'app', 'git', 'actions']);
+    expect(sections).toEqual(['agents', 'permissions', 'worktrees', 'app', 'languages', 'git', 'actions']);
     await page.waitFor(`document.querySelector('.dialog').getAnimations().length === 0`, 'the dialog to finish opening');
     const before = await page.box('.dialog');
     for (const section of sections) {
@@ -1218,6 +1218,28 @@ test('removing a version that runs something says what, and waits for a yes', as
     await page.clickText('#dialog-actions button', 'Remove Anyway');
     await page.waitFor(`!document.querySelector('[data-version="homebrew:8.4"]')`, 'it to go');
     expect(await page.calls('remove_language')).toEqual([{ language: 'php', id: 'homebrew:8.4', evenInUse: true }]);
+});
+
+test('a project’s settings show what each language runs on, install what’s missing and save a pick', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await openTask(page, 'ready');
+    await page.click('.side-panel [data-action="project-settings"]');
+    await page.click('[data-ps-section="languages"]');
+    await page.waitFor(
+        `document.querySelector('[data-project-language="php"]')?.innerText.includes('Asks for ~8.3.0 in composer.json. Runs 8.3.20 from Herd.')`,
+        'what PHP runs on',
+    );
+    expect(await page.text('[data-project-language="node"]')).toContain('which isn’t installed');
+    await page.clickText('[data-project-language="node"] button', 'Install Node 22');
+    await page.waitFor(`document.querySelector('[data-project-language="node"]')?.innerText.includes('Runs 22.21.0 from Homebrew.')`, 'the new Node to fit');
+
+    await page.click('[data-project-language="php"] [data-select-toggle]');
+    await page.clickText('[data-project-language="php"] .dropdown-option', '8.4.12 from Homebrew');
+    await page.waitFor(`document.querySelector('[data-project-language="php"]')?.innerText.includes('Runs your pick, 8.4.12')`, 'the pick');
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.clickText('#dialog-actions button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('save_project_settings').length === 1`, 'the settings to be saved');
+    expect((await page.calls('save_project_settings'))[0]).toMatchObject({ settings: { languages: { php: 'homebrew:8.4' } } });
 });
 
 test('each button in the sidebar footer shows its view', async () => {

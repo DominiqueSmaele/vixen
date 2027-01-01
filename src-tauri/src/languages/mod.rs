@@ -22,7 +22,7 @@ pub mod view;
 
 pub use asked::Ask;
 pub use found::{Found, Places, Source};
-pub use view::{LanguagesView, Users};
+pub use view::{LanguagesView, ProjectLanguage, Users};
 
 use crate::agents::shell_env;
 use found::Programs;

@@ -3,7 +3,7 @@
 //! place can forget the versions; `crate::languages` decides which they are.
 
 use super::{AgentManager, Entry, Project};
-use crate::languages::{self, Choice, Language, Languages, LanguagesView, Users, view::note_users};
+use crate::languages::{self, Choice, Language, Languages, LanguagesView, ProjectLanguage, Users, view::note_users};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -117,6 +117,14 @@ impl AgentManager {
     pub async fn remove_language(&self, language: &str, id: &str, even_in_use: bool) -> Result<(), String> {
         let languages = self.known_languages()?;
         languages.remove(language, id, even_in_use, || self.users_of(&languages, language, id)).await
+    }
+
+    /// What a project runs with of each language, for its settings. `picks` are those on the
+    /// screen, which may not be saved yet.
+    pub async fn project_languages(&self, id: &str, picks: &languages::Picks) -> Result<Vec<ProjectLanguage>, String> {
+        languages::check_picks(picks)?;
+        let project = self.project(id)?;
+        Ok(self.known_languages()?.project_view(picks, &project.path, &self.login_env()).await)
     }
 
     /// The arguments for the terminal's `shell`, so the versions in `env` stay first in it, and

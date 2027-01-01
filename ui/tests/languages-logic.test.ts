@@ -1,4 +1,5 @@
 import { expect, test } from 'vitest';
+import type { ProjectLanguage } from '../rust/ProjectLanguage.ts';
 import * as Logic from '../languages-logic.ts';
 import { language, languageVersion } from './fixtures.ts';
 
@@ -35,4 +36,42 @@ test('an update that moves to another line says so, and a version in use asks fi
     expect(Logic.inUseWarning(languageVersion())).toBeNull();
     expect(Logic.inUseWarning(languageVersion({ used_by: ['Shop'] }))).toBe('Shop runs on it.');
     expect(Logic.inUseWarning(languageVersion({ used_by: ['Shop', 'Blog'] }))).toBe('Shop and Blog run on it.');
+});
+
+const node = (change: Partial<ProjectLanguage> = {}): ProjectLanguage => ({
+    id: 'node',
+    name: 'Node',
+    asked: null,
+    pick: null,
+    state: 'shell',
+    version: null,
+    options: [],
+    install: null,
+    ...change,
+});
+const asked = { file: '.nvmrc', text: '22', understood: true };
+
+test('a project’s language says what was asked, where, and what runs', () => {
+    const text = (change: Partial<ProjectLanguage>) => Logic.projectLanguageText(node(change));
+    expect(text({})).toBe('Runs your login shell’s.');
+    expect(text({ asked, state: 'own', version: '22.14.0 from nvm' })).toBe('Asks for 22 in .nvmrc. Runs 22.14.0 from nvm.');
+    expect(text({ asked, state: 'shell_fits', version: '22.14.0' })).toBe('Asks for 22 in .nvmrc. Runs your login shell’s 22.14.0.');
+    expect(text({ asked, state: 'none_fits' })).toBe('Asks for 22 in .nvmrc, which isn’t installed. Runs your login shell’s.');
+    expect(text({ asked: { ...asked, understood: false } })).toBe('Asks for 22 in .nvmrc, which Vixen can’t read. Runs your login shell’s.');
+});
+
+test('a pick says what it overrules, and one that’s gone that nothing runs', () => {
+    const text = (change: Partial<ProjectLanguage>) => Logic.projectLanguageText(node(change));
+    expect(text({ asked, pick: 'homebrew:20', state: 'own', version: '20.1.0 from Homebrew' })).toBe('Asks for 22 in .nvmrc. Runs your pick, 20.1.0 from Homebrew.');
+    expect(text({ asked, pick: 'shell' })).toBe('Asks for 22 in .nvmrc. Runs your login shell’s.');
+    const gone = node({ pick: 'homebrew:20', state: 'gone' });
+    expect(Logic.projectLanguageText(gone)).toBe('The version you picked isn’t installed, so nothing runs.');
+    expect(Logic.isMissing(gone)).toBe(true);
+    expect(Logic.isMissing(node())).toBe(false);
+});
+
+test('a project’s picks change one language at a time, and follow the project without one', () => {
+    expect(Logic.withPick({ php: 'herd:8.3', rust: 'later' }, 'node', 'nvm:22.14.0')).toEqual({ php: 'herd:8.3', rust: 'later', node: 'nvm:22.14.0' });
+    expect(Logic.withPick({ php: 'herd:8.3', node: 'shell' }, 'node', Logic.FOLLOW)).toEqual({ php: 'herd:8.3' });
+    expect(Logic.pickOptions(node({ options: [{ id: 'nvm:22.14.0', label: '22.14.0 from nvm' }] })).map((option) => option.value)).toEqual(['', 'shell', 'nvm:22.14.0']);
 });

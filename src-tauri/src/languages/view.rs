@@ -1,8 +1,9 @@
-//! What the screen shows of languages: the versions on this Mac and in Homebrew, and what runs
-//! on them.
+//! What the screen shows of languages: the versions on this Mac and in Homebrew, and what each
+//! project runs with.
 
 use super::homebrew::LanguageJob;
-use super::{Choice, Found, Language, Languages, Outcome, Source};
+use super::versions::Fit;
+use super::{Choice, Found, Language, Languages, Outcome, Picks, Source};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -58,6 +59,55 @@ pub struct AvailableView {
     pub version: String,
     pub drops_on: Option<String>,
     pub job: Option<LanguageJob>,
+}
+
+/// What a project runs with of one language, for its settings.
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct ProjectLanguage {
+    pub id: String,
+    pub name: String,
+    pub asked: Option<AskedView>,
+    /// What the user picked; None follows what the project asks for.
+    pub pick: Option<String>,
+    pub state: ProjectLanguageState,
+    /// The version it runs with, when Vixen knows.
+    pub version: Option<String>,
+    /// The versions to pick from.
+    pub options: Vec<PickView>,
+    /// The line to install when what's asked or picked isn't here.
+    pub install: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+pub struct AskedView {
+    /// The file that asks, as `.nvmrc`.
+    pub file: String,
+    pub text: String,
+    /// Vixen knows what it means.
+    pub understood: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+pub struct PickView {
+    pub id: String,
+    /// `22.14.0 from nvm`.
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectLanguageState {
+    /// The login shell's, as nothing asks for another.
+    Shell,
+    /// The login shell's, which is one the project takes.
+    ShellFits,
+    /// A version of its own.
+    Own,
+    /// None here fits what it asks for, so the login shell's.
+    NoneFits,
+    /// The one picked is gone, so nothing runs.
+    Gone,
 }
 
 /// What uses a version, by language and id.
@@ -133,13 +183,80 @@ impl Languages {
             job: managed.then(|| self.homebrew.job(found.language, &line)).flatten(),
         }
     }
+
+    /// What the project in `folder` runs with, for its settings. Asks Homebrew for its list when
+    /// something is missing, to offer it.
+    pub async fn project_view(&self, picks: &Picks, folder: &Path, env: &[(String, String)]) -> Vec<ProjectLanguage> {
+        let choices = self.choices(picks, folder, env);
+        let missing = choices.iter().any(|choice| matches!(choice.outcome, Outcome::NoneFits | Outcome::Gone(_)));
+        if missing && self.has_homebrew() && self.homebrew.formulas().is_none() {
+            // Without the list there's nothing to offer; what is missing is still said.
+            let _ = self.refresh_formulas(false).await;
+        }
+        let found = self.found(env);
+        choices.iter().map(|choice| self.project_language(choice, picks, &found)).collect()
+    }
+
+    fn project_language(&self, choice: &Choice, picks: &Picks, found: &[Found]) -> ProjectLanguage {
+        let language = choice.language;
+        let label = |one: &Found| format!("{} from {}", one.shown(), one.source.name());
+        let (state, version) = match &choice.outcome {
+            Outcome::AsShell => (ProjectLanguageState::Shell, None),
+            Outcome::ShellFits(version, one) => (ProjectLanguageState::ShellFits, Some(one.as_ref().map_or_else(|| version.clone(), Found::shown))),
+            Outcome::Found(one) => (ProjectLanguageState::Own, Some(label(one))),
+            Outcome::NoneFits => (ProjectLanguageState::NoneFits, None),
+            Outcome::Gone(_) => (ProjectLanguageState::Gone, None),
+        };
+        let mut options: Vec<PickView> = found.iter().filter(|one| one.language == language).map(|one| PickView { id: one.id(), label: label(one) }).collect();
+        if let Outcome::Gone(pick) = &choice.outcome {
+            // Kept in the menu, so saving the rest of the settings doesn't change it.
+            let (source, version) = pick.split_once(':').unwrap_or(("", pick));
+            let known = Source::from_id(source).map(Source::name);
+            let from = known.unwrap_or(source);
+            options.insert(0, PickView { id: pick.clone(), label: format!("{version} from {from} (missing)") });
+        }
+        ProjectLanguage {
+            id: language.id().into(),
+            name: language.name().into(),
+            asked: choice.asked.as_ref().map(|asked| AskedView { file: asked.file.into(), text: asked.text.clone(), understood: asked.wanted.is_some() }),
+            pick: picks.get(language.id()).cloned(),
+            state,
+            version,
+            options,
+            install: self.to_install(choice),
+        }
+    }
+
+    /// The line of Homebrew's that gives a project what it misses: the one picked, or the newest
+    /// that fits what it asks for.
+    fn to_install(&self, choice: &Choice) -> Option<String> {
+        let formulas = self.homebrew.formulas()?;
+        let offered = formulas.iter().filter(|formula| formula.language == choice.language && !formula.dropped);
+        match (&choice.outcome, &choice.asked) {
+            (Outcome::Gone(pick), _) => {
+                let line = pick.strip_prefix("homebrew:")?;
+                offered.map(super::homebrew::Formula::line).find(|offered| offered == line)
+            }
+            (Outcome::NoneFits, Some(asked)) => {
+                let wanted = asked.wanted.as_ref()?;
+                let fit = |formula: &super::homebrew::Formula| -> Option<Fit> { wanted.fit(formula.version, choice.language.line_parts()) };
+                offered.filter_map(|formula| Some((fit(formula)?, formula))).max_by_key(|(fit, formula)| (*fit, formula.version)).map(|(_, formula)| formula.line())
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::AS_SHELL;
     use super::super::homebrew::tests::fake_homebrew;
     use super::super::tests::{Mac, picks};
     use super::*;
+
+    fn of(view: &[ProjectLanguage], id: &str) -> ProjectLanguage {
+        view.iter().find(|one| one.id == id).unwrap().clone()
+    }
 
     #[tokio::test]
     async fn lists_what_is_here_with_its_updates_and_users_and_what_homebrew_has_besides() {
@@ -164,6 +281,29 @@ mod tests {
         assert_eq!(node.available.iter().map(|one| one.line.as_str()).collect::<Vec<_>>(), ["22"], "26 comes with an update, 20 is gone from Homebrew");
         let php = view.languages.iter().find(|language| language.id == "php").unwrap();
         assert_eq!((php.versions[0].update.as_deref(), php.versions[0].moves_to.as_deref(), php.versions[0].drops_on.as_deref()), (Some("8.3.20"), None, Some("2028-12-31")));
+    }
+
+    #[tokio::test]
+    async fn a_projects_settings_say_what_was_asked_what_runs_and_what_to_install() {
+        let mac = Mac::new("project-view");
+        fake_homebrew(&mac);
+        mac.brew("php@8.3", "8.3.1", Language::Php);
+        let languages = mac.languages();
+        let folder = mac.project(&[(".nvmrc", "22.1.0"), ("composer.json", r#"{"require": {"php": "^8.2"}}"#), (".python-version", "pypy3.10")]);
+        let view = languages.project_view(&Picks::new(), &folder, &mac.env()).await;
+        let node = of(&view, "node");
+        assert_eq!((node.state, node.install.as_deref()), (ProjectLanguageState::NoneFits, Some("22")));
+        let php = of(&view, "php");
+        assert_eq!((php.state, php.version.as_deref()), (ProjectLanguageState::Own, Some("8.3.1 from Homebrew")));
+        assert_eq!(php.asked, Some(AskedView { file: "composer.json".into(), text: "^8.2".into(), understood: true }));
+        let python = of(&view, "python");
+        assert_eq!((python.state, python.asked.map(|asked| asked.understood)), (ProjectLanguageState::Shell, Some(false)));
+
+        let view = languages.project_view(&picks(&[("node", "homebrew:20"), ("php", AS_SHELL)]), &folder, &mac.env()).await;
+        let node = of(&view, "node");
+        assert_eq!((node.state, node.install), (ProjectLanguageState::Gone, None), "Homebrew has no 20 any more");
+        assert_eq!(node.options[0], PickView { id: "homebrew:20".into(), label: "20 from Homebrew (missing)".into() });
+        assert_eq!(of(&view, "php").state, ProjectLanguageState::Shell);
     }
 
     #[test]
