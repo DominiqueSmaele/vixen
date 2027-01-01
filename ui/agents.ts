@@ -64,7 +64,7 @@ import * as Settings from './settings-logic.ts';
 import { focusSettingsSearch } from './settings-search.ts';
 import { sendHint, sendsMessage } from './sending.ts';
 import * as ProjectDefaults from './project-defaults-logic.ts';
-import { openSettingsSection, takeTemplates } from './settings.ts';
+import { chosenApps, openSettingsSection, takeTemplates } from './settings.ts';
 import { limitLine } from './spending-limit-logic.ts';
 import { doneStopping, isStopping, stopAgent } from './stopping.ts';
 import { providerIcon } from './provider-icons.ts';
@@ -3771,7 +3771,9 @@ async function attachFiles(form: HTMLElement, picked: Attachments.PickedFile[]):
     const waiting = await Promise.all(take.map((file) => Attachments.waitFor(file, () => settleAttachments(key))));
     // One may have turned out unreadable while the others were read.
     agentState.attachments[key] = [...(agentState.attachments[key] ?? []), ...waiting].filter(isAttached);
-    refreshAttachments(form);
+    // The message box may have been drawn again meanwhile, as when the conversation loaded.
+    if (form.isConnected) refreshAttachments(form);
+    else settleAttachments(key);
 }
 
 /** Show that a file of composer `key` is all there, or drop it when it couldn't be read. */
@@ -5169,8 +5171,8 @@ async function initAgents(): Promise<void> {
 // ---- Right-click menus ----------------------------------------------------------------------
 
 const openInItems = (open: (target: string) => unknown, disabled = false): MenuEntry[] => [
-    { label: 'Open in VS Code', icon: agentIcons.editor, disabled, run: () => open('editor') },
-    { label: 'Open in Terminal', icon: agentIcons.terminal, disabled, run: () => open('terminal') },
+    { label: Agents.openInLabel(chosenApps().editor, 'Editor'), icon: agentIcons.editor, disabled, run: () => open('editor') },
+    { label: Agents.openInLabel(chosenApps().terminal, 'Terminal'), icon: agentIcons.terminal, disabled, run: () => open('terminal') },
     { label: 'Show in Finder', icon: agentIcons.folder, disabled, run: () => open('finder') },
 ];
 

@@ -1,6 +1,8 @@
 // Vixen's own right-click menu. The web view's menu (Reload, Inspect Element) is replaced
 // everywhere; each view registers what its elements offer with ContextMenu.register.
 // `as const` keeps it the literal '-' rather than any string inside ContextMenu.
+import { onUserScroll } from './user-scroll.ts';
+
 const SEPARATOR = '-' as const;
 const CHECK = '<svg viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>';
 
@@ -331,14 +333,10 @@ export function installContextMenu() {
     );
     window.addEventListener('blur', close);
     window.addEventListener('resize', close);
-    document.addEventListener(
-        'scroll',
-        (event) => {
-            // A menu taller than the window scrolls itself; anything else that scrolls leaves it behind.
-            if (event.target !== menu) close();
-        },
-        true,
-    );
+    onUserScroll((event) => {
+        // A menu taller than the window scrolls itself; anything else that scrolls leaves it behind.
+        if (event.target !== menu) close();
+    });
 }
 
 export const ContextMenu = { SEPARATOR, tidy, join, place, register, offerEverywhere, open, openOver, openUnder, close, copyQuietly, linkAndSelectionItems };

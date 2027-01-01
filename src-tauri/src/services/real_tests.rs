@@ -217,6 +217,37 @@ async fn real_services_postgres_restores_a_snapshot_while_an_app_is_connected_an
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "installs PostgreSQL with Homebrew and runs it; npm run test:services"]
+async fn real_services_postgres_restores_a_snapshot_to_the_role_the_app_signs_in_as() {
+    let (manager, dir) = manager("pg-owner");
+    running(&manager, "postgres").await;
+    sql(&manager, "postgres", "postgres", "CREATE ROLE shop LOGIN").await;
+    sql(&manager, "postgres", "postgres", "CREATE ROLE reports LOGIN").await;
+    sql(&manager, "postgres", "postgres", "CREATE DATABASE shop OWNER shop").await;
+    sql(&manager, "postgres", "postgres", "REVOKE ALL ON DATABASE shop FROM PUBLIC").await;
+    sql(&manager, "postgres", "postgres", "GRANT CONNECT ON DATABASE shop TO reports").await;
+    sql(&manager, "postgres", "shop", "SET ROLE shop; CREATE TABLE orders (id INT); INSERT INTO orders VALUES (1); GRANT SELECT ON orders TO reports;").await;
+    let snapshot = manager.take_snapshot("postgres", "shop").await.unwrap();
+
+    manager.restore_snapshot("postgres", "shop", &snapshot.id).await.unwrap();
+    let owns = "SELECT tableowner || ' ' || (SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'shop') FROM pg_tables WHERE tablename = 'orders'";
+    assert_eq!(sql(&manager, "postgres", "shop", owns).await, "shop shop");
+    let may = "SELECT has_table_privilege('reports', 'orders', 'SELECT')::text || has_database_privilege('reports', 'shop', 'CONNECT')::text || \
+               has_database_privilege('reports', 'shop', 'TEMP')::text";
+    assert_eq!(sql(&manager, "postgres", "shop", may).await, "truetruefalse", "who may use it is as it was");
+    sql(&manager, "postgres", "shop", "SET ROLE shop; INSERT INTO orders VALUES (2); CREATE TABLE later (id INT);").await;
+
+    // A role that's gone since doesn't keep the snapshot from loading.
+    sql(&manager, "postgres", "shop", "DROP OWNED BY reports").await;
+    sql(&manager, "postgres", "shop", "DROP ROLE reports").await;
+    manager.restore_snapshot("postgres", "shop", &snapshot.id).await.unwrap();
+    assert_eq!(sql(&manager, "postgres", "shop", "SELECT string_agg(id::text, ',') FROM orders").await, "1");
+
+    stopped(&manager, "postgres").await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "installs PostgreSQL with Homebrew and runs it; npm run test:services"]
 async fn real_services_postgres_stops_at_once_and_cleanly_while_an_app_is_connected() {
     let (manager, dir) = manager("pg-stop");
     running(&manager, "postgres").await;

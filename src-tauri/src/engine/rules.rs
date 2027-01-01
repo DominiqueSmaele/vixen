@@ -68,7 +68,8 @@ impl Rules {
             Vec::new()
         };
         let plain: Vec<Value> = within.iter().filter_map(|part| tools::plain_git(part)).chain(within.iter().cloned()).map(|part| json!({ "command": part })).collect();
-        let refuses = |rule: &String, part: &Value| matching(rule, part) || parse(rule).is_ok_and(|rule| rule.denies_too(name, part, root));
+        let refuses =
+            |rule: &String, part: &Value| matching(rule, part) || parse(rule).is_ok_and(|rule| rule.names_as_written(name, part, root) || rule.denies_too(name, part, root));
         if let Some(rule) = self.deny.iter().find(|rule| parts.iter().chain(&plain).any(|part| refuses(rule, part))) {
             return Some(Ruling::Deny(rule.clone()));
         }
@@ -137,7 +138,17 @@ impl Rule<'_> {
             ("Read", "Grep") if input["path"].as_str().is_some_and(|path| !path.trim().is_empty()) => "path",
             _ => return false,
         };
-        Self { tool: self.tool, pattern: Some(pattern) }.matches(self.tool, &json!({ "file_path": input[key] }), root)
+        let rule = Self { tool: self.tool, pattern: Some(pattern) };
+        let file = json!({ "file_path": input[key] });
+        rule.matches(self.tool, &file, root) || rule.names_as_written(self.tool, &file, root)
+    }
+
+    /// Whether a denied path is the one the call names, when that's a link: what it leads to has
+    /// another name, which `matches` goes by. Only to refuse: what a link leads to is what an
+    /// allowed call would reach.
+    fn names_as_written(&self, name: &str, input: &Value, root: &Path) -> bool {
+        let Some(pattern) = self.pattern.filter(|_| self.tool == name && !matches!(name, "Bash" | "WebFetch" | "WebSearch")) else { return false };
+        input[path_key(name)].as_str().is_some_and(|path| matches_path(pattern, &on_paper(path, root)))
     }
 
     /// Whether the rule is about this call, or this one command of a command line.
@@ -166,19 +177,12 @@ impl Rule<'_> {
                         let domain = domain.trim().to_ascii_lowercase();
                         host(&url).is_some_and(|host| host == domain || host.ends_with(&format!(".{domain}")))
                     }
-                    None => glob(pattern, &url, false),
+                    // Also as it's fetched: `https:example.com` is https://example.com/.
+                    None => glob(pattern, &url, false) || reqwest::Url::parse(&url).is_ok_and(|url| glob(pattern, url.as_str(), false)),
                 }
             }
             "WebSearch" => glob(pattern, &text("query"), false),
-            _ => {
-                let path = relative(&text(if matches!(name, "Glob" | "Grep") { "path" } else { "file_path" }), root);
-                if pattern.contains('/') {
-                    glob(pattern.trim_start_matches("./"), &path, true)
-                } else {
-                    // Like .gitignore: a name alone matches in any folder.
-                    path.split('/').any(|part| glob(pattern, part, true))
-                }
-            }
+            _ => matches_path(pattern, &relative(&text(path_key(name)), root)),
         }
     }
 }
@@ -195,25 +199,45 @@ fn file_parts(input: &Value) -> Vec<Value> {
     input["file_path"].as_str().into_iter().chain(paths.iter().filter_map(Value::as_str)).map(|path| json!({ "file_path": path })).collect()
 }
 
+/// Which of a file tool's inputs names its file or folder.
+fn path_key(tool: &str) -> &'static str {
+    if matches!(tool, "Glob" | "Grep") { "path" } else { "file_path" }
+}
+
+fn matches_path(pattern: &str, path: &str) -> bool {
+    if pattern.contains('/') {
+        glob(pattern.trim_start_matches("./"), path, true)
+    } else {
+        // Like .gitignore: a name alone matches in any folder.
+        path.split('/').any(|part| glob(pattern, part, true))
+    }
+}
+
 /// A path as the rules see it: relative to the worktree, as the tools will find it, so
 /// `x/../.env`, `config//secrets.yml` or the worktree's path through a link (/var is
 /// /private/var) name the same file as the plain path does.
 fn relative(path: &str, root: &Path) -> String {
     let resolved = tools::resolve(root, path).ok().zip(std::fs::canonicalize(root).ok()).and_then(|(full, root)| full.strip_prefix(root).ok().map(Path::to_path_buf));
     // A path the tools would refuse, or a worktree that isn't there: worked out on paper.
-    let path = resolved.unwrap_or_else(|| {
-        let path = tools::normalized(Path::new(path.trim()));
-        path.strip_prefix(tools::normalized(root)).map(Path::to_path_buf).unwrap_or(path)
-    });
+    resolved.map_or_else(|| on_paper(path, root), |path| shown(&path))
+}
+
+/// A path relative to the worktree, as it's written: links in it aren't followed.
+fn on_paper(path: &str, root: &Path) -> String {
+    let path = tools::normalized(Path::new(path.trim()));
+    let within = path.strip_prefix(tools::normalized(root)).map(Path::to_path_buf);
+    shown(&within.unwrap_or(path))
+}
+
+fn shown(path: &Path) -> String {
     let path = path.to_string_lossy();
     if path.is_empty() { ".".into() } else { path.into_owned() }
 }
 
+/// The site an address is on, read the way it's fetched.
 fn host(url: &str) -> Option<String> {
-    let rest = url.split_once("://")?.1;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.rsplit('@').next()?.split(':').next()?;
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    let url = reqwest::Url::parse(url).ok()?;
+    Some(url.host_str()?.trim_end_matches('.').to_ascii_lowercase())
 }
 
 /// Whether `text` matches `pattern` whole. `*` matches anything, or for paths anything but
@@ -332,6 +356,33 @@ mod tests {
         assert_eq!(fetch("https://GitHub.com:443/x"), Some(Ruling::Allow));
         assert_eq!(fetch("https://notgithub.com/"), None);
         assert_eq!(fetch("https://github.com.evil.io/"), None);
+        assert_eq!(fetch(r"https://evil.com\@github.com/"), None, "that's evil.com to what fetches it");
+    }
+
+    #[test]
+    fn a_denied_site_stays_denied_however_its_address_is_written() {
+        let rules = rules(&[], &["WebFetch(domain:evil.com)"]);
+        for url in ["https://evil.com/x", "https:evil.com/x", "https:/evil.com", "https://evil.com./", "https://a@EVIL.com:443/", r"https://evil.com\@github.com/"] {
+            assert!(matches!(rules.decide("WebFetch", &json!({ "url": url }), Path::new("/work")), Some(Ruling::Deny(_))), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_denied_link_is_refused_by_its_own_name_and_an_allowed_one_goes_by_where_it_leads() {
+        let root = std::env::temp_dir().join(format!("vixen-rules-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join(".env.development"), "KEY=1\n").unwrap();
+        std::os::unix::fs::symlink(".env.development", root.join(".env")).unwrap();
+        std::os::unix::fs::symlink("../.env.development", root.join("src/settings")).unwrap();
+        let denying = rules(&[], &["Read(.env)", "Edit(.env)"]);
+        for name in ["Read", "Edit", "Write"] {
+            assert!(matches!(denying.decide(name, &json!({ "file_path": ".env" }), &root), Some(Ruling::Deny(_))), "{name}");
+        }
+        assert!(matches!(denying.decide("Grep", &json!({ "path": ".env" }), &root), Some(Ruling::Deny(_))));
+        let allowing = rules(&["Edit(src/**)"], &[]);
+        assert_eq!(allowing.decide("Edit", &json!({ "file_path": "src/settings" }), &root), None, "it changes a file outside src");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

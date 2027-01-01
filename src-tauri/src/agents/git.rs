@@ -454,7 +454,9 @@ const FETCH_BRANCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 fn fetch_command(repo: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command
-        .arg("fetch")
+        .args(SAFE_SETTINGS)
+        // Not into submodules, whatever .gitmodules says: one an agent made can name programs to run.
+        .args(["fetch", "--no-recurse-submodules"])
         .args(args)
         .arg("--quiet")
         .current_dir(repo)
@@ -915,7 +917,10 @@ pub fn push_branch_over(repo: &Path, branch: &str, replacing: Option<&str>) -> R
     let lease = replacing.filter(|_| !took_it_in()).map(|old| format!("--force-with-lease={branch}:{old}"));
     let mut args = vec!["push", "--set-upstream"];
     args.extend(lease.as_deref());
-    args.extend_from_slice(&[&remote, branch]);
+    // Both sides named in full: with `push.default=upstream`, a short name goes to the branch this
+    // one follows, which for a task's new branch is the base branch it started from.
+    let to_itself = format!("refs/heads/{branch}:refs/heads/{branch}");
+    args.extend_from_slice(&[&remote, &to_itself]);
     run(repo, &args)?;
     Ok(remote)
 }
@@ -1796,6 +1801,32 @@ pub mod tests {
     }
 
     #[test]
+    fn a_tasks_branch_is_pushed_to_itself_even_when_git_pushes_to_what_a_branch_follows() {
+        let test = TestRepo::new("push-default");
+        let origin = test.root.join("origin.git");
+        run(&test.repo, &["init", "--quiet", "--bare", origin.to_str().unwrap()]).unwrap();
+        run(&test.repo, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+        run(&test.repo, &["push", "--quiet", "origin", "main"]).unwrap();
+        run(&test.repo, &["fetch", "--quiet", "origin"]).unwrap();
+        run(&test.repo, &["config", "push.default", "upstream"]).unwrap();
+        let worktree = test.worktree("one");
+        let base = create_worktree(&test.repo, &worktree, "vixen/one", "origin/main").unwrap();
+        std::fs::write(worktree.join("new.txt"), "new\n").unwrap();
+        commit_all(&worktree, "Not reviewed yet").unwrap();
+
+        push_branch_over(&worktree, "vixen/one", None).unwrap();
+        assert_eq!(run(&origin, &["rev-parse", "main"]).unwrap().trim(), base, "main stays as it was");
+        assert_eq!(run(&origin, &["rev-parse", "vixen/one"]).unwrap(), run(&worktree, &["rev-parse", "HEAD"]).unwrap());
+
+        // Also once Vixen rewrote the branch.
+        let old = run(&worktree, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        run(&worktree, &["commit", "--quiet", "--amend", "-m", "Reworded"]).unwrap();
+        push_branch_over(&worktree, "vixen/one", Some(&old)).unwrap();
+        assert_eq!(run(&origin, &["rev-parse", "main"]).unwrap().trim(), base);
+        assert_eq!(run(&origin, &["rev-parse", "vixen/one"]).unwrap(), run(&worktree, &["rev-parse", "HEAD"]).unwrap());
+    }
+
+    #[test]
     fn vixens_own_git_never_runs_a_program_named_in_the_settings_of_a_submodule_an_agent_made() {
         let test = TestRepo::new("submodule");
         let worktree = test.worktree("one");
@@ -1836,6 +1867,24 @@ pub mod tests {
         rebase_onto(&worktree, "vixen/one", "main").unwrap();
         assert!(!ran.exists(), "the planted filter ran");
         assert!(has_submodules(&worktree).unwrap() && !has_submodules(&test.repo).unwrap());
+
+        // Nor does fetching, also when .gitmodules asks for it.
+        let origin = test.root.join("origin.git");
+        run(&test.repo, &["init", "--quiet", "--bare", origin.to_str().unwrap()]).unwrap();
+        run(&test.repo, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+        run(&test.repo, &["push", "--quiet", "origin", "main"]).unwrap();
+        let program = test.root.join("planted-fetch.sh");
+        std::fs::write(&program, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        run(&sub, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+        run(&sub, &["config", "remote.origin.uploadpack", program.to_str().unwrap()]).unwrap();
+        let modules = std::fs::read_to_string(worktree.join(".gitmodules")).unwrap();
+        std::fs::write(worktree.join(".gitmodules"), format!("{modules}\tfetchRecurseSubmodules = true\n")).unwrap();
+        assert!(fetch_command(&worktree, &["origin", "main"]).status().unwrap().success());
+        assert!(!ran.exists(), "the planted program ran");
+        Command::new("git").args(["fetch", "origin", "main"]).current_dir(&worktree).output().unwrap();
+        assert!(ran.exists(), "plain git runs the program, so the test can tell");
+        std::fs::remove_file(&ran).unwrap();
 
         // Without the program, a commit made inside is still picked up, as `git add` does.
         run(&sub, &["config", "--unset", "filter.planted.clean"]).unwrap();

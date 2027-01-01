@@ -93,18 +93,33 @@ fn snapshot_folder(root: &Path, name: &str) -> PathBuf {
     if there.contains(&apart) || (!there.iter().any(|folder| folder == name) && taken()) { root.join(apart) } else { root.join(name) }
 }
 
+/// Whether loading a PostgreSQL snapshot failed on a role that isn't there any more.
+fn names_missing_role(error: &str) -> bool {
+    error.contains("role \"") && error.contains("does not exist")
+}
+
 /// What stands between a database's name and its capitals in the name of a `snapshot_folder`; no database Vixen snapshots has it in its name.
 const CAPITALS: char = '+';
 
 impl ServiceManager {
+    /// MySQL's `program` of `instance`, signed in to its server as root, which has no password.
+    /// The user's own settings, such as the password in `~/.my.cnf`, are for other servers.
+    pub(super) fn mysql_command(&self, instance: &Instance, program: &str) -> Command {
+        let mut command = Command::new(self.binary_path(instance, program));
+        // --no-defaults only counts as the first argument.
+        command.args(["--no-defaults", "--skip-password", "-uroot", "-h127.0.0.1", &format!("-P{}", self.service_config(instance).port)]);
+        command.env_remove("MYSQL_PWD");
+        command
+    }
+
     /// The user's databases on a running MySQL or PostgreSQL, with their snapshots, by name.
     /// Databases that are gone but have snapshots are listed too, so they can be put back.
     pub async fn databases(&self, id: &str) -> Result<Vec<DatabaseView>, String> {
         let instance = self.database_service(id)?;
         let port = self.service_config(&instance).port.to_string();
         let mut command = if instance.kind() == "mysql" {
-            let mut command = Command::new(self.binary_path(&instance, "mysql"));
-            command.args(["-uroot", "-h127.0.0.1", &format!("-P{port}"), "-N", "-B", "-e"]).arg(
+            let mut command = self.mysql_command(&instance, "mysql");
+            command.args(["-N", "-B", "-e"]).arg(
                 "SELECT s.schema_name, COALESCE(SUM(t.data_length + t.index_length), 0) FROM information_schema.schemata s \
                      LEFT JOIN information_schema.tables t ON t.table_schema = s.schema_name GROUP BY s.schema_name ORDER BY s.schema_name",
             );
@@ -142,13 +157,13 @@ impl ServiceManager {
         let file = dir.join(format!("{}.{}", stamp.millis(), if instance.kind() == "mysql" { "sql" } else { "dump" }));
         let port = self.service_config(&instance).port.to_string();
         let mut command = if instance.kind() == "mysql" {
-            let mut command = Command::new(self.binary_path(&instance, "mysqldump"));
-            command.args(["-uroot", "-h127.0.0.1", &format!("-P{port}"), "--single-transaction", "--routines", "--triggers", "--events", "--set-gtid-purged=OFF"]);
+            let mut command = self.mysql_command(&instance, "mysqldump");
+            command.args(["--single-transaction", "--routines", "--triggers", "--events", "--set-gtid-purged=OFF"]);
             command.arg(format!("--result-file={}", file.display())).arg(name);
             command
         } else {
             let mut command = Command::new(self.binary_path(&instance, "pg_dump"));
-            command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--format=custom", "--no-owner", "-f"]).arg(&file).args(["--", name]);
+            command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--format=custom", "-f"]).arg(&file).args(["--", name]);
             command
         };
 
@@ -171,9 +186,8 @@ impl ServiceManager {
     /// which new tables get: mysqldump writes only those of the tables there are.
     async fn keep_defaults(&self, instance: &Instance, name: &str, file: &Path) -> Result<(), String> {
         use std::io::Write;
-        let port = self.service_config(instance).port.to_string();
-        let mut command = Command::new(self.binary_path(instance, "mysql"));
-        command.args(["-uroot", "-h127.0.0.1", &format!("-P{port}"), "-N", "-B", "-e", "SELECT @@character_set_database, @@collation_database", name]);
+        let mut command = self.mysql_command(instance, "mysql");
+        command.args(["-N", "-B", "-e", "SELECT @@character_set_database, @@collation_database", name]);
         let said = self.run_captured(&mut command, None).await?;
         let plain = |word: &&str| word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         let words: Vec<&str> = said.split_whitespace().filter(plain).collect();
@@ -186,15 +200,21 @@ impl ServiceManager {
             .map_err(|error| format!("Vixen couldn't finish the snapshot: {error}"))
     }
 
-    /// Give the PostgreSQL database `to` the settings made on `from` with ALTER DATABASE, such as
-    /// its search path, which a dump leaves out.
+    /// Give the PostgreSQL database `to` what a dump leaves out of `from`: its owner, who may use
+    /// it, and the settings made on it with ALTER DATABASE, such as its search path.
     async fn copy_settings(&self, instance: &Instance, from: &str, to: &str) -> Result<(), String> {
         let port = self.service_config(instance).port.to_string();
         let mut command = Command::new(self.binary_path(instance, "psql"));
         command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "-d", from, "-v", "ON_ERROR_STOP=1", "-q", "-c"]);
         // Connected to `from`, its settings are the current ones. Their names are the server's own.
         command.arg(format!(
-            "DO $$ DECLARE setting text; BEGIN FOR setting IN SELECT split_part(unnest(setconfig), '=', 1) FROM pg_db_role_setting \
+            "DO $$ DECLARE setting text; given record; BEGIN \
+             EXECUTE format('ALTER DATABASE %I OWNER TO %I', '{to}', (SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = current_database())); \
+             IF (SELECT datacl IS NOT NULL FROM pg_database WHERE datname = current_database()) THEN EXECUTE format('REVOKE ALL ON DATABASE %I FROM PUBLIC', '{to}'); END IF; \
+             FOR given IN SELECT CASE grantee WHEN 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(grantee)) END AS who, privilege_type AS what, is_grantable AS passes_on \
+             FROM pg_database, aclexplode(datacl) WHERE datname = current_database() AND grantee <> datdba \
+             LOOP EXECUTE format('GRANT %s ON DATABASE %I TO %s', given.what, '{to}', given.who) || CASE WHEN given.passes_on THEN ' WITH GRANT OPTION' ELSE '' END; END LOOP; \
+             FOR setting IN SELECT split_part(unnest(setconfig), '=', 1) FROM pg_db_role_setting \
              JOIN pg_database ON pg_database.oid = setdatabase WHERE datname = current_database() AND setrole = 0 \
              LOOP EXECUTE format('ALTER DATABASE %I SET %s FROM CURRENT', '{to}', setting); END LOOP; END $$"
         ));
@@ -211,7 +231,18 @@ impl ServiceManager {
 
         let scratch = format!("vixen_restore_{}", crate::clock::Stamp::now().millis());
         self.create_database(&instance.id, &scratch).await?;
-        if let Err(error) = self.load_snapshot(&instance, &scratch, &file).await {
+        // Everything gets back the owner and the grants it had. A role that's gone since can have
+        // neither: then what's left without is loaded.
+        let mut loaded = self.load_snapshot(&instance, &scratch, &file, &[]).await;
+        for without in [&["--no-owner"][..], &["--no-owner", "--no-acl"]] {
+            if instance.kind() != "postgres" || !loaded.as_ref().is_err_and(|error| names_missing_role(error)) {
+                break;
+            }
+            self.drop_database(&instance.id, &scratch).await?;
+            self.create_database(&instance.id, &scratch).await?;
+            loaded = self.load_snapshot(&instance, &scratch, &file, without).await;
+        }
+        if let Err(error) = loaded {
             let _ = self.drop_database(&instance.id, &scratch).await;
             return Err(format!("{} “{name}” is as it was.", sentence(&error)));
         }
@@ -242,20 +273,21 @@ impl ServiceManager {
         let _ = self.drop_database(&instance.id, &scratch).await;
         self.drop_database(&instance.id, name).await?;
         self.create_database(&instance.id, name).await?;
-        self.load_snapshot(&instance, name, &file).await.map_err(|error| format!("{} “{name}” may be only partly restored. Restore the snapshot again.", sentence(&error)))
+        self.load_snapshot(&instance, name, &file, &[]).await.map_err(|error| format!("{} “{name}” may be only partly restored. Restore the snapshot again.", sentence(&error)))
     }
 
-    /// Load the snapshot `file` into the empty database `name`.
-    async fn load_snapshot(&self, instance: &Instance, name: &str, file: &Path) -> Result<(), String> {
+    /// Load the snapshot `file` into the empty database `name`; PostgreSQL's leaves out what
+    /// `without` names.
+    async fn load_snapshot(&self, instance: &Instance, name: &str, file: &Path, without: &[&str]) -> Result<(), String> {
         let port = self.service_config(instance).port.to_string();
         let mut command = if instance.kind() == "mysql" {
-            let mut command = Command::new(self.binary_path(instance, "mysql"));
-            command.args(["-uroot", "-h127.0.0.1", &format!("-P{port}"), name]);
+            let mut command = self.mysql_command(instance, "mysql");
+            command.arg(name);
             command
         } else {
             // pg_restore carries on past errors and only fails at the end; stop at the first instead.
             let mut command = Command::new(self.binary_path(instance, "pg_restore"));
-            command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--no-owner", "--exit-on-error", "-d", name]).arg(file);
+            command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "--exit-on-error"]).args(without).args(["-d", name]).arg(file);
             command
         };
         let input = (instance.kind() == "mysql").then_some(file);
@@ -319,7 +351,9 @@ impl ServiceManager {
             return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }
         let error = String::from_utf8_lossy(&output.stderr);
-        let error = error.lines().rfind(|line| !line.trim().is_empty()).unwrap_or("it stopped with an error").trim();
+        // PostgreSQL's tools say what went wrong first, and then which statement or line it was.
+        let said = error.lines().rfind(|line| line.contains("ERROR:")).or_else(|| error.lines().rfind(|line| !line.trim().is_empty()));
+        let error = said.unwrap_or("it stopped with an error").trim();
         Err(format!("The database tool failed: {error}"))
     }
 }
@@ -327,6 +361,19 @@ impl ServiceManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mysqls_tools_ignore_the_password_the_user_keeps_for_another_server() {
+        let brew = super::super::tests::FakeHomebrew::new("my-cnf");
+        let instance = brew.manager.instance("mysql").unwrap();
+        for program in ["mysql", "mysqldump"] {
+            let command = brew.manager.mysql_command(&instance, program);
+            let args: Vec<_> = command.as_std().get_args().collect();
+            assert_eq!(args[0], "--no-defaults", "it only counts as the first one");
+            assert!(args.contains(&std::ffi::OsStr::new("--skip-password")) && args.contains(&std::ffi::OsStr::new("-uroot")), "{args:?}");
+            assert!(command.as_std().get_envs().any(|(name, value)| name == "MYSQL_PWD" && value.is_none()));
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_snapshot_that_doesnt_load_leaves_the_database_as_it_was() {

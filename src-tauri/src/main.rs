@@ -291,8 +291,11 @@ fn clear_mails(app: AppHandle, store: State<Arc<MailStore>>, inbox: Option<Strin
 
 #[tauri::command]
 fn mark_all_read(app: AppHandle, store: State<Arc<MailStore>>, inbox: Option<String>) {
-    store.mark_all_read(inbox.as_deref());
+    let marked = store.mark_all_read(inbox.as_deref());
     update_badge(&app);
+    // Each is a file written to disk, and this runs on the main thread.
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || store.save_read(&marked));
 }
 
 #[tauri::command]

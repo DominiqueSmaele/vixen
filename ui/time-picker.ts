@@ -6,6 +6,7 @@ import { escapeHtml } from './app.ts';
 import { SelectMenu } from './select-menu-logic.ts';
 import { onceStill } from './select-menu.ts';
 import { TimePicker, type TimeStyle } from './time-picker-logic.ts';
+import { onUserScroll } from './user-scroll.ts';
 
 const CLOCK = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>';
 
@@ -184,8 +185,8 @@ export function installTimePickers(): void {
         if (parts && !(event.target instanceof Node && parts.root.contains(event.target))) close();
     };
     document.addEventListener('pointerdown', away, true);
-    // The menu sits over the window where it opened: when what's under it moves, it closes.
-    document.addEventListener('scroll', away, true);
+    // The menu sits over the window where it opened: when the user moves what's under it, it closes.
+    onUserScroll(away);
     window.addEventListener('resize', close);
     window.addEventListener('blur', close);
 }

@@ -72,22 +72,22 @@ function renderBlocks(text: string): string {
     const lines = text.split('\n');
     const html: string[] = [];
     let paragraph: string[] = [];
-    let list: { tag: 'ul' | 'ol'; items: string[] } | null = null;
+    let list: { tag: 'ul' | 'ol'; start: number; items: string[] } | null = null;
 
     const flushParagraph = () => {
         if (paragraph.length) html.push(`<p>${paragraph.map((line) => inline(escapeHtml(line))).join('<br>')}</p>`);
         paragraph = [];
     };
     const flushList = () => {
-        if (list) html.push(`<${list.tag}>${list.items.map((item) => `<li>${inline(escapeHtml(item))}</li>`).join('')}</${list.tag}>`);
+        if (list)
+            html.push(`<${list.tag}${list.start === 1 ? '' : ` start="${list.start}"`}>${list.items.map((item) => `<li>${inline(escapeHtml(item))}</li>`).join('')}</${list.tag}>`);
         list = null;
     };
 
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
         const heading = /^(#{1,4})\s+(.*)$/.exec(line);
-        const bullet = /^\s*[-*]\s+(.*)$/.exec(line);
-        const numbered = /^\s*\d+[.)]\s+(.*)$/.exec(line);
+        const item = listItem(line);
 
         if (line.includes('|') && i + 1 < lines.length && isTableDivider(lines[i + 1])) {
             flushParagraph();
@@ -109,15 +109,17 @@ function renderBlocks(text: string): string {
             flushList();
             const level = Math.min(heading[1].length + 2, 6);
             html.push(`<h${level}>${inline(escapeHtml(heading[2]))}</h${level}>`);
-        } else if (bullet || numbered) {
+        } else if (item) {
             flushParagraph();
-            const tag = bullet ? 'ul' : 'ol';
-            if (list && list.tag !== tag) flushList();
-            list ??= { tag, items: [] };
-            list.items.push((bullet ?? numbered)?.[1] ?? '');
+            if (list && list.tag !== item.tag) flushList();
+            // One that something came between, such as a block of code, goes on counting.
+            list ??= { tag: item.tag, start: item.number, items: [] };
+            list.items.push(item.text);
         } else if (!line.trim()) {
             flushParagraph();
-            flushList();
+            // A list may have blank lines between its items.
+            const next = lines.slice(i + 1).find((later) => later.trim());
+            if (!list || listItem(next ?? '')?.tag !== list.tag) flushList();
         } else if (list && /^\s{2,}\S/.test(line)) {
             list.items[list.items.length - 1] += ` ${line.trim()}`;
         } else {
@@ -130,20 +132,46 @@ function renderBlocks(text: string): string {
     return html.join('');
 }
 
-/** A safe subset of markdown: everything is escaped before any tag is added. */
+/** A line of a list: its kind, its number (1 for a bullet) and what it says. */
+function listItem(line: string): { tag: 'ul' | 'ol'; number: number; text: string } | null {
+    const bullet = /^\s*[-*]\s+(.*)$/.exec(line);
+    if (bullet) return { tag: 'ul', number: 1, text: bullet[1] };
+    const numbered = /^\s*(\d{1,9})[.)]\s+(.*)$/.exec(line);
+    return numbered && { tag: 'ol', number: Number(numbered[1]), text: numbered[2] };
+}
+
+/** A block of code, which may be indented, as under an item of a list: its indent, language and lines. */
+const CODE_BLOCK = /^([ \t]*)```([^`\n]*)\n([\s\S]*?)^(?:\1)?```[ \t]*$/m;
+
+/** `code` without the indent its block has: a line that has less loses what it has. */
+function outdented(code: string, indent: string): string {
+    if (!indent) return code;
+    return code
+        .split('\n')
+        .map((line) => line.slice(Math.min(indent.length, line.length - line.trimStart().length)))
+        .join('\n');
+}
+
 const COPY_ICON = '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>';
 
+/** A safe subset of markdown: everything is escaped before any tag is added. */
 function renderMarkdown(text: string | null | undefined): string {
-    const parts = String(text ?? '').split(/^```([^\n]*)\n([\s\S]*?)^```[ \t]*$/m);
+    const parts = String(text ?? '').split(CODE_BLOCK);
     let html = '';
-    for (let i = 0; i < parts.length; i += 3) {
+    for (let i = 0; i < parts.length; i += 4) {
         html += renderBlocks(parts[i]);
-        if (i + 2 < parts.length) {
-            const language = parts[i + 1].trim();
-            html += `<div class="md-block"><pre class="md-code"${language ? ` data-language="${escapeHtml(language)}"` : ''}><code>${escapeHtml(parts[i + 2].replace(/\n$/, ''))}</code></pre><button type="button" class="md-copy" data-copy-code aria-label="Copy code" title="Copy code">${COPY_ICON}</button></div>`;
+        if (i + 3 < parts.length) {
+            const language = parts[i + 2].trim();
+            const code = outdented(parts[i + 3], parts[i + 1]).replace(/\n$/, '');
+            html += `<div class="md-block"><pre class="md-code"${language ? ` data-language="${escapeHtml(language)}"` : ''}><code>${escapeHtml(code)}</code></pre><button type="button" class="md-copy" data-copy-code aria-label="Copy code" title="Copy code">${COPY_ICON}</button></div>`;
         }
     }
     return html;
+}
+
+/** What the menu item that opens something in `app` says, with the app named as people do. */
+function openInLabel(app: string | undefined, otherwise: string): string {
+    return `Open in ${app === 'Visual Studio Code' ? 'VS Code' : app || otherwise}`;
 }
 
 // ---- Formatting -----------------------------------------------------------
@@ -1320,6 +1348,7 @@ export {
     forkSource,
     besideSources,
     escapeHtml,
+    openInLabel,
     renderMarkdown,
     formatDuration,
     formatCost,

@@ -31,6 +31,30 @@ test('markdown renders headings, bullet and numbered lists', () => {
     expect(html.includes('<ol><li>first</li><li>second</li></ol>'), html).toBeTruthy();
 });
 
+test('markdown keeps the numbers of a list with blank lines, details or code between its items', () => {
+    expect(logic.renderMarkdown('1. A\n\n2. B\n\n3. C')).toBe('<ol><li>A</li><li>B</li><li>C</li></ol>');
+    expect(logic.renderMarkdown('1. A\n   - detail\n2. B')).toBe('<ol><li>A</li></ol><ul><li>detail</li></ul><ol start="2"><li>B</li></ol>');
+    const split = logic.renderMarkdown('1. Install\n```sh\nnpm ci\n```\n2. Test');
+    expect(split.startsWith('<ol><li>Install</li></ol>') && split.endsWith('<ol start="2"><li>Test</li></ol>'), split).toBeTruthy();
+    expect(logic.renderMarkdown('- A\n\n1. B'), 'another kind of list is another list').toBe('<ul><li>A</li></ul><ol><li>B</li></ol>');
+});
+
+test('markdown renders a block of code indented under a list item, without that indent', () => {
+    const html = logic.renderMarkdown('1. Run:\n   ```sh\n   # all of it\n   if x; then\n     npm test\n   fi\n\n   ```\n2. Done');
+    expect(html).toContain('<ol><li>Run:</li></ol>');
+    expect(html).toContain('data-language="sh"><code># all of it\nif x; then\n  npm test\nfi\n</code>');
+    expect(html).toContain('<ol start="2"><li>Done</li></ol>');
+    const shown = logic.renderMarkdown('```md\n- a\n  ```\n  b\n  ```\n```\nAfter');
+    expect(shown, 'an indented fence in a block that isn’t stays in it').toContain('<code>- a\n  ```\n  b\n  ```</code>');
+    expect(shown.endsWith('<p>After</p>'), shown).toBeTruthy();
+});
+
+test('the menu names the editor and terminal picked in Settings', () => {
+    expect(logic.openInLabel('Zed', 'Editor')).toBe('Open in Zed');
+    expect(logic.openInLabel('Visual Studio Code', 'Editor')).toBe('Open in VS Code');
+    expect(logic.openInLabel(undefined, 'Editor'), 'before the settings are loaded').toBe('Open in Editor');
+});
+
 test('markdown joins indented continuation lines into the list item', () => {
     const html = logic.renderMarkdown('- **Cause:** the box\n  selects nothing');
     expect(html.includes('<li><strong>Cause:</strong> the box selects nothing</li>'), html).toBeTruthy();

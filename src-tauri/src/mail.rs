@@ -386,12 +386,29 @@ impl MailStore {
         }
     }
 
-    /// Mark the mail in `inbox` read, or all mail with None.
-    pub fn mark_all_read(&self, inbox: Option<&str>) {
+    /// Mark the mail in `inbox` read, or all mail with None. Returns what changed, for
+    /// `save_read`, which takes a while for a lot of mail.
+    #[must_use]
+    pub fn mark_all_read(&self, inbox: Option<&str>) -> Vec<String> {
         let mut mails = self.mails.lock().unwrap();
-        for mail in mails.iter_mut().filter(|mail| !mail.read && in_inbox(mail, inbox)) {
-            mail.read = true;
-            let _ = self.write_summary(mail);
+        let unread = mails.iter_mut().filter(|mail| !mail.read && in_inbox(mail, inbox));
+        unread
+            .map(|mail| {
+                mail.read = true;
+                mail.id.clone()
+            })
+            .collect()
+    }
+
+    /// Save that the mails `ids` were read.
+    pub fn save_read(&self, ids: &[String]) {
+        for id in ids {
+            // Taken for each, so mail that arrives meanwhile hardly waits. Held while writing: a
+            // mail deleted meanwhile is off the list, and doesn't get its file back.
+            let mails = self.mails.lock().unwrap();
+            if let Some(mail) = mails.iter().find(|mail| mail.id == *id) {
+                let _ = self.write_summary(mail);
+            }
         }
     }
 
@@ -627,7 +644,7 @@ mod tests {
         store.add(raw("Blog"), vec![], Some("blog".into())).unwrap();
         store.add(raw("Nobody"), vec![], None).unwrap();
 
-        store.mark_all_read(Some("shop"));
+        store.save_read(&store.mark_all_read(Some("shop")));
         assert_eq!(store.unread_count(), 2);
         store.clear(Some(""));
         let left: Vec<String> = store.list().into_iter().map(|mail| mail.subject).collect();
@@ -712,7 +729,7 @@ mod tests {
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     together.wait();
-                    store.mark_all_read(None);
+                    store.save_read(&store.mark_all_read(None));
                 });
                 together.wait();
                 store.delete(&id);

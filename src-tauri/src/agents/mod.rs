@@ -67,6 +67,7 @@ pub mod test_runner;
 pub mod tickets;
 mod title;
 mod total_limit;
+mod unanswered;
 mod viewed;
 mod worktree_setup;
 pub mod writing;
@@ -2249,21 +2250,30 @@ impl AgentManager {
     /// starts it again with its conversation and the change; a busy one is restarted before
     /// the next message that finds it idle.
     fn reconfigure(&self, id: &str, change: impl FnOnce(&mut Agent)) -> Result<(), String> {
-        let status = self.update(id, |saved| {
+        self.update(id, |saved| {
             change(&mut saved.agent);
-            saved.agent.status
+            // In the same step, so a message that comes now has it started again first.
+            if let Some(process) = self.running.lock().unwrap().get_mut(id) {
+                process.stale = true;
+            }
         })?;
-        if status == AgentStatus::Queued {
-            self.emit_agent(id);
-            return Ok(());
-        }
-        if matches!(status, AgentStatus::Idle | AgentStatus::Failed) {
-            self.kill(id);
-        } else if let Some(process) = self.running.lock().unwrap().get_mut(id) {
-            process.stale = true;
-        }
+        self.stop_if_idle(id);
         self.emit_agent(id);
         Ok(())
+    }
+
+    /// Stop the agent's process unless a turn runs in it, or a message just started one.
+    fn stop_if_idle(&self, id: &str) {
+        let process = {
+            // Held throughout: a message sets it working under this lock before it looks for a process.
+            let agents = self.agents.lock().unwrap();
+            let idle = agents.get(id).is_some_and(|saved| matches!(saved.agent.status, AgentStatus::Idle | AgentStatus::Failed));
+            idle.then(|| self.take_process(id)).flatten()
+        };
+        if let Some(process) = process {
+            self.forget_plans(id);
+            self.end_process(id, process);
+        }
     }
 
     /// Interrupt the current turn; the agent stays available for follow-ups.
@@ -2875,18 +2885,27 @@ impl AgentManager {
         self.coding_tools.stop_waiting(id);
         self.forget_plans(id);
         self.stop_check(id, true);
-        let process = self.running.lock().unwrap().remove(id);
-        if let Some(process) = process {
-            self.killed.lock().unwrap().insert(process.token);
-            self.count_unfinished_turn(id);
-            self.stopping.lock().unwrap().remove(id);
-            if let Some(abort) = process.abort {
-                abort.abort();
-            }
-            crate::process::signal_group(process.pid, libc::SIGTERM);
-            if let Some(tools) = self.tools.get() {
-                tools.stopped(id);
-            }
+        if let Some(process) = self.take_process(id) {
+            self.end_process(id, process);
+        }
+    }
+
+    /// Take the agent's process out of what runs, noted as stopped on purpose, for `end_process`.
+    fn take_process(&self, id: &str) -> Option<Running> {
+        let process = self.running.lock().unwrap().remove(id)?;
+        self.killed.lock().unwrap().insert(process.token);
+        Some(process)
+    }
+
+    fn end_process(&self, id: &str, process: Running) {
+        self.count_unfinished_turn(id);
+        self.stopping.lock().unwrap().remove(id);
+        if let Some(abort) = process.abort {
+            abort.abort();
+        }
+        crate::process::signal_group(process.pid, libc::SIGTERM);
+        if let Some(tools) = self.tools.get() {
+            tools.stopped(id);
         }
     }
 
@@ -2979,7 +2998,13 @@ impl AgentManager {
         let mut agents = self.agents.lock().unwrap();
         let held = hold::is_held(&agents, id);
         let saved = agents.get_mut(id).ok_or_else(|| "That agent no longer exists.".to_string())?;
+        let busy = |saved: &Saved| matches!(saved.agent.status, AgentStatus::Working | AgentStatus::NeedsYou);
+        let was_busy = busy(saved);
         let result = change(saved, held);
+        // A turn began, whatever began it: until it ends well, what it leaves isn't merged on its own.
+        if !was_busy && busy(saved) {
+            saved.agent.merge_when_ready.unfinished = true;
+        }
         if save {
             saved.agent.updated_at = Stamp::now();
         }

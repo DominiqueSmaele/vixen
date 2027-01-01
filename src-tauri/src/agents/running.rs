@@ -7,6 +7,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 use super::stream::{Entry, Event, Tokens};
+use super::unanswered::Unanswered;
 use super::{
     AgentManager, AgentStatus, CAREFUL_PROMPT, COMPACT_RESERVE, COMPACT_VARIABLE, MCP_TIMEOUT_MS, MCP_TIMEOUT_VARIABLE, ModelChoice, Role, Running, Runtime, STDERR_LINES,
     VIXEN_TOOLS_PROMPT, VixenTools, changes_unknown_files, claude_costs, cli, cli_updates, commands, environment_prompt, existing_branch, forget_process, looking_prompt, mcp_file,
@@ -315,6 +316,8 @@ impl AgentManager {
         // Woken when the conversation was summarized: how full it is then, no reply may say.
         let summarized = Arc::new(tokio::sync::Notify::new());
         let ask_context = summarized.clone();
+        let unanswered = Arc::new(Mutex::new(Unanswered::default()));
+        let (sending, manager, agent) = (unanswered.clone(), Arc::downgrade(self), id.to_string());
         tauri::async_runtime::spawn(async move {
             loop {
                 let input = tokio::select! {
@@ -327,7 +330,7 @@ impl AgentManager {
                 let line = match input {
                     None => stream::context_request(&new_id()),
                     // Asked after the message, which must never wait for it.
-                    Some(Input::User(message)) => format!("{}\n{}", stream::user_message(&message), stream::context_request(&new_id())),
+                    Some(Input::User(message)) => format!("{}\n{}", stream::user_message(&message, &sending.lock().unwrap().sent()), stream::context_request(&new_id())),
                     Some(Input::Permission { request_id, allow, input }) => stream::permission_response(&request_id, allow, &input),
                     Some(Input::Refuse { request_id, message }) => stream::refusal_response(&request_id, &message),
                     // Also switched over the control protocol, for versions that go back to the
@@ -337,9 +340,11 @@ impl AgentManager {
                     }
                     // Asked after it as after a message: the chat is emptier once it's done.
                     Some(Input::Compact { instructions }) => {
-                        format!("{}\n{}", stream::user_message(&format!("/{} {instructions}", commands::COMPACT).into()), stream::context_request(&new_id()))
+                        let message = format!("/{} {instructions}", commands::COMPACT).into();
+                        format!("{}\n{}", stream::user_message(&message, &sending.lock().unwrap().sent()), stream::context_request(&new_id()))
                     }
-                    Some(Input::Interrupt) => stream::interrupt_request(&new_id()),
+                    // Stopped by the user, it doesn't start on a message that still waits either.
+                    Some(Input::Interrupt) => stream::interrupt_request(&new_id(), manager.upgrade().is_some_and(|manager| manager.is_stopped_by_user(&agent))),
                 };
                 if stdin.write_all(format!("{line}\n").as_bytes()).await.is_err() || stdin.flush().await.is_err() {
                     break;
@@ -389,7 +394,11 @@ impl AgentManager {
                             turn_cost = manager.turn_cost(&id, &mut spent, *total_usd);
                             continue;
                         }
-                        Event::TurnEnded { cost_usd, .. } => *cost_usd = turn_cost,
+                        Event::TurnEnded { cost_usd, is_error, goes_on, .. } => {
+                            *cost_usd = turn_cost;
+                            let result = serde_json::from_str(&line).unwrap_or_default();
+                            *goes_on = unanswered.lock().unwrap().goes_on_after(&result) && !*is_error;
+                        }
                         Event::Compacted => summarized.notify_one(),
                         _ => {}
                     }
@@ -703,7 +712,7 @@ impl AgentManager {
             self.refresh_standing(id);
             self.start_queued();
             if matches!(event, Event::TurnEnded { is_error: false, .. }) && self.with_agent(id, |saved| saved.agent.status == AgentStatus::Idle).unwrap_or(false) {
-                self.ready(id);
+                self.ended_well(id);
             } else if matches!(event, Event::TurnEnded { is_error: true, .. }) {
                 self.review_failed(id);
             }

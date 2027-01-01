@@ -369,6 +369,8 @@ pub fn apply(text: &str, changes: &[(String, String)]) -> String {
         .lines()
         .map(|line| {
             let trimmed = line.trim_start();
+            // Kept: a script that runs `source .env` passes only exported values on.
+            let export = if trimmed.starts_with("export ") { "export " } else { "" };
             let (key, value) = trimmed.strip_prefix("export ").unwrap_or(trimmed).split_once('=').map(|(key, value)| (key.trim(), value)).unzip();
             match key.and_then(|key| changes.iter().position(|(k, _)| k == key)) {
                 Some(index) if !trimmed.starts_with('#') => {
@@ -376,7 +378,7 @@ pub fn apply(text: &str, changes: &[(String, String)]) -> String {
                     let (key, new) = &changes[index];
                     // Single quotes keep apps from reading a `$` in it as another value.
                     let literal = value.is_some_and(|value| value.trim_start().starts_with('\'')) && new.contains('$') && !new.contains('\'');
-                    if literal { format!("{key}='{new}'") } else { format!("{key}={}", quote(new)) }
+                    if literal { format!("{export}{key}='{new}'") } else { format!("{export}{key}={}", quote(new)) }
                 }
                 _ => line.to_string(),
             }
@@ -643,7 +645,7 @@ mod tests {
         let text = "# comment\nAPP_URL=http://shop.test\nexport DB_DATABASE=shop\nKEEP=me\n";
         let changes = vec![("APP_URL".to_string(), "http://127.0.0.1:8101".to_string()), ("DB_DATABASE".into(), "shop_x".into()), ("SESSION_COOKIE".into(), "a b".into())];
         let out = apply(text, &changes);
-        assert_eq!(out, "# comment\nAPP_URL=http://127.0.0.1:8101\nDB_DATABASE=shop_x\nKEEP=me\n\n# Set by Vixen for this agent's worktree\nSESSION_COOKIE=\"a b\"\n");
+        assert_eq!(out, "# comment\nAPP_URL=http://127.0.0.1:8101\nexport DB_DATABASE=shop_x\nKEEP=me\n\n# Set by Vixen for this agent's worktree\nSESSION_COOKIE=\"a b\"\n");
         assert_eq!(parse(&out).iter().find(|(k, _)| k == "SESSION_COOKIE").unwrap().1, "a b");
     }
 

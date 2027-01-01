@@ -2,6 +2,7 @@
 //! permission rules and transcript as Claude Code. It reports what happens as the same
 //! events Claude Code's stream gives, so the rest of Vixen treats both alike.
 
+mod fetches;
 mod jobs;
 mod output;
 pub mod plan;
