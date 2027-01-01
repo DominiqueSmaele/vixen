@@ -1176,7 +1176,7 @@ test('tasks held by the limit for all agents say why, with a way to go on or cha
 
 test('each button in the sidebar footer shows its view', async () => {
     const page = await open();
-    for (const view of ['mail', 'webhooks', 'services', 'settings']) {
+    for (const view of ['mail', 'webhooks', 'requests', 'services', 'settings']) {
         await page.click(`.nav-item[data-view="${view}"]`);
         await page.waitFor(`document.querySelector('#view-${view}.active')`, `the ${view} view`);
         expect((await page.text(`#view-${view}`)).length, view).toBeGreaterThan(20);
@@ -2855,6 +2855,66 @@ test('a key typed for ngrok stays while ngrok installs, and leaves its field onc
     await page.waitFor(`document.querySelector('#tunnel-form input[name="ngrok_key"]').value === ''`, 'the saved key to leave its field');
 });
 
+test('the Requests view switches recording on, then shows what an app did and what stands out', async () => {
+    const page = await open({ requests: true });
+    await page.press('5', { meta: true });
+    await page.waitFor(`document.querySelector('#view-requests.active [data-requests-on]')`, 'the switch');
+    await page.click('[data-requests-on]');
+    await page.waitFor(`!document.querySelector('[data-requests-on]')`, 'recording to be on');
+    expect((await page.calls('save_preferences')).at(-1)?.preferences).toMatchObject({ runtime_context: true });
+
+    await page.waitFor(`document.querySelectorAll('[data-request-id]').length === 3`, 'the requests');
+    expect(await page.text('[data-request-id="r2"]')).toContain('Repeats 4×');
+    expect(await page.text('[data-request-id="r2"]')).toContain('1 slow');
+    expect(await page.text('[data-request-id="r2"]'), 'whose app it was').toContain('Add a confirmation page');
+    await page.click('[data-requests-show="problems"]');
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('[data-request-id]')].map((item) => item.dataset.requestId)`)).toEqual(['r3', 'r2']);
+
+    await page.click('[data-request-id="r2"]');
+    await page.waitFor(`document.querySelector('#request-repeated')`, 'the repeated query');
+    expect(await page.text('#request-repeated')).toContain('users.id = ?');
+    expect(await page.text('#request-queries')).toContain('Slow');
+    expect(await page.eval<number>(`document.querySelectorAll('#request-queries .request-row').length`)).toBe(5);
+    expect(await page.clipped('#view-requests'), 'queries').toEqual([]);
+
+    await page.press('ArrowUp');
+    await page.waitFor(`document.querySelector('#request-detail h2')?.innerText.includes('/checkout')`, 'the one above');
+    for (const [part, text] of [
+        ['logs', '"order": 42'],
+        ['dumps', 'src/Checkout.php:31'],
+        ['jobs', 'Connection refused'],
+        ['http', 'Timed out'],
+    ]) {
+        await page.click(`[data-request-part="${part}"]`);
+        expect(await page.text('#request-detail .detail-body'), part).toContain(text);
+    }
+    expect(await page.text('#request-detail')).toContain('2 more entries were left out');
+    await page.resize(1000, 700);
+    expect(await page.clipped('#view-requests'), 'a narrow window').toEqual([]);
+
+    await page.click('[data-request-task="ready"]');
+    await page.waitFor(`document.querySelector('#view-agents.active')`, 'its task');
+});
+
+test('a request being read stays open as newer ones come in, until its task’s are gone', async () => {
+    const page = await open({ requests: true, preferences: { runtime_context: true } });
+    await page.click('.nav-item[data-view="requests"]');
+    await page.waitFor(`document.querySelector('[data-request-id="r1"]')`, 'the requests');
+    await page.click('[data-request-id="r1"]');
+    await page.waitFor(`document.querySelector('#request-detail h2')?.innerText.includes('/about')`, 'the request');
+    const before = (await page.calls('list_requests')).length;
+    for (let index = 0; index < 20; index++) await page.emit('requests-changed', null);
+    await page.waitFor(`window.vixenFake.callsOf('list_requests').length > ${before}`, 'the list to be read again');
+    expect((await page.calls('list_requests')).length - before, 'a burst is read a few times, not twenty').toBeLessThan(6);
+    expect(await page.text('#request-detail h2')).toContain('/about');
+
+    await page.click('#requests-clear');
+    await page.click('.dialog .button-danger');
+    await page.waitFor(`document.querySelector('#request-detail')?.innerText.includes('No requests yet')`, 'nothing to be left');
+    expect(await page.calls('clear_requests')).toHaveLength(1);
+    expect(await page.text('#request-list')).toBe('No requests yet');
+});
+
 test('a webhook its app didn’t answer says why above its tabs, and everything about webhooks fits a narrow window', async () => {
     const page = await open({}, { width: 1000, height: 700 });
     await page.click('.nav-item[data-view="webhooks"]');
@@ -2958,14 +3018,14 @@ test('Settings picks ngrok as the tunnel and saves its key in the Keychain', asy
 
 for (const scheme of ['light', 'dark'] as const) {
     test(`in ${scheme} mode the text of every view can be read`, async () => {
-        const page = await open({}, { scheme });
+        const page = await open({ requests: true }, { scheme });
         const surface = await page.eval<string>(`getComputedStyle(document.documentElement).getPropertyValue('--surface').trim()`);
         expect(surface, 'the app follows the appearance').toBe(scheme === 'light' ? '#ffffff' : '#141417');
         expect(await page.hardToRead(), 'new task').toEqual([]);
         await openTask(page, 'ready');
         await page.waitFor(`document.querySelector('.side-panel .panel-row')`);
         expect(await page.hardToRead(), 'open task').toEqual([]);
-        for (const view of ['mail', 'webhooks', 'services', 'settings']) {
+        for (const view of ['mail', 'webhooks', 'requests', 'services', 'settings']) {
             await page.click(`.nav-item[data-view="${view}"]`);
             await page.waitFor(`document.querySelector('#view-${view}.active')`, `the ${view} view`);
             expect(await page.hardToRead(`#view-${view}`), view).toEqual([]);
@@ -2974,6 +3034,11 @@ for (const scheme of ['light', 'dark'] as const) {
         await page.click('[data-webhook-id="w1"]');
         await page.waitFor(`document.querySelector('#view-webhooks')?.innerText.includes('tr_WDqYK6vllg')`);
         expect(await page.hardToRead('#view-webhooks'), 'an open webhook').toEqual([]);
+        await page.click('.nav-item[data-view="requests"]');
+        await page.click('[data-request-id="r3"]');
+        await page.waitFor(`document.querySelector('[data-request-part="logs"]')`, 'a request');
+        await page.click('[data-request-part="logs"]');
+        expect(await page.hardToRead('#view-requests'), 'an open request').toEqual([]);
         await page.click('.nav-item[data-view="mail"]');
         await page.click('.mail-item[data-id="m1"]');
         await page.waitFor(`document.querySelector('#view-mail')?.innerText.includes('Confirm your email address')`);

@@ -67,6 +67,9 @@
                         </svg>
                         <span class="nav-alert nav-alert-on" id="nav-webhooks-on" hidden></span>
                     </button>
+                    <button type="button" class="nav-item" data-view="requests" title="Requests">
+                        <svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4" /></svg>
+                    </button>
                     <button type="button" class="nav-item" data-view="services" title="Services">
                         <svg viewBox="0 0 24 24">
                             <ellipse cx="12" cy="6" rx="8" ry="3" />
@@ -188,6 +191,46 @@
                             title="Drag to resize, double-click to reset"
                         ></div>
                         <div class="mail-detail" id="webhook-detail"></div>
+                    </div>
+                </section>
+
+                <!-- Requests -->
+                <section class="view" id="view-requests">
+                    <div class="mail-layout">
+                        <div class="mail-list-pane">
+                            <header class="pane-header" data-tauri-drag-region>
+                                <div class="pane-title" data-tauri-drag-region>
+                                    <h1>Requests</h1>
+                                    <span class="pane-subtitle" id="requests-subtitle"></span>
+                                </div>
+                                <div class="toolbar">
+                                    <div class="segmented">
+                                        <button type="button" data-requests-show="all">All</button>
+                                        <button type="button" data-requests-show="problems" title="Errors, and repeated or slow queries">Problems</button>
+                                    </div>
+                                    <button type="button" class="icon-button" id="requests-clear" title="Delete all requests">
+                                        <svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3" /></svg>
+                                    </button>
+                                </div>
+                            </header>
+                            <div class="search">
+                                <svg viewBox="0 0 24 24">
+                                    <circle cx="11" cy="11" r="7" />
+                                    <path d="m20 20-3.5-3.5" />
+                                </svg>
+                                <input type="search" id="request-search" placeholder="Search requests" autocomplete="off" spellcheck="false" />
+                            </div>
+                            <div class="mail-list" id="request-list"></div>
+                        </div>
+                        <div
+                            class="resize-handle"
+                            data-resize="list"
+                            role="separator"
+                            tabindex="0"
+                            aria-label="Resize the list"
+                            title="Drag to resize, double-click to reset"
+                        ></div>
+                        <div class="mail-detail" id="request-detail"></div>
                     </div>
                 </section>
 

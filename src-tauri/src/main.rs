@@ -494,6 +494,26 @@ async fn replay_webhook(webhooks: State<'_, Arc<webhooks::Webhooks>>, id: String
     webhooks.replay(&id).await
 }
 
+// ---- Requests ---------------------------------------------------------------
+
+/// What every task's app did on each request, newest first.
+#[tauri::command]
+fn list_requests(hub: State<Arc<hub::Hub>>) -> Vec<runtime_context::RequestSummary> {
+    hub.runtime.summaries()
+}
+
+/// One request with its queries, log lines, jobs, dumps and HTTP calls.
+#[tauri::command]
+fn get_request(hub: State<Arc<hub::Hub>>, id: String) -> Result<runtime_context::RequestDetail, String> {
+    hub.runtime.detail(&id)
+}
+
+/// Delete every recorded request.
+#[tauri::command]
+fn clear_requests(hub: State<Arc<hub::Hub>>) {
+    hub.runtime.clear();
+}
+
 // ---- Services ---------------------------------------------------------------
 
 #[tauri::command]
@@ -2207,9 +2227,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let agents = MenuItem::with_id(app, "agents", "Agents", true, None::<&str>)?;
     let mail = MenuItem::with_id(app, "mail", "Mail", true, None::<&str>)?;
     let webhooks = MenuItem::with_id(app, "webhooks", "Webhooks", true, None::<&str>)?;
+    let requests = MenuItem::with_id(app, "requests", "Requests", true, None::<&str>)?;
     let services = MenuItem::with_id(app, "services", "Services", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Vixen", true, Some("CmdOrCtrl+Q"))?;
-    let menu = Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &agents, &mail, &webhooks, &services, &PredefinedMenuItem::separator(app)?, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &agents, &mail, &webhooks, &requests, &services, &PredefinedMenuItem::separator(app)?, &quit])?;
 
     TrayIconBuilder::with_id("main")
         .icon_templated(Image::from_bytes(include_bytes!("../icons/tray.png"))?)
@@ -2218,7 +2239,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "quit" => app.exit(0),
-            "agents" | "mail" | "webhooks" | "services" => {
+            "agents" | "mail" | "webhooks" | "requests" | "services" => {
                 show_main_window(app);
                 let _ = app.emit("navigate", event.id.as_ref());
             }
@@ -2409,6 +2430,10 @@ fn main() {
             });
             let caught = webhooks::Webhooks::new(&data_dir.join("webhooks"), Arc::new(TauriWebhooks { app: app.handle().clone() }), webhooks::DEFAULT_PORT, webhooks_kept);
             hub.set_webhooks(caught.clone());
+            let window = app.handle().clone();
+            hub.runtime.on_change(move || {
+                let _ = window.emit("requests-changed", ());
+            });
             app.manage(caught);
             app.manage(hub);
             app.manage(agents);
@@ -2478,6 +2503,9 @@ fn main() {
             delete_webhook,
             clear_webhooks,
             replay_webhook,
+            list_requests,
+            get_request,
+            clear_requests,
             list_services,
             start_service,
             stop_service,
