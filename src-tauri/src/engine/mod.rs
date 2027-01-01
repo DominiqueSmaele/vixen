@@ -15,6 +15,7 @@ pub mod tools;
 pub mod wire;
 
 use crate::agents::stream::{Context, Event, Tokens};
+use crate::agents::subagents::Subagent;
 use crate::providers::{Api, Endpoint, error_message};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1066,7 +1067,11 @@ impl Engine {
             .into_iter()
             .filter(|spec| TASK_TOOLS.contains(&spec.name.as_str()) && (self.setup.permission_mode != "default" || !spec.name.starts_with("Web")))
             .collect();
-        let system = format!("{TASK_SYSTEM}\n\nThe project root is {}. Today is {}.", self.setup.root.display(), crate::clock::today());
+        let mut toolbox = self.toolbox.clone();
+        toolbox.extras = toolbox.extras.map(|extras| extras.for_subagent());
+        let mut log = SubagentLog { emit: &self.emit, did: Some(Subagent::asked(&prompt)) };
+        let system = task_system(specs.iter().any(|spec| spec.name == "code_outline"));
+        let system = format!("{system}\n\nThe project root is {}. Today is {}.", self.setup.root.display(), crate::clock::today());
         let mut history = vec![Item::User { text: prompt }];
         for step in 0..TASK_STEPS {
             // The last round gets no tools, so it has to answer.
@@ -1107,10 +1112,11 @@ impl Engine {
                 let outcome = if let Some(rules::Ruling::Deny(rule)) = ruling {
                     tools::fail(rules::Rules::refusal(&rule))
                 } else if TASK_TOOLS.contains(&inner.name.as_str()) && specs.iter().any(|spec| spec.name == inner.name) {
-                    tools::run(&inner.name, &inner.input, &self.toolbox).await
+                    tools::run(&inner.name, &inner.input, &toolbox).await
                 } else {
                     tools::fail(format!("{} isn't available to a subagent: it can only read, search and look things up.", inner.name))
                 };
+                log.used(&inner.name, &inner.input, &outcome);
                 images.extend(outcome.image);
                 outputs.push(ToolOutput { id: inner.id.clone(), name: inner.name.clone(), output: outcome.output, is_error: outcome.is_error });
             }
@@ -1312,8 +1318,38 @@ impl Engine {
     }
 }
 
+/// Reports what a subagent did when it's dropped: also when the user stopped it midway.
+struct SubagentLog<'a> {
+    emit: &'a Emit,
+    did: Option<Subagent>,
+}
+
+impl SubagentLog<'_> {
+    fn used(&mut self, name: &str, input: &Value, outcome: &tools::Outcome) {
+        if let Some(did) = &mut self.did {
+            did.used(name, input, &outcome.output, outcome.is_error);
+        }
+    }
+}
+
+impl Drop for SubagentLog<'_> {
+    fn drop(&mut self) {
+        if let Some(did) = self.did.take() {
+            (self.emit)(Event::Subagent(did));
+        }
+    }
+}
+
 /// A Task subagent's system prompt, in the engine and in Claude Code agents' research sessions.
-pub const TASK_SYSTEM: &str = "You are a research subagent for a coding agent. Answer the question you're given by reading and searching the project (and the web, when that tool is offered). You can't change anything. Be thorough but quick: search broadly, then read what matters. Answer with the facts found: file paths with line numbers, names, short code excerpts where they help. No preamble.";
+/// `code_map`: it may look things up in the code map.
+pub fn task_system(code_map: bool) -> String {
+    format!("{TASK_SYSTEM}{} No preamble.", if code_map { TASK_CODE_MAP } else { "" })
+}
+
+const TASK_SYSTEM: &str = "You are a research subagent for a coding agent. Answer the question you're given by reading and searching the project (and the web, when that tool is offered). You can't change anything. Be thorough but quick: search broadly, then read what matters. Answer with the facts found: file paths with line numbers, names, short code excerpts where they help.";
+
+/// How a subagent finds its way in the code. Without this, it has the tools but isn't told when they help.
+const TASK_CODE_MAP: &str = " The code_* tools look things up in an up-to-date map of the project's code. Use them before Read and Grep: code_outline to see what a file you were pointed to defines, code_symbols for the code of definitions by name, several at once, with what uses and tests each, code_references for every use of one, and code_search with a question when you don't know the names yet. Then Read, with offset and limit, the lines they left out. When you're asked to go through a file closely, outline it first and then read all of it, in parts.";
 
 const SUMMARY_SYSTEM: &str =
     "You summarize coding sessions so another instance of a coding agent can continue the work without the original conversation. Be precise and complete; never invent anything.";

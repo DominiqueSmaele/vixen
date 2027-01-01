@@ -19,6 +19,8 @@ mod links;
 pub mod lookup;
 pub mod printed;
 pub mod search;
+#[cfg(test)]
+mod search_quality;
 
 use languages::{FileSymbols, Lang};
 use serde::{Deserialize, Serialize};

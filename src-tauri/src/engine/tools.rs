@@ -43,6 +43,7 @@ impl std::fmt::Debug for Search {
 }
 
 /// What the tools work with: the worktree, the shell's environment, and the web.
+#[derive(Clone)]
 pub struct Toolbox {
     pub root: PathBuf,
     /// The login shell's environment, for commands.
@@ -159,6 +160,8 @@ pub trait Extras: Send + Sync {
     fn call<'a>(&'a self, name: &'a str, input: &'a Value) -> BoxFuture<'a, Option<Outcome>>;
     /// What the model gets for a call of one of the engine's own tools that answered `outcome`.
     fn after<'a>(&'a self, name: &'a str, input: &'a Value, outcome: Outcome) -> BoxFuture<'a, Outcome>;
+    /// The same tools for a subagent of the agent, whose conversation isn't the agent's.
+    fn for_subagent(&self) -> Arc<dyn Extras>;
 }
 
 pub const TOOLS: &[Tool] = &[

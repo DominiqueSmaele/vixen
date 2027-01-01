@@ -17,6 +17,7 @@ mod worktree;
 pub use tools::side_may_call;
 pub use worktree::research_models;
 
+use crate::agents::subagents::Subagent;
 use crate::agents::{AgentManager, AgentTools};
 use crate::engine::rules::Ruling;
 use crate::engine::tools::{BoxFuture, Decision, Extras, Outcome, Spec, fail};
@@ -66,6 +67,8 @@ pub struct Hub {
     /// cancelled, with the agent they're for. An agent's main session and its research sessions
     /// each count their ids from the start, so the token tells their calls apart.
     calls: Mutex<HashMap<(String, String), RunningCall>>,
+    /// What each research session did so far, by its token, until it ends.
+    research: Mutex<HashMap<String, Subagent>>,
     /// Mail a wait has returned already, so the next wait gets the next mail. Only ids still
     /// in the store are kept.
     waited: Mutex<std::collections::HashSet<String>>,
@@ -80,9 +83,11 @@ pub struct Hub {
 /// asks, it's often there.
 const RECENT_MAIL: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
 
-/// A research session's token, which stops working once this is dropped.
+/// A research session's token, which stops working once this is dropped. What the session did
+/// is kept with its agent then, also when it was cancelled midway.
 pub(crate) struct ResearchToken<'a> {
     hub: &'a Hub,
+    agent: String,
     token: String,
 }
 
@@ -97,6 +102,10 @@ impl std::ops::Deref for ResearchToken<'_> {
 impl Drop for ResearchToken<'_> {
     fn drop(&mut self) {
         self.hub.revoke(&self.token);
+        let did = self.hub.research.lock().unwrap().remove(&self.token);
+        if let (Some(did), Some(agents)) = (did, self.hub.agents()) {
+            agents.note_subagent(&self.agent, did);
+        }
     }
 }
 
@@ -139,6 +148,7 @@ impl Hub {
             port: AtomicU16::new(0),
             mail_events,
             calls: Mutex::new(HashMap::new()),
+            research: Mutex::new(HashMap::new()),
             waited: Mutex::new(std::collections::HashSet::new()),
             ui_loaded: std::sync::atomic::AtomicBool::new(false),
             runtime: crate::runtime_context::RuntimeContext::default(),
@@ -301,12 +311,13 @@ impl Hub {
         token
     }
 
-    /// A token for one of an agent's research sessions, revoked when it's dropped: also when
-    /// the Task that holds it is cancelled midway.
-    pub(crate) fn research_token(&self, agent_id: &str) -> ResearchToken<'_> {
+    /// A token for one of an agent's research sessions, which was asked `prompt`. It's revoked
+    /// when it's dropped: also when the Task that holds it is cancelled midway.
+    pub(crate) fn research_token(&self, agent_id: &str, prompt: &str) -> ResearchToken<'_> {
         let token = random_token();
         self.tokens.lock().unwrap().insert(token.clone(), AgentCaller { agent: agent_id.to_string(), research: true });
-        ResearchToken { hub: self, token }
+        self.research.lock().unwrap().insert(token.clone(), Subagent::asked(prompt));
+        ResearchToken { hub: self, agent: agent_id.to_string(), token }
     }
 
     fn revoke(&self, token: &str) {
@@ -546,6 +557,7 @@ impl Hub {
             }
         };
         let (hub, caller_now) = (self.clone(), caller.clone());
+        let asked = caller.research.then(|| (name.clone(), arguments.clone()));
         let task = tokio::spawn(async move {
             if let Some(refusal) = hub.agents().and_then(|agents| agents.refusal(&caller_now.agent, &name, &arguments)) {
                 return fail(refusal);
@@ -554,10 +566,7 @@ impl Hub {
                 return tools::call(&hub, &caller_now.agent, &name, &arguments).await;
             }
             if code::is_code_tool(&name) && code::offered(&hub) {
-                return match code::call(&hub, &caller_now.agent, &name, &arguments, false).await {
-                    Ok(text) => crate::engine::tools::ok(text),
-                    Err(text) => fail(text),
-                };
+                return looked_up(code::call(&hub, &caller_now.agent, &name, &arguments, false).await);
             }
             match hub.agents().and_then(|agents| agents.vixen_tools(&caller_now.agent)) {
                 Some(vixen) => worktree::call_for_research(&hub, &caller_now.agent, &vixen, &name, &arguments).await,
@@ -567,6 +576,11 @@ impl Hub {
         self.calls.lock().unwrap().insert(key.clone(), RunningCall { agent: Some(caller.agent.clone()), abort: task.abort_handle() });
         let outcome = task.await.unwrap_or_else(|_| fail("Stopped before it finished."));
         self.calls.lock().unwrap().remove(&key);
+        if let Some((name, arguments)) = asked
+            && let Some(did) = self.research.lock().unwrap().get_mut(token)
+        {
+            did.used(&name, &arguments, &outcome.output, outcome.is_error);
+        }
         outcome
     }
 }
@@ -591,7 +605,7 @@ impl HubTools {
 
 impl AgentTools for HubTools {
     fn extras(&self, agent_id: &str) -> Option<Arc<dyn Extras>> {
-        Some(Arc::new(EngineTools { hub: self.0.clone(), agent: agent_id.to_string() }))
+        Some(Arc::new(EngineTools { hub: self.0.clone(), agent: agent_id.to_string(), subagent: false }))
     }
 
     fn claude_code(&self, agent_id: &str, permission_mode: &str) -> Option<(String, Vec<String>)> {
@@ -650,6 +664,8 @@ impl AgentTools for HubTools {
 struct EngineTools {
     hub: Arc<Hub>,
     agent: String,
+    /// For a subagent of the agent: its lookups count toward no savings.
+    subagent: bool,
 }
 
 impl Extras for EngineTools {
@@ -666,12 +682,27 @@ impl Extras for EngineTools {
             if !tools::is_ours(&self.hub, &self.agent, name) {
                 return None;
             }
+            if self.subagent && code::is_code_tool(name) {
+                return Some(looked_up(code::call(&self.hub, &self.agent, name, input, false).await));
+            }
             Some(tools::call(&self.hub, &self.agent, name, input).await)
         })
     }
 
     fn after<'a>(&'a self, name: &'a str, input: &'a Value, outcome: Outcome) -> BoxFuture<'a, Outcome> {
         Box::pin(steer::steer(&self.hub, &self.agent, name, input, outcome))
+    }
+
+    fn for_subagent(&self) -> Arc<dyn Extras> {
+        Arc::new(EngineTools { hub: self.hub.clone(), agent: self.agent.clone(), subagent: true })
+    }
+}
+
+/// What a caller gets for a lookup in the code map.
+fn looked_up(answer: Result<String, String>) -> Outcome {
+    match answer {
+        Ok(text) => crate::engine::tools::ok(text),
+        Err(text) => fail(text),
     }
 }
 

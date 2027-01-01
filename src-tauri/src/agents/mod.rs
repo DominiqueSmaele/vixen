@@ -60,6 +60,7 @@ mod side;
 pub mod spending;
 mod stack;
 pub mod stream;
+pub mod subagents;
 mod sync;
 pub mod team;
 pub mod terminal;
@@ -663,6 +664,9 @@ struct Saved {
     /// (`diff::FileDiff::fingerprint`). Empty in agents saved before files could be marked.
     #[serde(default)]
     viewed: BTreeMap<String, String>,
+    /// What its Task subagents did. Empty in agents saved before Vixen kept it.
+    #[serde(default)]
+    subagents: Vec<subagents::Subagent>,
 }
 
 /// An agent's app, running for a preview.
@@ -1732,6 +1736,7 @@ impl AgentManager {
             background: None,
             held_back: total_limit::HeldBack::default(),
             viewed: BTreeMap::new(),
+            subagents: Vec::new(),
         };
         self.persist(&saved);
         let created = self.view(&saved, RunState::default());
@@ -2804,7 +2809,12 @@ impl AgentManager {
         let launch = self.launch_for(id).await?;
         let worktree = self.workplace(id)?;
         let _lease = self.coding_tools.wait_to_use(cli::CLAUDE.program).await;
-        let system = format!("{}\n\nThe project root is {}. Today is {}.", engine::TASK_SYSTEM, worktree.display(), crate::clock::today());
+        let system = format!(
+            "{}\n\nThe project root is {}. Today is {}.",
+            engine::task_system(allowed.iter().any(|name| name.ends_with("__code_outline"))),
+            worktree.display(),
+            crate::clock::today()
+        );
         // Kept until the session ends; see `mcp_file`.
         let mcp_file = mcp_file::McpConfigFile::write(&self.data_dir, id, mcp_config)?;
         let mut command = Command::new(&launch.claude);
@@ -2826,6 +2836,7 @@ impl AgentManager {
             .env_clear()
             .envs(launch.env.clone())
             .env(MCP_TIMEOUT_VARIABLE, MCP_TIMEOUT_MS)
+            .env(MCP_IDLE_VARIABLE, MCP_IDLE_MS)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -2837,7 +2848,10 @@ impl AgentManager {
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(prompt.as_bytes()).await.map_err(|e| format!("Couldn't give the subagent its question: {e}"))?;
         }
-        let output = child.wait_with_output().await.map_err(|e| format!("The subagent stopped: {e}"))?;
+        let output = tokio::time::timeout(RESEARCH_TIME, child.wait_with_output())
+            .await
+            .map_err(|_| "The subagent was still busy after an hour, so Vixen stopped it. Ask narrower questions.".to_string())?
+            .map_err(|e| format!("The subagent stopped: {e}"))?;
         let answer: Value = serde_json::from_slice(&output.stdout).map_err(|_| "The subagent stopped without answering.".to_string())?;
         let (cost, tokens) = (answer["total_cost_usd"].as_f64().unwrap_or(0.0), Tokens::from_anthropic(&answer["usage"]));
         if let Ok((project_id, choice)) = self.update(id, |saved| {
@@ -3305,6 +3319,14 @@ fn starting_point(repo: &Path, base: &str, remote: Option<&str>, pull_base: bool
 /// at most); this is as long as Codex gets (`codex::TOOL_TIMEOUT_SECONDS`).
 const MCP_TIMEOUT_MS: &str = "86400000";
 const MCP_TIMEOUT_VARIABLE: &str = "MCP_TOOL_TIMEOUT";
+/// How long Claude Code waits for a tool that says nothing meanwhile: 0 is as long as it takes.
+/// By itself it gives up after five minutes, and the work of a subagent that needed longer was
+/// lost. Vixen's tools only speak once they're done.
+const MCP_IDLE_MS: &str = "0";
+const MCP_IDLE_VARIABLE: &str = "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT";
+/// The longest a Task subagent of a Claude Code agent may take, so one that hangs doesn't hold
+/// its agent up for good.
+const RESEARCH_TIME: std::time::Duration = std::time::Duration::from_hours(1);
 /// How many tokens a chat may hold before it is summarized, unless Settings says otherwise.
 pub const DEFAULT_COMPACT_AT: u64 = 400_000;
 /// The window Claude Code summarizes a conversation in. It holds it to the model's own.

@@ -51,6 +51,8 @@ pub enum Event {
     },
     /// What a request of Vixen's engine cost, right after it. `TurnEnded` has the whole turn's.
     Spent(f64),
+    /// What a subagent of Vixen's engine did, once it ended or was stopped.
+    Subagent(super::subagents::Subagent),
     /// The turn is about to end because the user's spending limit for all agents was reached.
     OverLimit,
     /// What Claude Code spent so far, just before the turn it came with ends: see `claude_costs`.
@@ -562,6 +564,7 @@ impl Transcript {
                 | Event::TextRestart
                 | Event::Requested
                 | Event::Spent(_)
+                | Event::Subagent(_)
                 | Event::OverLimit
                 | Event::ThinkingDelta(_)
                 | Event::Thinking(_)
@@ -578,6 +581,7 @@ impl Transcript {
             | Event::Compacting(_)
             | Event::Requested
             | Event::Spent(_)
+            | Event::Subagent(_)
             | Event::OverLimit
             | Event::RunningTotal { .. }
             | Event::Message { .. } => None,

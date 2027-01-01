@@ -31,8 +31,9 @@ const IN_FILE: f64 = 1.5;
 /// How much less a test counts: it's rarely what a question is about.
 const TEST: f64 = 0.4;
 /// BM25's own two: how soon more of the same word stops counting, and how much length does.
+/// `search_quality` measures what a change here does; less for length favoured long functions.
 const K1: f64 = 1.4;
-const B: f64 = 0.5;
+const B: f64 = 0.75;
 
 /// Words that say nothing about which code is meant.
 const STOP: &[&str] = &[

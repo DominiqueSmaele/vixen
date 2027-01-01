@@ -73,10 +73,12 @@ case "$*" in *"--output-format json"*)
     *"research subagent"*)
       # A Task research session: list the tools its own token reaches on Vixen's hub.
       echo "$@" >> "$FAKE_CLAUDE_LOG.research"
+      echo "env MCP_IDLE=${CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT-unset}" >> "$FAKE_CLAUDE_LOG.research"
       read -r question
       config=$(cat "$(echo "$*" | sed -n 's/.*--mcp-config \([^ ]*\).*/\1/p')")
       url=$(echo "$config" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
       token=$(echo "$config" | sed -n 's/.*Bearer \([0-9a-f]*\).*/\1/p')
+      curl -s -X POST "$url" -H "Authorization: Bearer $token" -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"Grep","arguments":{"pattern":"route"}}}' > /dev/null
       tools=$(curl -s -X POST "$url" -H "Authorization: Bearer $token" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | grep -o '"name":"[A-Za-z_]*"' | tr -d '"' | tr '\n' ' ')
       echo '{"type":"result","is_error":false,"total_cost_usd":0.25,"usage":{"input_tokens":10,"output_tokens":5},"result":"'"$question"' -> '"$tools"'"}' ;;
     *) echo '{"type":"result","is_error":true,"result":""}' ;;
@@ -87,7 +89,7 @@ echo "$@" >> "$FAKE_CLAUDE_LOG"
 # How it reaches Vixen's tools: the config file's permissions and what it holds.
 mcp_config=$(echo "$*" | sed -n 's/.*--mcp-config \([^ ]*\).*/\1/p')
 if [ -f "$mcp_config" ]; then echo "mcp-config $(stat -f %Lp "$mcp_config") $(cat "$mcp_config")" >> "$FAKE_CLAUDE_LOG"; fi
-echo "env BASE=${ANTHROPIC_BASE_URL-unset} TOKEN=${ANTHROPIC_AUTH_TOKEN-unset} KEY=${ANTHROPIC_API_KEY-unset} HAIKU=${ANTHROPIC_DEFAULT_HAIKU_MODEL-unset} MCP_TIMEOUT=${MCP_TOOL_TIMEOUT-unset} COMPACT=${CLAUDE_CODE_AUTO_COMPACT_WINDOW-unset} CONFIG=${CLAUDE_CONFIG_DIR-unset}" >> "$FAKE_CLAUDE_LOG"
+echo "env BASE=${ANTHROPIC_BASE_URL-unset} TOKEN=${ANTHROPIC_AUTH_TOKEN-unset} KEY=${ANTHROPIC_API_KEY-unset} HAIKU=${ANTHROPIC_DEFAULT_HAIKU_MODEL-unset} MCP_TIMEOUT=${MCP_TOOL_TIMEOUT-unset} MCP_IDLE=${CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT-unset} COMPACT=${CLAUDE_CODE_AUTO_COMPACT_WINDOW-unset} CONFIG=${CLAUDE_CONFIG_DIR-unset}" >> "$FAKE_CLAUDE_LOG"
 # Like Claude Code, it keeps conversations by folder and resumes only those of its own folder;
 # a fork gets a session of its own.
 sid=sess-1
@@ -5942,6 +5944,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
             background: None,
             held_back: crate::agents::total_limit::HeldBack::default(),
             viewed: BTreeMap::new(),
+            subagents: Vec::new(),
         };
         std::fs::write(data.join("agents").join(format!("{id}.json")), serde_json::to_string(&saved).unwrap()).unwrap();
     };
@@ -6969,7 +6972,8 @@ async fn the_engine_hands_research_to_task_subagents_that_only_look() {
     assert_eq!(task["function"]["parameters"]["properties"]["model"]["enum"], json!(["m", "small"]), "the agent picks from the provider's models: {task}");
     let sub = api.request(1);
     assert_eq!((api.request(0)["model"].as_str(), sub["model"].as_str()), (Some("m"), Some("small")), "the subagent runs on the model the agent picked");
-    assert!(sub["messages"][0]["content"].as_str().unwrap_or_default().contains("research subagent"), "{sub}");
+    let system = sub["messages"][0]["content"].as_str().unwrap_or_default();
+    assert!(system.contains("research subagent") && !system.contains("code_"), "nothing about a code map it doesn't have: {system}");
     assert_eq!(sub["messages"][1]["content"], "What does the README say?");
     let sub_tools = offered(&sub);
     assert!(sub_tools.contains(&"Read".to_string()) && !sub_tools.iter().any(|name| name == "Bash" || name == "Edit" || name == "Task"), "{sub_tools:?}");
@@ -7024,6 +7028,11 @@ async fn an_engine_task_subagent_looks_things_up_in_the_code_map() {
     let answered = api.request(2);
     let result = answered["messages"].as_array().unwrap().iter().find(|message| message["role"] == "tool").unwrap();
     assert_eq!(result["content"], "shop.rs:1\n     1\tpub struct Cart;\nUsed by: nothing found by its name.\n");
+    assert!(sub["messages"][0]["content"].as_str().unwrap().contains("code_outline to see what a file"), "it's told when they help: {sub}");
+    let did = fixture.manager.subagents(&id);
+    assert_eq!((did.len(), did[0].prompt.as_str()), (1, "Where is Cart defined?"), "{did:?}");
+    assert_eq!((did[0].calls[0].name.as_str(), did[0].calls[0].summary.as_str()), ("code_symbols", "Cart"));
+    assert_eq!(fixture.manager.usage_history(7).code_map, spending::CodeMapSaved::default(), "its lookups save its agent's conversation nothing");
 }
 
 #[tokio::test]
@@ -7972,6 +7981,7 @@ async fn a_claude_code_agent_on_vixens_tools_starts_without_its_own() {
     assert_eq!(std::fs::read_dir(&configs).unwrap().count(), 1);
     assert!(fixture.log().contains("Your tools for files, search, the web and commands are Vixen's"), "the prompt says so");
     assert!(fixture.log().contains("MCP_TIMEOUT=86400000"), "a long command or agent_wait isn't cut off after Claude Code's default minute");
+    assert!(fixture.log().contains("MCP_IDLE=0"), "nor one that says nothing for five minutes, as Task and agent_wait do");
 
     let names = tool_names(port, &hub.token_for(&id)).await;
     for name in ["Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "Bash", "Task", "mail_list", "services"] {
@@ -8171,11 +8181,12 @@ async fn what_the_code_map_saves_counts_with_every_request_until_the_chat_is_sum
 }
 
 #[test]
-fn an_agent_saved_before_code_map_savings_loads_with_none() {
+fn an_agent_saved_before_code_map_savings_and_subagents_were_kept_loads_with_none() {
     let saved = r#"{"agent":{"id":"a1","project_id":"p1","title":"Old","branch":"vixen/old","worktree":"/tmp/old","base_branch":"main","base_commit":"abc","session_id":null,"status":"idle","error":null,"cost_usd":0.0,"unseen":false,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},"transcript":{"entries":[]}}"#;
     let mut saved: Saved = serde_json::from_str(saved).unwrap();
     assert_eq!(saved.savings.settle(true, None), (0, 0.0));
     assert_eq!(saved.agent.code_map_saved, spending::CodeMapSaved::default(), "its chat shows nothing saved");
+    assert!(saved.subagents.is_empty(), "nor is there anything about its subagents");
 }
 
 #[tokio::test]
@@ -8190,7 +8201,7 @@ async fn a_research_subagents_lookups_count_toward_no_savings() {
     fixture.wait_for(&id, AgentStatus::Idle).await;
 
     // Its own reads never reach the agent's tally, so a lookup's credit could never be taken back.
-    let research = hub.research_token(&id);
+    let research = hub.research_token(&id, "Look");
     let outline = mcp(port, &research, "tools/call", json!({"name": "code_outline", "arguments": {"path": "big.rs"}})).await;
     assert_eq!(outline["result"]["isError"], false, "it may still look things up: {outline}");
     fixture.manager.handle_event(
@@ -8205,6 +8216,13 @@ async fn a_research_subagents_lookups_count_toward_no_savings() {
         },
     );
     assert_eq!(fixture.manager.usage_history(7).code_map, spending::CodeMapSaved::default());
+
+    // Its token goes when its Task ends, or is cancelled midway.
+    drop(research);
+    let did = fixture.manager.subagents(&id);
+    assert_eq!((did.len(), did[0].calls[0].name.as_str(), did[0].calls[0].summary.as_str()), (1, "code_outline", "big.rs"));
+    fixture.manager.set_pinned(&id, true).unwrap();
+    assert_eq!(Fixture::manager(&fixture.test, Arc::new(RecordingHost::default())).subagents(&id), did, "read back with the agent");
 }
 
 /// Commit a long code file, `big.rs`, and one the project's rules never let agents search, `hidden.rs`.
@@ -8227,7 +8245,7 @@ async fn a_long_code_file_read_whole_comes_back_as_its_outline_and_any_part_of_i
     let (hub, port) = with_hub(&fixture, true).await;
     let id = fixture.manager.create(&fixture.project.id, "Tidy up").unwrap().agent.id;
     fixture.wait_for(&id, AgentStatus::Idle).await;
-    let (token, research) = (hub.token_for(&id), hub.research_token(&id));
+    let (token, research) = (hub.token_for(&id), hub.research_token(&id, "Look"));
     let ask = async |token: &str, tool: &str, arguments: Value| {
         let answer = mcp(port, token, "tools/call", json!({"name": tool, "arguments": arguments})).await;
         answer["result"]["content"][0]["text"].as_str().unwrap().to_string()
@@ -8402,6 +8420,12 @@ async fn task_runs_a_research_session_that_can_only_look() {
     assert!(research.contains("--model haiku"), "research runs on the model the agent picked: {research}");
     assert!(research.contains(",mcp__vixen__code_map,"), "the code map runs without asking: {research}");
     assert!((fixture.agent(&id).agent.cost_usd - cost_before - 0.25).abs() < 1e-9, "its cost is the agent's");
+    assert!(research.contains("code_outline to see what a file"), "it's told when the code map helps: {research}");
+    assert!(research.contains("MCP_IDLE=0"), "{research}");
+    let did = fixture.manager.subagents(&id);
+    assert_eq!(did.len(), 1, "what it did is kept, and not for the call that started none: {did:?}");
+    assert_eq!((did[0].prompt.as_str(), did[0].calls.len()), ("Where are the routes?", 1));
+    assert_eq!((did[0].calls[0].name.as_str(), did[0].calls[0].summary.as_str()), ("Grep", "route"));
 
     let after = mcp(port, &hub.token_for(&id), "tools/list", json!({})).await;
     assert!(after["result"].is_object(), "the agent's own token still works");

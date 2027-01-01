@@ -142,6 +142,8 @@ async fn what_a_subagent_spent_counts_when_the_user_stops_it() {
     fixture.manager.stop(&id).unwrap();
     let agent = fixture.wait_for(&id, AgentStatus::Idle).await.agent;
     assert!((agent.cost_usd - 0.75).abs() < 1e-9, "{}", agent.cost_usd);
+    let did = fixture.manager.subagents(&id);
+    assert_eq!((did.len(), did[0].calls.len(), did[0].calls[0].summary.as_str()), (1, 1, "README.md"), "what it did until then is kept");
 }
 
 #[tokio::test]

@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use super::stream::{Entry, Event, Tokens};
 use super::{
-    AgentManager, AgentStatus, CAREFUL_PROMPT, COMPACT_RESERVE, COMPACT_VARIABLE, MCP_TIMEOUT_MS, MCP_TIMEOUT_VARIABLE, ModelChoice, Role, Running, Runtime, STDERR_LINES,
-    VIXEN_TOOLS_PROMPT, VixenTools, changes_unknown_files, claude_costs, cli, cli_updates, commands, environment_prompt, existing_branch, forget_process, looking_prompt, mcp_file,
-    new_id, new_token, plan, projects, remember_process, side, stream, system_prompt, total_limit,
+    AgentManager, AgentStatus, CAREFUL_PROMPT, COMPACT_RESERVE, COMPACT_VARIABLE, MCP_IDLE_MS, MCP_IDLE_VARIABLE, MCP_TIMEOUT_MS, MCP_TIMEOUT_VARIABLE, ModelChoice, Role, Running,
+    Runtime, STDERR_LINES, VIXEN_TOOLS_PROMPT, VixenTools, changes_unknown_files, claude_costs, cli, cli_updates, commands, environment_prompt, existing_branch, forget_process,
+    looking_prompt, mcp_file, new_id, new_token, plan, projects, remember_process, side, stream, system_prompt, total_limit,
 };
 use crate::config::Alert;
 use crate::engine;
@@ -296,6 +296,7 @@ impl AgentManager {
             .env_clear()
             .envs(env)
             .env(MCP_TIMEOUT_VARIABLE, MCP_TIMEOUT_MS)
+            .env(MCP_IDLE_VARIABLE, MCP_IDLE_MS)
             .env(COMPACT_VARIABLE, (options.compact_at + COMPACT_RESERVE).to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -447,6 +448,10 @@ impl AgentManager {
         // Also of an agent that's archived or on hold by now: it's spent.
         if let Event::Spent(cost_usd) = event {
             self.charge(id, cost_usd, false);
+            return;
+        }
+        if let Event::Subagent(subagent) = event {
+            self.note_subagent(id, subagent);
             return;
         }
         if event == Event::OverLimit {
@@ -642,6 +647,7 @@ impl AgentManager {
                 | Event::Compacting(_)
                 | Event::Requested
                 | Event::Spent(_)
+                | Event::Subagent(_)
                 | Event::OverLimit
                 | Event::Notice { .. }
                 | Event::RunningTotal { .. }
