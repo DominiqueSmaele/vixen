@@ -29,7 +29,27 @@ const MOST_REPORTS: usize = 50;
 const PANIC_FLUSH: Duration = Duration::from_secs(2);
 
 /// Keys of the services Vixen talks to start with these.
-const KEY_PREFIXES: &[&str] = &["sk-", "gsk_", "xai-", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "lin_api_", "tvly-", "AIza", "BSA", "xoxb-", "xoxp-"];
+const KEY_PREFIXES: &[&str] = &[
+    "sk-",
+    "gsk_",
+    "xai-",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "github_pat_",
+    "lin_api_",
+    "tvly-",
+    "AIza",
+    "BSA",
+    "xoxb-",
+    "xoxp-",
+    "sk_live_",
+    "sk_test_",
+    "rk_live_",
+    "rk_test_",
+    "whsec_",
+];
 
 /// A key prefix is followed by at least this many characters.
 const KEY_TAIL: usize = 16;
@@ -111,7 +131,15 @@ fn scrub_value(value: &mut Value, home: &str, is_message: bool) {
 /// letters and digits counts as a key too; elsewhere, such as in debug ids, it's kept.
 fn scrub_text(text: &str, home: &str, is_message: bool) -> String {
     let text = if home.len() > 1 { text.replace(home, "~") } else { text.to_string() };
-    let text = scrub_emails(&scrub_credentials(&text));
+    scrub_keys(&scrub_emails(&scrub_credentials(&text)), is_message)
+}
+
+/// `text` without keys that look like one, and without user names and passwords in addresses.
+pub(crate) fn hide_keys(text: &str) -> String {
+    scrub_keys(&scrub_credentials(text), false)
+}
+
+fn scrub_keys(text: &str, is_message: bool) -> String {
     let mut scrubbed = String::with_capacity(text.len());
     let mut run = String::new();
     let mut after_bearer = false;
@@ -136,6 +164,12 @@ fn scrub_text(text: &str, home: &str, is_message: bool) -> String {
     }
     flush(&mut run, &mut scrubbed, &mut after_bearer);
     scrubbed
+}
+
+/// Whether `text` looks like it holds a key, or an address with a user name and password in it.
+pub fn holds_key(text: &str) -> bool {
+    let scrubbed = scrub_text(text, "", true);
+    ["[key]", "[credentials]"].iter().any(|mark| scrubbed.matches(mark).count() > text.matches(mark).count())
 }
 
 /// `text` with what comes between `scheme://` and `@` in an address, such as the user name

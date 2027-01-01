@@ -40,6 +40,8 @@ import type { Spending } from '../rust/Spending.ts';
 import type { ActionOutput } from '../rust/ActionOutput.ts';
 import type { ActionRun } from '../rust/ActionRun.ts';
 import type { BranchState } from '../rust/BranchState.ts';
+import type { RequestDetail } from '../rust/RequestDetail.ts';
+import type { RequestSummary } from '../rust/RequestSummary.ts';
 import type { WebhookDetail } from '../rust/WebhookDetail.ts';
 import type { WebhookStatus } from '../rust/WebhookStatus.ts';
 import type { WebhookSummary } from '../rust/WebhookSummary.ts';
@@ -55,6 +57,8 @@ export type Scenario = {
     archived?: ArchivedTask[];
     /** How many older mails and webhooks were caught, besides the first ones. */
     caught?: { mails: number; webhooks: number };
+    /** The tasks' apps answered a few requests, which Vixen recorded. */
+    requests?: boolean;
     /** Where the tasks' branches stand, by task; two files to commit by default. */
     branches?: Record<string, BranchState>;
     /** Why Vixen keeps old archived tasks when it cleans up by itself, by id. */
@@ -75,6 +79,8 @@ export type Scenario = {
     spending?: Spending;
     /** Commands that fail from the start, with the message Rust gives. */
     refuses?: Record<string, string>;
+    /** What Paste in a field's menu puts in. */
+    clipboard?: string;
     /** What Continue all says about tasks that couldn't go on. */
     cantContinue?: string;
     /** The caught mail's HTML, instead of the welcome mail's. */
@@ -286,6 +292,68 @@ const webhookDetail: WebhookDetail = {
     response_body: 'Payment tr_WDqYK6vllg is paid.',
 };
 
+const requestSummary = (fields: Partial<RequestSummary>): RequestSummary => ({
+    id: 'r1',
+    agent_id: 'ready',
+    received_at: new Date(Date.now() - 60_000).toISOString(),
+    kind: 'request',
+    method: 'GET',
+    url: '/orders',
+    status: 200,
+    duration_ms: 182.4,
+    failed: false,
+    queries: 0,
+    most_repeated: 0,
+    slow_queries: 0,
+    ...fields,
+});
+
+/** What the tasks' apps did, newest first: a failed checkout, a page with a query per row, and a plain one. */
+const recorded: RequestDetail[] = [
+    {
+        summary: requestSummary({ id: 'r3', method: 'POST', url: '/checkout', status: 500, duration_ms: 87.4, failed: true, queries: 1 }),
+        route: '/checkout (checkout.pay)',
+        queries: [{ sql: "insert into orders (email) values ('ann@shop.test')", duration_ms: 1.5, connection: 'mysql' }],
+        logs: [
+            { level: 'error', message: 'The payment failed', context: '{"order":42}' },
+            { level: 'info', message: 'Told the customer', context: '' },
+        ],
+        jobs: [{ name: 'SendReceipt', queue: 'mails', connection: 'redis', status: 'failed', error: 'Connection refused' }],
+        dumps: [{ text: 'array:1 [\n  "total" => 1250\n]', source: 'src/Checkout.php:31' }],
+        http: [{ method: 'POST', url: 'https://api.pay.test/v2/payments', status: null, duration_ms: 3000, error: 'Timed out' }],
+        left_out: 2,
+        repeated: [],
+        slow: [],
+    },
+    {
+        summary: requestSummary({ id: 'r2', queries: 5, most_repeated: 4, slow_queries: 1 }),
+        route: '/orders (orders.index)',
+        queries: [
+            { sql: 'select * from orders order by created_at desc', duration_ms: 140, connection: 'mysql' },
+            ...[1, 2, 3, 4].map((id) => ({ sql: `select * from users where users.id = ${id} limit 1`, duration_ms: 1.25, connection: 'mysql' })),
+        ],
+        logs: [],
+        jobs: [],
+        dumps: [],
+        http: [],
+        left_out: 0,
+        repeated: [{ sql: 'select * from users where users.id = ? limit ?', duration_ms: 5, queries: [1, 2, 3, 4] }],
+        slow: [0],
+    },
+    {
+        summary: requestSummary({ id: 'r1', agent_id: 'looking', url: '/about', duration_ms: 4.2 }),
+        route: '',
+        queries: [],
+        logs: [],
+        jobs: [],
+        dumps: [],
+        http: [],
+        left_out: 0,
+        repeated: [],
+        slow: [],
+    },
+];
+
 /** The tunnel, off until a test switches it on. */
 const tunnel = { on: false, settings: { provider: 'cloudflared', ngrok_domain: '', expose_subdomain: '', expose_domain: '' } as WebhookStatus['settings'] };
 
@@ -477,6 +545,7 @@ const preferences: Preferences = {
     pull_base_branch: true,
     split_requests: true,
     tell_conflicts: true,
+    offer_instructions: true,
     auto_start_dev_servers: false,
     runtime_context: false,
     editor: 'Visual Studio Code',
@@ -572,6 +641,7 @@ const allMails = [...mails, ...older(mails[0], scenario.caught?.mails)];
 const allWebhooks = [...webhooks, ...older(webhooks[0], scenario.caught?.webhooks)];
 
 const state = {
+    requests: scenario.requests ? recorded : [],
     agents: scenario.agents ?? [ready, looking],
     archived: scenario.archived ?? [],
     branches: { ...scenario.branches } as Record<string, BranchState>,
@@ -917,6 +987,30 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
             emit('agent-changed', rated);
             return null;
         }
+        case 'read_clipboard':
+            return scenario.clipboard ?? null;
+        case 'suggest_instruction': {
+            const entry = state.transcripts[id]?.[Number(args.entry)];
+            return entry?.kind === 'user' ? entry.text : '';
+        }
+        case 'keep_instruction':
+        case 'dismiss_instruction': {
+            const task = state.agents.find((candidate) => candidate.id === id);
+            const project = state.projects.find((candidate) => candidate.id === task?.project_id);
+            if (!task || !project) throw 'That agent no longer exists.';
+            if (command === 'dismiss_instruction' || args.offered !== null) {
+                const answered = { ...task, instruction_offer: null };
+                state.agents = state.agents.map((candidate) => (candidate.id === id ? answered : candidate));
+                emit('agent-changed', answered);
+            }
+            if (command === 'dismiss_instruction') return null;
+            // As Rust does, on a line of its own after the others, once.
+            const defaults = project.settings.defaults;
+            const lines = defaults.instructions.split('\n').filter(Boolean);
+            const added = !lines.includes(String(args.text));
+            if (added) project.settings = { ...project.settings, defaults: { ...defaults, instructions: [...lines, String(args.text)].join('\n') } };
+            return { project, added };
+        }
         case 'restore_agent': {
             const task = state.archived.find((candidate) => candidate.id === id);
             if (!task) throw "This task isn't archived.";
@@ -1203,6 +1297,17 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
         }
         case 'claude_usage':
             return state.usage;
+        case 'list_requests':
+            return state.requests.map((request) => request.summary);
+        case 'get_request': {
+            const request = state.requests.find((candidate) => candidate.summary.id === id);
+            if (!request) throw new Error('This request is gone. Vixen keeps the newest 100 of each task.');
+            return request;
+        }
+        case 'clear_requests':
+            state.requests = [];
+            emit('requests-changed', null);
+            return null;
         case 'webhook_status':
             return webhookStatus();
         case 'list_webhooks':

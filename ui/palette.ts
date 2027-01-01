@@ -86,6 +86,7 @@ function computeItems(): Item[] {
 const icons = {
     webhooks:
         '<svg viewBox="0 0 24 24"><path d="M9 17a3 3 0 1 1-4.5-2.6L8 8.5"/><path d="M15 17h-6"/><path d="M12 4.5a3 3 0 1 1 3.4 4.8L19 15.5"/><circle cx="18" cy="17" r="3"/></svg>',
+    requests: '<svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>',
     keyboard: '<svg viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6.5 10h.01M10 10h.01M14 10h.01M17.5 10h.01M8 14h8"/></svg>',
     usage: '<svg viewBox="0 0 24 24"><path d="M4 20h16M7 16v-5M12 16V5M17 16V9"/></svg>',
 };
@@ -98,6 +99,7 @@ const actionIcons = (): Record<Extract<Target, { kind: 'action' }>['action'], st
     'new-project': agentIcons.plus,
     mail: agentIcons.mail,
     webhooks: icons.webhooks,
+    requests: icons.requests,
     services: agentIcons.database,
     settings: agentIcons.gear,
     setup: agentIcons.checkCircle,

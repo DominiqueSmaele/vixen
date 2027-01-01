@@ -13,6 +13,7 @@ export type Action =
     | 'mail'
     | 'services'
     | 'webhooks'
+    | 'requests'
     | 'settings'
     | 'next-task'
     | 'previous-task'
@@ -42,7 +43,7 @@ export const SHORTCUTS: { action: Action; keys: string; label: string }[] = [
     { action: 'palette', keys: '⌘K', label: 'Start, open or find anything' },
     { action: 'focus-message', keys: '⌘L', label: 'Write a message' },
     { action: 'dictate', keys: '⇧⌘D', label: 'Dictate the message, or stop' },
-    { action: 'find-task', keys: '⌘F', label: 'Search tasks (in Mail, Webhooks and Settings: search them)' },
+    { action: 'find-task', keys: '⌘F', label: 'Search tasks (in Mail, Webhooks, Requests and Settings: search them)' },
     { action: 'find-in-task', keys: '⇧⌘F', label: 'Find in the conversation' },
     { action: 'pin-task', keys: '⇧⌘P', label: 'Pin or unpin the task' },
     { action: 'hold-task', keys: '⇧⌘H', label: 'Put the task on hold, or bring it back' },
@@ -57,6 +58,7 @@ export const SHORTCUTS: { action: Action; keys: string; label: string }[] = [
     { action: 'mail', keys: '⌘2', label: 'Mail' },
     { action: 'services', keys: '⌘3', label: 'Services' },
     { action: 'webhooks', keys: '⌘4', label: 'Webhooks' },
+    { action: 'requests', keys: '⌘5', label: 'Requests' },
     { action: 'settings', keys: '⌘,', label: 'Settings' },
     { action: 'shortcuts', keys: '⌘/', label: 'Keyboard shortcuts' },
 ];
@@ -277,11 +279,11 @@ export function togglesPlan(press: Press, shortcuts: Shortcuts): boolean {
     return shortcuts['plan-mode'] !== '' && keysFromPress(press) === shortcuts['plan-mode'];
 }
 
-/** What a key does in the list of mail or webhooks. */
+/** What a key does in the list of mail, webhooks or requests. */
 export type ListKey = 'next' | 'previous' | 'delete' | 'search';
 
 /**
- * What a key press does in the list of mail or webhooks, or null. Of the keys with a modifier
+ * What a key press does in the list of mail, webhooks or requests, or null. Of the keys with a modifier
  * only the one that searches tasks does something: the others are shortcuts of their own and
  * leave the selected item alone.
  */

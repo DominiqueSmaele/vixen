@@ -75,7 +75,7 @@ struct AppState {
     /// Provider keys read from the Keychain, so it's asked once per key, not on every save.
     keys: Mutex<HashMap<String, Option<String>>>,
     /// Has triggers look at once, rather than at their next time.
-    look_for_triggers: Arc<tokio::sync::Notify>,
+    look_for_triggers: triggers::Wakes,
 }
 
 impl AppState {
@@ -379,6 +379,11 @@ impl webhooks::Host for TauriWebhooks {
 
     fn received(&self, webhook: &webhooks::WebhookSummary) {
         let _ = self.app.emit("webhook-received", webhook);
+        if webhook.app_failed()
+            && let Some(state) = self.app.try_state::<AppState>()
+        {
+            state.look_for_triggers.webhook_failed.notify_one();
+        }
     }
 }
 
@@ -492,6 +497,26 @@ fn clear_webhooks(webhooks: State<Arc<webhooks::Webhooks>>, project: Option<Stri
 #[tauri::command]
 async fn replay_webhook(webhooks: State<'_, Arc<webhooks::Webhooks>>, id: String) -> Result<webhooks::WebhookSummary, String> {
     webhooks.replay(&id).await
+}
+
+// ---- Requests ---------------------------------------------------------------
+
+/// What every task's app did on each request, newest first.
+#[tauri::command]
+fn list_requests(hub: State<Arc<hub::Hub>>) -> Vec<runtime_context::RequestSummary> {
+    hub.runtime.summaries()
+}
+
+/// One request with its queries, log lines, jobs, dumps and HTTP calls.
+#[tauri::command]
+fn get_request(hub: State<Arc<hub::Hub>>, id: String) -> Result<runtime_context::RequestDetail, String> {
+    hub.runtime.detail(&id)
+}
+
+/// Delete every recorded request.
+#[tauri::command]
+fn clear_requests(hub: State<Arc<hub::Hub>>) {
+    hub.runtime.clear();
 }
 
 // ---- Services ---------------------------------------------------------------
@@ -678,6 +703,10 @@ impl agents::Host for TauriHost {
     fn webhook_url(&self, agent_id: &str) -> Option<String> {
         self.app.try_state::<Arc<webhooks::Webhooks>>()?.url_for(&format!("agent:{agent_id}"))
     }
+
+    fn caught_webhooks(&self) -> Option<Arc<webhooks::WebhookStore>> {
+        Some(self.app.try_state::<Arc<webhooks::Webhooks>>()?.store.clone())
+    }
 }
 
 #[tauri::command]
@@ -763,10 +792,12 @@ async fn create_agent(
     files: Option<Vec<String>>,
     on_branch: Option<String>,
     pull_request: Option<String>,
+    own_words: Option<String>,
 ) -> Result<AgentView, String> {
     let after = after.filter(|id| !id.is_empty());
     let (images, files) = (images.unwrap_or_default(), files.unwrap_or_default());
-    let picks = Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, stacked_on, images, files, existing: None, ..Picks::default() };
+    let picks =
+        Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, stacked_on, images, files, existing: None, own_words, ..Picks::default() };
     match (pull_request, on_branch) {
         (Some(url), _) => manager.create_on(&project_id, &prompt, picks, WorkOn::PullRequest(url)).await,
         (None, Some(branch)) => manager.create_on(&project_id, &prompt, picks, WorkOn::Branch(branch)).await,
@@ -1025,8 +1056,15 @@ async fn chat_commands(
 }
 
 #[tauri::command]
-fn send_to_agent(manager: State<Arc<AgentManager>>, id: String, text: String, images: Option<Vec<agents::Upload>>, files: Option<Vec<String>>) -> Result<(), String> {
-    manager.send_with_files(&id, &text, &images.unwrap_or_default(), &files.unwrap_or_default())
+fn send_to_agent(
+    manager: State<Arc<AgentManager>>,
+    id: String,
+    text: String,
+    images: Option<Vec<agents::Upload>>,
+    files: Option<Vec<String>>,
+    own_words: Option<String>,
+) -> Result<(), String> {
+    manager.send_typed(&id, &text, &images.unwrap_or_default(), &files.unwrap_or_default(), own_words.as_deref())
 }
 
 /// Attach a file to a message that's still being written: gives the id its bytes and its message go by.
@@ -1171,7 +1209,7 @@ fn save_trigger(state: State<AppState>, manager: State<Arc<AgentManager>>, trigg
     trigger.check_project(manager.projects_with_scratch().iter().any(|project| project.id == trigger.project_id))?;
     let mut config = state.config.lock().unwrap();
     config.change_and_save(|config| triggers::save(&mut config.triggers, trigger))?;
-    state.look_for_triggers.notify_one();
+    state.look_for_triggers.saved.notify_one();
     Ok(trigger_views(&config))
 }
 
@@ -1213,6 +1251,24 @@ fn restore_checkpoint(manager: State<Arc<AgentManager>>, id: String, entry: usiz
 #[tauri::command]
 fn rate_reply(manager: State<Arc<AgentManager>>, id: String, entry: usize, good: Option<bool>) -> Result<(), String> {
     manager.rate_reply(&id, entry, good)
+}
+
+/// What to start from when the user wants one of their messages kept as a project instruction.
+#[tauri::command]
+fn suggest_instruction(manager: State<Arc<AgentManager>>, id: String, entry: usize) -> Result<String, String> {
+    manager.suggest_instruction(&id, entry)
+}
+
+/// Keep an instruction for the agent's project: one Vixen offered from the message at `offered`, or the user's own.
+#[tauri::command]
+fn keep_instruction(manager: State<Arc<AgentManager>>, id: String, text: String, offered: Option<usize>) -> Result<agents::KeptInstruction, String> {
+    manager.keep_instruction(&id, &text, offered)
+}
+
+/// Don't offer the instruction from the message at `entry` again.
+#[tauri::command]
+fn dismiss_instruction(manager: State<Arc<AgentManager>>, id: String, entry: usize) -> Result<(), String> {
+    manager.dismiss_instruction(&id, entry)
 }
 
 /// Have an agent answer again what its last reply answered, from the files as they were then.
@@ -1848,7 +1904,7 @@ fn set_linear_key(app: AppHandle, key: String) -> Result<String, String> {
 #[tauri::command]
 fn set_sentry_token(app: AppHandle, token: String) -> Result<String, String> {
     let hint = set_service_key(&app, config::SENTRY_ACCOUNT, &token)?;
-    app.state::<AppState>().look_for_triggers.notify_one();
+    app.state::<AppState>().look_for_triggers.saved.notify_one();
     Ok(hint)
 }
 
@@ -2226,9 +2282,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let agents = MenuItem::with_id(app, "agents", "Agents", true, None::<&str>)?;
     let mail = MenuItem::with_id(app, "mail", "Mail", true, None::<&str>)?;
     let webhooks = MenuItem::with_id(app, "webhooks", "Webhooks", true, None::<&str>)?;
+    let requests = MenuItem::with_id(app, "requests", "Requests", true, None::<&str>)?;
     let services = MenuItem::with_id(app, "services", "Services", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Vixen", true, Some("CmdOrCtrl+Q"))?;
-    let menu = Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &agents, &mail, &webhooks, &services, &PredefinedMenuItem::separator(app)?, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &agents, &mail, &webhooks, &requests, &services, &PredefinedMenuItem::separator(app)?, &quit])?;
 
     TrayIconBuilder::with_id("main")
         .icon_templated(Image::from_bytes(include_bytes!("../icons/tray.png"))?)
@@ -2237,7 +2294,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "quit" => app.exit(0),
-            "agents" | "mail" | "webhooks" | "services" => {
+            "agents" | "mail" | "webhooks" | "requests" | "services" => {
                 show_main_window(app);
                 let _ = app.emit("navigate", event.id.as_ref());
             }
@@ -2332,7 +2389,7 @@ fn main() {
             app.manage(MailServer { status: Mutex::new(MailServerStatus { port: smtp_port, running: false, error: None }), task: Mutex::new(None) });
             let manager = ServiceManager::new(Arc::new(services::TauriEvents(app.handle().clone())), data_dir.join("services"), config.clone());
             app.manage(manager.clone());
-            app.manage(AppState { config: config.clone(), data_dir: data_dir.clone(), keys: Mutex::new(HashMap::new()), look_for_triggers: Arc::default() });
+            app.manage(AppState { config: config.clone(), data_dir: data_dir.clone(), keys: Mutex::new(HashMap::new()), look_for_triggers: triggers::Wakes::default() });
             let listener = app.handle().clone();
             app.manage(dictation::Dictation::new(move |heard| {
                 let _ = listener.emit("dictation-heard", heard);
@@ -2393,10 +2450,6 @@ fn main() {
                         let _ = told.emit("schedules-changed", ());
                     },
                 );
-                let told = app.handle().clone();
-                triggers::watch(config.clone(), agents::events::Events(agents.clone()), app.state::<AppState>().look_for_triggers.clone(), move || {
-                    let _ = told.emit("triggers-changed", ());
-                });
             }
             let tidy = agents.clone();
             tauri::async_runtime::spawn(async move {
@@ -2429,8 +2482,19 @@ fn main() {
             });
             let caught = webhooks::Webhooks::new(&data_dir.join("webhooks"), Arc::new(TauriWebhooks { app: app.handle().clone() }), webhooks::DEFAULT_PORT, webhooks_kept);
             hub.set_webhooks(caught.clone());
+            let window = app.handle().clone();
+            hub.runtime.on_change(move || {
+                let _ = window.emit("requests-changed", ());
+            });
             app.manage(caught);
             app.manage(hub);
+            // Once there are caught webhooks to look at, and not on a copy of the data, as for schedules.
+            if custom_data_dir.is_none() {
+                let told = app.handle().clone();
+                triggers::watch(config.clone(), agents::events::Events(agents.clone()), app.state::<AppState>().look_for_triggers.clone(), move || {
+                    let _ = told.emit("triggers-changed", ());
+                });
+            }
             app.manage(agents);
 
             missing_page::explain_if_missing(app.handle());
@@ -2498,6 +2562,9 @@ fn main() {
             delete_webhook,
             clear_webhooks,
             replay_webhook,
+            list_requests,
+            get_request,
+            clear_requests,
             list_services,
             start_service,
             stop_service,
@@ -2542,6 +2609,9 @@ fn main() {
             revise_plan,
             restore_checkpoint,
             rate_reply,
+            suggest_instruction,
+            keep_instruction,
+            dismiss_instruction,
             redo_reply,
             fork_agent,
             ask_side,

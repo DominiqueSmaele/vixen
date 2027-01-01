@@ -3,8 +3,9 @@
 //! setting is on, a task's dev server gets a reporter for each runtime (PHP, Node, Python and
 //! Ruby, in `reporters/`), each loaded through that runtime's own environment variables, and
 //! a token; the reporter posts one report per request to the hub's `/runtime` endpoint on
-//! 127.0.0.1, and the hub keeps it here under the task it belongs to. Agents read only their own task's reports, through `request_list` and
-//! `request_read`. Reports live in memory only, a bounded number per task.
+//! 127.0.0.1, and the hub keeps it here under the task it belongs to. Agents read only their own
+//! task's reports, through `request_list` and `request_read`; the user sees every task's in the
+//! Requests view. Reports live in memory only, a bounded number per task.
 //!
 //! Any stack can report the same way: POST a JSON report (see `Report`) to
 //! `VIXEN_RUNTIME_URL` with `Authorization: Bearer $VIXEN_RUNTIME_TOKEN`.
@@ -12,8 +13,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+pub mod findings;
+
+use findings::{Findings, Repeated};
 
 /// The reporter PHP loads before each script.
 const PHP_REPORTER: &str = include_str!("reporters/reporter.php");
@@ -58,9 +63,82 @@ pub struct Report {
     pub http: Vec<HttpCall>,
     /// Entries the reporter or Vixen left out to keep the report small.
     pub left_out: usize,
+    /// What stands out in its queries. Vixen works it out; a reporter can't send it.
+    #[serde(skip)]
+    pub findings: Findings,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+impl Report {
+    /// Whether something in the request went wrong.
+    pub fn failed(&self) -> bool {
+        self.status.is_some_and(|status| status >= 400)
+            || self.logs.iter().any(|log| matches!(log.level.to_ascii_lowercase().as_str(), "error" | "critical" | "fatal" | "alert" | "emergency"))
+            || self.jobs.iter().any(|job| job.status == "failed")
+            || self.http.iter().any(|call| !call.error.is_empty() || call.status.is_some_and(|status| status >= 500))
+    }
+
+    /// What the Requests view lists of it, as one of task `agent_id`'s.
+    fn summary(&self, agent_id: &str) -> RequestSummary {
+        RequestSummary {
+            id: self.id.clone(),
+            agent_id: agent_id.to_string(),
+            received_at: self.received_at.clone(),
+            kind: self.kind.clone(),
+            method: self.method.clone(),
+            url: self.url.clone(),
+            status: self.status,
+            duration_ms: self.duration_ms,
+            failed: self.failed(),
+            queries: self.queries.len(),
+            most_repeated: self.findings.repeated.first().map_or(0, |group| group.queries.len()),
+            slow_queries: self.findings.slow.len(),
+        }
+    }
+}
+
+/// What the Requests view lists of one request or job.
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct RequestSummary {
+    pub id: String,
+    /// The task whose app it was.
+    pub agent_id: String,
+    pub received_at: String,
+    /// `request`, or `job` for one a queue worker ran.
+    pub kind: String,
+    pub method: String,
+    /// The path and query, or the job's name.
+    pub url: String,
+    pub status: Option<u16>,
+    pub duration_ms: Option<f64>,
+    /// Whether its answer, a log line, a job or an HTTP call says something went wrong.
+    pub failed: bool,
+    pub queries: usize,
+    /// How many times its most repeated query ran; 0 when none repeats.
+    pub most_repeated: usize,
+    pub slow_queries: usize,
+}
+
+/// One request or job in full, for the Requests view.
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct RequestDetail {
+    pub summary: RequestSummary,
+    /// The route that answered, such as `/orders/{order} (orders.show)`.
+    pub route: String,
+    pub queries: Vec<Query>,
+    pub logs: Vec<LogLine>,
+    pub jobs: Vec<Job>,
+    pub dumps: Vec<Dump>,
+    pub http: Vec<HttpCall>,
+    /// Entries left out to keep the report small.
+    pub left_out: usize,
+    pub repeated: Vec<Repeated>,
+    /// The slow queries' places in `queries`, counted from 0.
+    pub slow: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(default)]
 pub struct Query {
     pub sql: String,
@@ -68,8 +146,10 @@ pub struct Query {
     pub connection: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(default)]
+// The services' logs have a `LogLine` of their own in the UI.
+#[ts(rename = "RequestLogLine")]
 pub struct LogLine {
     pub level: String,
     pub message: String,
@@ -77,7 +157,7 @@ pub struct LogLine {
     pub context: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(default)]
 pub struct Job {
     pub name: String,
@@ -88,7 +168,7 @@ pub struct Job {
     pub error: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(default)]
 pub struct Dump {
     pub text: String,
@@ -96,7 +176,7 @@ pub struct Dump {
     pub source: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(default)]
 pub struct HttpCall {
     pub method: String,
@@ -125,9 +205,22 @@ pub struct RuntimeContext {
     /// nothing more arrives with it.
     reports: Mutex<HashMap<String, VecDeque<Report>>>,
     next_id: AtomicU64,
+    /// Told after reports come or go, never while a lock here is held.
+    changed: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl RuntimeContext {
+    /// Call `changed` whenever reports come or go. Set once, when the app starts.
+    pub fn on_change(&self, changed: impl Fn() + Send + Sync + 'static) {
+        let _ = self.changed.set(Box::new(changed));
+    }
+
+    fn tell(&self) {
+        if let Some(changed) = self.changed.get() {
+            changed();
+        }
+    }
+
     /// The token task `agent`'s app reports with: the same one for as long as the task exists.
     pub fn token_for(&self, agent: &str) -> String {
         let mut tokens = self.tokens.lock().unwrap();
@@ -154,6 +247,14 @@ impl RuntimeContext {
         if report.kind.is_empty() {
             report.kind = "request".into();
         }
+        report.findings = findings::find(&report.queries);
+        let id = self.keep_report(token, report)?;
+        self.tell();
+        Ok(id)
+    }
+
+    /// Put `report` under the task that holds `token`, and return the id it got.
+    fn keep_report(&self, token: &str, mut report: Report) -> Result<String, Refused> {
         let tokens = self.tokens.lock().unwrap();
         let agent = tokens.get(token).ok_or(Refused::Stranger)?;
         report.id = format!("r{}", self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
@@ -177,19 +278,55 @@ impl RuntimeContext {
         self.reports.lock().unwrap().get(agent)?.iter().find(|report| report.id == id).cloned()
     }
 
+    /// Every task's requests, newest first, for the user.
+    pub fn summaries(&self) -> Vec<RequestSummary> {
+        let mut found: Vec<(u64, RequestSummary)> = {
+            let reports = self.reports.lock().unwrap();
+            reports.iter().flat_map(|(agent, kept)| kept.iter().map(|report| (number_of(&report.id), report.summary(agent)))).collect()
+        };
+        found.sort_by_key(|(number, _)| std::cmp::Reverse(*number));
+        found.into_iter().map(|(_, summary)| summary).collect()
+    }
+
+    /// One request in full, whichever task's it is, for the user.
+    pub fn detail(&self, id: &str) -> Result<RequestDetail, String> {
+        let found = self.reports.lock().unwrap().iter().find_map(|(agent, kept)| kept.iter().find(|report| report.id == id).map(|report| (agent.clone(), report.clone())));
+        let (agent, report) = found.ok_or_else(|| format!("This request is gone. Vixen keeps the newest {MAX_REPORTS} of each task."))?;
+        let summary = report.summary(&agent);
+        let Report { route, queries, logs, jobs, dumps, http, left_out, findings, .. } = report;
+        Ok(RequestDetail { summary, route, queries, logs, jobs, dumps, http, left_out, repeated: findings.repeated, slow: findings.slow })
+    }
+
+    /// Drop every report. The apps running now go on reporting.
+    pub fn clear(&self) {
+        self.reports.lock().unwrap().clear();
+        self.tell();
+    }
+
     /// The task is gone: its token stops working and its reports go.
     pub fn forget(&self, agent: &str) {
-        let mut tokens = self.tokens.lock().unwrap();
-        tokens.retain(|_, owner| owner != agent);
-        self.reports.lock().unwrap().remove(agent);
+        {
+            let mut tokens = self.tokens.lock().unwrap();
+            tokens.retain(|_, owner| owner != agent);
+            self.reports.lock().unwrap().remove(agent);
+        }
+        self.tell();
     }
 
     /// The setting was turned off: nothing gathered is kept, and no token works any more.
     pub fn forget_all(&self) {
-        let mut tokens = self.tokens.lock().unwrap();
-        tokens.clear();
-        self.reports.lock().unwrap().clear();
+        {
+            let mut tokens = self.tokens.lock().unwrap();
+            tokens.clear();
+            self.reports.lock().unwrap().clear();
+        }
+        self.tell();
     }
+}
+
+/// The number in a report's id, which counts up as they come in.
+fn number_of(id: &str) -> u64 {
+    id.trim_start_matches('r').parse().unwrap_or_default()
 }
 
 /// Cut a report down to `MAX_ITEMS` entries of each kind, `MAX_TEXT` characters per text and
