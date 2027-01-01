@@ -1,5 +1,7 @@
 // Whole objects of the shapes Rust sends, for tests: each test names only the fields it is about.
 
+import type { LanguageView } from '../rust/LanguageView.ts';
+import type { VersionView } from '../rust/VersionView.ts';
 import type { AgentView } from '../rust/AgentView.ts';
 import type { ArchivedTask } from '../rust/ArchivedTask.ts';
 import type { CodingToolView } from '../rust/CodingToolView.ts';
@@ -206,6 +208,29 @@ export function provider(fields: Partial<Provider> = {}): Provider {
         refreshed_at: null,
         ...fields,
     };
+}
+
+/** A version of a language on this Mac, which Homebrew installed unless told otherwise. */
+export function languageVersion(change: Partial<VersionView> = {}): VersionView {
+    return {
+        id: 'homebrew:22',
+        version: '22.14.0',
+        source: 'Homebrew',
+        path: '/opt/homebrew/opt/node@22/bin',
+        managed: true,
+        update: null,
+        moves_to: null,
+        dropped: false,
+        drops_on: null,
+        used_by: [],
+        job: null,
+        ...change,
+    };
+}
+
+/** A language in the Services view, with nothing on this Mac and nothing to install. */
+export function language(id: string, name: string, change: Partial<LanguageView> = {}): LanguageView {
+    return { id, name, versions: [], available: [], ...change };
 }
 
 export function searchService(id: string, name: string, keyHint = ''): SearchService {

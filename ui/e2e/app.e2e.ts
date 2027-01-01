@@ -1175,6 +1175,51 @@ test('tasks held by the limit for all agents say why, with a way to go on or cha
     await page.waitFor(`document.querySelector('#view-settings.active [data-dropdown="daily_limit"]')`, 'the setting');
 });
 
+/** Open the Services view and wait for its languages. */
+async function openLanguages(page: Page): Promise<void> {
+    await page.click('.nav-item[data-view="services"]');
+    await page.waitFor(`document.querySelector('.language-row')`, 'the languages');
+}
+
+test('Services lists each language’s versions, with other tools’ folded away and never to remove', async () => {
+    const page = await open();
+    await openLanguages(page);
+    expect(await page.text('[data-language="php"].language-row')).toContain('Used by your login shell and shop');
+    expect(await page.text('[data-language="node"].language-row')).toContain('No longer in Homebrew');
+    expect(await page.text('[data-language="node"].language-row')).not.toContain('nvm');
+    await page.click('[data-language-open="node"]');
+    await page.waitFor(`document.querySelectorAll('.language-row[data-language="node"] .language-version').length === 4`, 'every Node');
+    expect(await page.clipped('#languages')).toEqual([]);
+    await page.click('[data-version="nvm:24.1.0"] [data-language-menu]');
+    await page.waitFor(`document.querySelector('.context-menu')`, 'its menu');
+    expect(await page.text('.context-menu')).not.toContain('Remove');
+});
+
+test('a version is installed through Homebrew while the page shows how far it is', async () => {
+    const page = await open();
+    await openLanguages(page);
+    await page.click('[data-language-add="php"]');
+    await page.clickText('.context-menu button', 'PHP 8.5');
+    await page.waitFor(`document.querySelector('[data-line="8.5"]')?.innerText.includes('Installing… Pouring php@8.5')`, 'how far it is');
+    await page.waitFor(`document.querySelector('[data-version="homebrew:8.5"]')`, 'the new version');
+    expect(await page.calls('install_language')).toEqual([{ language: 'php', line: '8.5' }]);
+});
+
+test('removing a version that runs something says what, and waits for a yes', async () => {
+    const page = await open();
+    await openLanguages(page);
+    await page.click('[data-version="homebrew:8.4"] [data-language-menu]');
+    await page.clickText('.context-menu button', 'Remove…');
+    await page.waitFor(`document.querySelector('.dialog')?.innerText.includes('Your login shell and shop run on it.')`, 'what runs on it');
+    await page.clickText('#dialog-actions button', 'Cancel');
+    expect(await page.calls('remove_language')).toEqual([]);
+    await page.click('[data-version="homebrew:8.4"] [data-language-menu]');
+    await page.clickText('.context-menu button', 'Remove…');
+    await page.clickText('#dialog-actions button', 'Remove Anyway');
+    await page.waitFor(`!document.querySelector('[data-version="homebrew:8.4"]')`, 'it to go');
+    expect(await page.calls('remove_language')).toEqual([{ language: 'php', id: 'homebrew:8.4', evenInUse: true }]);
+});
+
 test('each button in the sidebar footer shows its view', async () => {
     const page = await open();
     for (const view of ['mail', 'webhooks', 'requests', 'services', 'settings']) {

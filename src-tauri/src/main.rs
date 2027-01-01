@@ -836,6 +836,36 @@ fn save_project_settings(manager: State<Arc<AgentManager>>, project_id: String, 
     manager.save_project_settings(&project_id, settings)
 }
 
+/// The versions of each language on this Mac, and those Homebrew has besides.
+#[tauri::command]
+async fn list_languages(manager: State<'_, Arc<AgentManager>>) -> Result<languages::LanguagesView, String> {
+    manager.languages_view().await
+}
+
+/// Read which versions Homebrew has; with `update`, look for new ones first.
+#[tauri::command]
+async fn refresh_languages(manager: State<'_, Arc<AgentManager>>, update: bool) -> Result<(), String> {
+    manager.refresh_languages(update).await
+}
+
+/// Install a version of a language with Homebrew.
+#[tauri::command]
+async fn install_language(manager: State<'_, Arc<AgentManager>>, language: String, line: String) -> Result<(), String> {
+    manager.install_language(&language, &line).await
+}
+
+/// Update a version Homebrew installed. Away from what runs on it only with `even_in_use`.
+#[tauri::command]
+async fn update_language(manager: State<'_, Arc<AgentManager>>, language: String, id: String, even_in_use: bool) -> Result<(), String> {
+    manager.update_language(&language, &id, even_in_use).await
+}
+
+/// Remove a version Homebrew installed. One something runs on only with `even_in_use`.
+#[tauri::command]
+async fn remove_language(manager: State<'_, Arc<AgentManager>>, language: String, id: String, even_in_use: bool) -> Result<(), String> {
+    manager.remove_language(&language, &id, even_in_use).await
+}
+
 /// The project's own `.env`, in its main checkout, for the editor.
 #[tauri::command]
 fn project_env(manager: State<Arc<AgentManager>>, project_id: String) -> Result<project_env::ProjectEnv, String> {
@@ -2393,6 +2423,10 @@ fn main() {
                 let claude = agents::shell_env::find_executable("claude", &env, std::slice::from_ref(&fallback)).unwrap_or(fallback);
                 Launch { claude, env }
             });
+            let told = app.handle().clone();
+            languages.on_change(move || {
+                let _ = told.emit("languages-changed", ());
+            });
             agents.set_languages(languages);
             // Before anything below puts a new date on a task: those tell it whether the clock can be right.
             agents.clean_up_by_itself();
@@ -2635,6 +2669,11 @@ fn main() {
             project_branches,
             project_settings,
             save_project_settings,
+            list_languages,
+            refresh_languages,
+            install_language,
+            update_language,
+            remove_language,
             project_env,
             save_project_env,
             agent_dev_server,

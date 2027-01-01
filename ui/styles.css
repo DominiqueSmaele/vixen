@@ -1901,6 +1901,72 @@ h1 {
     }
 }
 
+/* ---- Languages, under the services ---- */
+
+.service-groups:not(:empty) + .service-groups:not(:empty) {
+    margin-top: 24px;
+}
+
+.service-group > header .link-button {
+    margin-left: auto;
+}
+
+.language-icon {
+    font-size: calc(13px * var(--text-scale));
+    font-weight: 650;
+}
+
+/* Under the language's name, as far in. */
+.language-versions {
+    display: flex;
+    flex-basis: 100%;
+    flex-direction: column;
+    gap: 2px;
+    align-items: stretch;
+    margin-left: 48px;
+}
+
+.language-versions:empty {
+    display: none;
+}
+
+.language-versions > .link-button {
+    align-self: flex-start;
+}
+
+.language-version {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    min-height: 32px;
+    color: var(--muted);
+    font-size: calc(12px * var(--text-scale));
+}
+
+.language-version .version {
+    min-width: 62px;
+    color: var(--text);
+    font-size: calc(12px * var(--text-scale));
+}
+
+.language-source {
+    min-width: 72px;
+}
+
+/* What's left of the line; it gives way before the buttons do. */
+.language-note {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.language-version .service-error {
+    margin-left: 0;
+}
+
 /* ---- Settings ------------------------------------------------------------ */
 
 .settings {

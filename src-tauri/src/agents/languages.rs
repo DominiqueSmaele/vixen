@@ -3,8 +3,9 @@
 //! place can forget the versions; `crate::languages` decides which they are.
 
 use super::{AgentManager, Entry, Project};
-use crate::languages::{self, Choice, Languages};
+use crate::languages::{self, Choice, Language, Languages, LanguagesView, Users, view::note_users};
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::process::Command;
 
@@ -53,6 +54,69 @@ impl AgentManager {
                 self.emit_entry(id, index);
             }
         }
+    }
+
+    fn known_languages(&self) -> Result<Arc<Languages>, String> {
+        self.languages.get().cloned().ok_or_else(|| "Vixen is still starting. Try again in a moment.".to_string())
+    }
+
+    /// What runs on which version: the projects, as they are and in their tasks' worktrees, and
+    /// the login shell. Runs off the async threads, as it reads files and may ask programs.
+    fn language_users(&self, languages: &Languages) -> Users {
+        let env = self.login_env();
+        let mut users = Users::new();
+        for one in languages.in_login_shell(&env) {
+            users.entry((one.language, one.id())).or_default().push("Your login shell".into());
+        }
+        let worktrees: Vec<(String, PathBuf)> = self
+            .agents
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|saved| saved.agent.archived.is_none())
+            .map(|saved| (saved.agent.project_id.clone(), saved.agent.worktree.clone()))
+            .collect();
+        for project in self.projects() {
+            let own = worktrees.iter().filter(|(id, worktree)| *id == project.id && worktree.join(".git").exists()).map(|(_, worktree)| worktree);
+            for folder in std::iter::once(&project.path).chain(own) {
+                note_users(&mut users, &project.name, &languages.choices(&project.settings.languages, folder, &env));
+            }
+        }
+        users
+    }
+
+    /// The names of what runs on the version `id` of a language.
+    fn users_of(&self, languages: &Languages, language: &str, id: &str) -> Vec<String> {
+        Language::from_id(language).and_then(|language| self.language_users(languages).remove(&(language, id.to_string()))).unwrap_or_default()
+    }
+
+    /// The Services view's Languages part.
+    pub async fn languages_view(self: &Arc<Self>) -> Result<LanguagesView, String> {
+        let (languages, manager) = (self.known_languages()?, self.clone());
+        tokio::task::spawn_blocking(move || languages.view(&manager.login_env(), &manager.language_users(&languages)))
+            .await
+            .map_err(|e| format!("Vixen couldn't look for languages: {e}"))
+    }
+
+    /// Ask Homebrew which versions it has, looking for new ones first with `update`.
+    pub async fn refresh_languages(&self, update: bool) -> Result<(), String> {
+        self.known_languages()?.refresh_formulas(update).await
+    }
+
+    pub async fn install_language(&self, language: &str, line: &str) -> Result<(), String> {
+        self.known_languages()?.install(language, line).await
+    }
+
+    /// Update a version; refused when that takes it away from what runs on it, unless `even_in_use`.
+    pub async fn update_language(&self, language: &str, id: &str, even_in_use: bool) -> Result<(), String> {
+        let languages = self.known_languages()?;
+        languages.update(language, id, even_in_use, || self.users_of(&languages, language, id)).await
+    }
+
+    /// Remove a version; refused while something runs on it, unless `even_in_use`.
+    pub async fn remove_language(&self, language: &str, id: &str, even_in_use: bool) -> Result<(), String> {
+        let languages = self.known_languages()?;
+        languages.remove(language, id, even_in_use, || self.users_of(&languages, language, id)).await
     }
 
     /// The arguments for the terminal's `shell`, so the versions in `env` stay first in it, and

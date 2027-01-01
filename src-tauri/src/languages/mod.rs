@@ -13,11 +13,16 @@
 
 mod asked;
 mod found;
+pub mod homebrew;
+#[cfg(test)]
+mod real_tests;
 pub mod shell;
 mod versions;
+pub mod view;
 
 pub use asked::Ask;
 pub use found::{Found, Places, Source};
+pub use view::{LanguagesView, Users};
 
 use crate::agents::shell_env;
 use found::Programs;
@@ -65,6 +70,10 @@ impl Language {
             Self::Ruby => "ruby",
             Self::Go => "go",
         }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|language| language.id() == id)
     }
 
     /// What the user calls it.
@@ -209,11 +218,12 @@ pub struct Languages {
     /// Vixen's own folder for them: its shell files, and folders with one version's programs.
     dir: PathBuf,
     said: Mutex<Said>,
+    homebrew: homebrew::Homebrew,
 }
 
 impl Languages {
     pub fn new(places: Places, dir: PathBuf) -> Self {
-        Self { places, dir, said: Mutex::default() }
+        Self { places, dir, said: Mutex::default(), homebrew: homebrew::Homebrew::default() }
     }
 
     /// The languages of this Mac, with Homebrew where it is.

@@ -18,6 +18,8 @@ import type { Entry } from '../rust/Entry.ts';
 import type { AgentDiff } from '../rust/AgentDiff.ts';
 import type { FileDiff } from '../rust/FileDiff.ts';
 import type { FoundProject } from '../rust/FoundProject.ts';
+import type { LanguagesView } from '../rust/LanguagesView.ts';
+import type { LanguageJob } from '../rust/LanguageJob.ts';
 import type { Kind } from '../rust/Kind.ts';
 import type { MailDetail } from '../rust/MailDetail.ts';
 import type { MailSummary } from '../rust/MailSummary.ts';
@@ -44,7 +46,7 @@ import type { RequestSummary } from '../rust/RequestSummary.ts';
 import type { WebhookDetail } from '../rust/WebhookDetail.ts';
 import type { WebhookStatus } from '../rust/WebhookStatus.ts';
 import type { WebhookSummary } from '../rust/WebhookSummary.ts';
-import { agent, branch, fileDiff, project, provider } from '../tests/fixtures.ts';
+import { agent, branch, fileDiff, language, languageVersion, project, provider } from '../tests/fixtures.ts';
 
 type Handler = (event: { payload: unknown }) => void;
 type Call = { command: string; args: Record<string, unknown> };
@@ -86,6 +88,8 @@ export type Scenario = {
     databases?: boolean;
     /** S3 storage runs beside the other services. */
     storage?: boolean;
+    /** The languages on this pretend Mac; some of each by default. */
+    languages?: LanguagesView;
     /** Redis is installed and running, and so is MongoDB, both with data to browse. */
     browsable?: boolean;
     preferences?: Partial<Preferences>;
@@ -470,6 +474,59 @@ function changeService(id: string, change: Partial<ServiceView>): null {
     return null;
 }
 
+/** The languages as they stand: Homebrew's list comes once something asked for it. */
+let languages: LanguagesView = {
+    homebrew: true,
+    listed: true,
+    languages: [
+        language('php', 'PHP', {
+            versions: [
+                languageVersion({ id: 'homebrew:8.4', version: '8.4.12', used_by: ['Your login shell', 'shop'], update: '8.4.14' }),
+                languageVersion({ id: 'herd:8.3', version: '8.3.20', source: 'Herd', managed: false }),
+            ],
+            available: [
+                { line: '8.5', version: '8.5.1', drops_on: null, job: null },
+                { line: '8.2', version: '8.2.30', drops_on: '2027-12-31', job: null },
+            ],
+        }),
+        language('node', 'Node', {
+            versions: [
+                languageVersion({ id: 'homebrew:20', version: '20.20.2', dropped: true }),
+                ...[24, 22, 18].map((major) => languageVersion({ id: `nvm:${major}.1.0`, version: `${major}.1.0`, source: 'nvm', managed: false })),
+            ],
+            available: [{ line: '22', version: '22.21.0', drops_on: null, job: null }],
+        }),
+        language('python', 'Python', { versions: [languageVersion({ id: 'system:3.9.6', version: '3.9.6', source: 'macOS', managed: false })] }),
+        language('ruby', 'Ruby'),
+        language('go', 'Go'),
+    ],
+};
+
+/** Change a language and tell the page, as Rust does. */
+function changeLanguage(id: unknown, change: (found: LanguagesView['languages'][number]) => LanguagesView['languages'][number]): void {
+    languages = { ...languages, languages: languages.languages.map((one) => (one.id === id ? change(one) : one)) };
+    emit('languages-changed', null);
+}
+
+/** Install a version as Homebrew does: it takes a moment, and then it's on this Mac. */
+function installLanguage(id: unknown, line: unknown): Promise<null> {
+    const job: LanguageJob = { state: 'installing', message: `Pouring ${String(id)}@${String(line)}` };
+    changeLanguage(id, (found) => ({ ...found, available: found.available.map((one) => (one.line === line ? { ...one, job } : one)) }));
+    return new Promise((done) => {
+        setTimeout(() => {
+            changeLanguage(id, (found) => ({
+                ...found,
+                versions: [
+                    ...found.available.filter((one) => one.line === line).map((one) => languageVersion({ id: `homebrew:${one.line}`, version: one.version })),
+                    ...found.versions,
+                ],
+                available: found.available.filter((one) => one.line !== line),
+            }));
+            done(null);
+        }, 400);
+    });
+}
+
 /** What the Browse drawer finds in Redis: database 3 is a task's, database 0 the project's own. */
 const redisData: Record<number, { name: string; kind: string; ttl: number; value: { text: string | null; rows: string[][]; length: number } }[]> = {
     0: [{ name: 'greeting', kind: 'string', ttl: -1, value: { text: 'hello', rows: [], length: 5 } }],
@@ -629,6 +686,7 @@ const codingTools: CodingToolView[] = [
 ];
 
 const scenario: Scenario = (window as unknown as { vixenScenario?: Scenario }).vixenScenario ?? {};
+if (scenario.languages) languages = scenario.languages;
 /** Changes as Rust sends them: each file's fingerprint follows from its contents. */
 const withFingerprints = (files: FileDiff[]): FileDiff[] => files.map((file) => ({ ...file, fingerprint: JSON.stringify({ ...file, fingerprint: '' }) }));
 
@@ -1115,6 +1173,20 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
             return `Bucket “${String(args.name)}” is ready.`;
         case 'list_services':
             return servicesNow();
+        case 'list_languages':
+            return languages;
+        case 'refresh_languages':
+            languages = { ...languages, listed: true };
+            return null;
+        case 'install_language':
+            return installLanguage(args.language, args.line);
+        case 'update_language':
+            return changeLanguage(args.language, (found) => ({
+                ...found,
+                versions: found.versions.map((one) => (one.id === id ? { ...one, version: one.update ?? one.version, update: null } : one)),
+            }));
+        case 'remove_language':
+            return changeLanguage(args.language, (found) => ({ ...found, versions: found.versions.filter((one) => one.id !== id) }));
         case 'start_service':
             return changeService(id, { status: { state: 'running' } });
         case 'stop_service':
