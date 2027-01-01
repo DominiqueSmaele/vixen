@@ -38,6 +38,18 @@ pub struct WebhookSummary {
     /// The webhook this one sent again, when it's a replay.
     #[serde(default)]
     pub replay_of: Option<String>,
+    /// Tells whether two webhooks carry the same body, as when the service sends one again. Empty
+    /// for those kept by a Vixen that didn't note it.
+    #[serde(default)]
+    #[ts(skip)]
+    pub body_hash: String,
+}
+
+impl WebhookSummary {
+    /// Whether the app broke on it, or didn't answer.
+    pub fn app_failed(&self) -> bool {
+        self.status.is_none_or(|status| status >= 500)
+    }
 }
 
 /// A caught webhook in full: the request and the app's answer.
@@ -197,6 +209,7 @@ impl WebhookStore {
             error,
             duration_ms: caught.duration_ms,
             replay_of: caught.replay_of,
+            body_hash: sha1_smol::Sha1::from(&caught.body).digest().to_string(),
         };
         let exchange = Exchange { headers: caught.headers, response_headers, response_body };
         let written = (|| {
@@ -308,6 +321,19 @@ mod tests {
         assert_eq!(detail.response_body, "OK");
         assert_eq!(reopened.body(&ok.id).unwrap(), b"id=tr_WDqYK6vllg");
         assert_eq!(reopened.detail(&failed.id).unwrap().summary.error.as_deref(), Some("Nothing answers at http://127.0.0.1:8101."));
+    }
+
+    #[test]
+    fn the_same_body_shows_and_webhooks_from_before_that_was_noted_still_load() {
+        let dir = folder("same-body");
+        let store = WebhookStore::open(dir.clone(), 100, usize::MAX);
+        let (one, two) = (store.add(caught("/a", Err("Off.".into()))).unwrap(), store.add(caught("/b", Err("Off.".into()))).unwrap());
+        assert!(!one.body_hash.is_empty() && one.body_hash == two.body_hash);
+        let old = r#"{"id": "1-0", "received_at": "2026-12-25T10:00:00+01:00", "target": "project:shop", "target_label": "Shop", "project": "Shop",
+            "method": "POST", "path": "/a", "content_type": "", "size": 3, "status": 500, "error": null, "duration_ms": 5}"#;
+        std::fs::write(dir.join("1-0.json"), old).unwrap();
+        let oldest = WebhookStore::open(dir, 100, usize::MAX).list().pop().unwrap();
+        assert_eq!((oldest.id.as_str(), oldest.body_hash.as_str(), oldest.app_failed()), ("1-0", "", true));
     }
 
     #[test]
@@ -441,6 +467,7 @@ mod tests {
                 error: None,
                 duration_ms: 0,
                 replay_of: None,
+                body_hash: String::new(),
             };
             std::fs::write(dir.join(format!("{id}.json")), serde_json::to_string(&webhook).unwrap()).unwrap();
         }

@@ -75,7 +75,7 @@ struct AppState {
     /// Provider keys read from the Keychain, so it's asked once per key, not on every save.
     keys: Mutex<HashMap<String, Option<String>>>,
     /// Has triggers look at once, rather than at their next time.
-    look_for_triggers: Arc<tokio::sync::Notify>,
+    look_for_triggers: triggers::Wakes,
 }
 
 impl AppState {
@@ -379,6 +379,11 @@ impl webhooks::Host for TauriWebhooks {
 
     fn received(&self, webhook: &webhooks::WebhookSummary) {
         let _ = self.app.emit("webhook-received", webhook);
+        if webhook.app_failed()
+            && let Some(state) = self.app.try_state::<AppState>()
+        {
+            state.look_for_triggers.webhook_failed.notify_one();
+        }
     }
 }
 
@@ -682,6 +687,10 @@ impl agents::Host for TauriHost {
 
     fn webhook_url(&self, agent_id: &str) -> Option<String> {
         self.app.try_state::<Arc<webhooks::Webhooks>>()?.url_for(&format!("agent:{agent_id}"))
+    }
+
+    fn caught_webhooks(&self) -> Option<Arc<webhooks::WebhookStore>> {
+        Some(self.app.try_state::<Arc<webhooks::Webhooks>>()?.store.clone())
     }
 }
 
@@ -1181,7 +1190,7 @@ fn save_trigger(state: State<AppState>, manager: State<Arc<AgentManager>>, trigg
     trigger.check_project(manager.projects_with_scratch().iter().any(|project| project.id == trigger.project_id))?;
     let mut config = state.config.lock().unwrap();
     config.change_and_save(|config| triggers::save(&mut config.triggers, trigger))?;
-    state.look_for_triggers.notify_one();
+    state.look_for_triggers.saved.notify_one();
     Ok(trigger_views(&config))
 }
 
@@ -1876,7 +1885,7 @@ fn set_linear_key(app: AppHandle, key: String) -> Result<String, String> {
 #[tauri::command]
 fn set_sentry_token(app: AppHandle, token: String) -> Result<String, String> {
     let hint = set_service_key(&app, config::SENTRY_ACCOUNT, &token)?;
-    app.state::<AppState>().look_for_triggers.notify_one();
+    app.state::<AppState>().look_for_triggers.saved.notify_one();
     Ok(hint)
 }
 
@@ -2361,7 +2370,7 @@ fn main() {
             app.manage(MailServer { status: Mutex::new(MailServerStatus { port: smtp_port, running: false, error: None }), task: Mutex::new(None) });
             let manager = ServiceManager::new(Arc::new(services::TauriEvents(app.handle().clone())), data_dir.join("services"), config.clone());
             app.manage(manager.clone());
-            app.manage(AppState { config: config.clone(), data_dir: data_dir.clone(), keys: Mutex::new(HashMap::new()), look_for_triggers: Arc::default() });
+            app.manage(AppState { config: config.clone(), data_dir: data_dir.clone(), keys: Mutex::new(HashMap::new()), look_for_triggers: triggers::Wakes::default() });
             let listener = app.handle().clone();
             app.manage(dictation::Dictation::new(move |heard| {
                 let _ = listener.emit("dictation-heard", heard);
@@ -2421,10 +2430,6 @@ fn main() {
                         let _ = told.emit("schedules-changed", ());
                     },
                 );
-                let told = app.handle().clone();
-                triggers::watch(config.clone(), agents::events::Events(agents.clone()), app.state::<AppState>().look_for_triggers.clone(), move || {
-                    let _ = told.emit("triggers-changed", ());
-                });
             }
             let tidy = agents.clone();
             tauri::async_runtime::spawn(async move {
@@ -2463,6 +2468,13 @@ fn main() {
             });
             app.manage(caught);
             app.manage(hub);
+            // Once there are caught webhooks to look at, and not on a copy of the data, as for schedules.
+            if custom_data_dir.is_none() {
+                let told = app.handle().clone();
+                triggers::watch(config.clone(), agents::events::Events(agents.clone()), app.state::<AppState>().look_for_triggers.clone(), move || {
+                    let _ = told.emit("triggers-changed", ());
+                });
+            }
             app.manage(agents);
 
             missing_page::explain_if_missing(app.handle());

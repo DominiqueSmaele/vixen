@@ -10,12 +10,17 @@ function trigger(fields: Partial<TriggerView> = {}): TriggerView {
 }
 
 test('a trigger says what it waits for, for each kind', () => {
-    expect(WHENS.map(({ value }) => describeTrigger({ when: value, label: 'agent', sentry_project: 'acme/shop' }))).toEqual([
+    expect(WHENS.map(({ value }) => describeTrigger({ when: value, label: 'agent', sentry_project: 'acme/shop', severity: 'medium', webhook_path: '' }))).toEqual([
         'GitHub issues labelled “agent”',
         'GitHub reviews asked of you',
         'Linear issues labelled “agent”',
         'New Sentry errors in acme/shop',
+        'CI failures on the base branch',
+        'Dependabot alerts rated medium or worse',
+        'Failed webhooks',
     ]);
+    expect(describeTrigger(trigger({ when: 'failed_webhook', webhook_path: '/webhooks/stripe' }))).toBe('Failed webhooks to /webhooks/stripe');
+    expect(describeTrigger(trigger({ when: 'dependabot_alert', severity: 'critical' }))).toBe('Critical Dependabot alerts');
 });
 
 test('the line under a trigger says how it is going', () => {
@@ -35,7 +40,7 @@ test('another kind brings its own prompt, but keeps one the user wrote', () => {
     expect(review.planFirst, 'a review has nothing to plan').toBe(false);
     expect(switchKind('sentry_error', review.prompt)).toEqual({ prompt: 'Find the cause of this error and fix it.', planFirst: true });
     expect(switchKind('sentry_error', 'My own words').prompt).toBe('My own words');
-    expect(fieldsOf('linear_issue')).toEqual({ label: true, sentry: false, outsiders: false });
+    expect(fieldsOf('linear_issue')).toEqual({ label: true, sentry: false, severity: false, path: false, outsiders: false });
 });
 
 test('a trigger that can’t work is refused before it’s saved, only for what its kind uses', () => {
@@ -48,6 +53,8 @@ test('a trigger that can’t work is refused before it’s saved, only for what 
     expect(problem({ label: '', when: 'github_review' })).toBeNull();
     expect(problem({ when: 'sentry_error', sentry_project: 'shop' })).toContain('organization/project');
     expect(problem({ when: 'sentry_error', sentry_project: 'acme/shop', label: '' })).toBeNull();
+    expect(problem({ when: 'failed_webhook', label: '', webhook_path: 'x'.repeat(201) })).toContain('path');
+    expect(problem({ when: 'failed_webhook', label: '' })).toBeNull();
     expect(problem({ prompt: '' })).toContain('prompt');
     for (const daily_limit of [0, 101, 1.5, Number.NaN]) expect(problem({ daily_limit })).toContain('between 1 and 100');
 });

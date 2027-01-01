@@ -2204,6 +2204,61 @@ test('a trigger is made in Settings with the fields its kind needs, switched off
     await page.waitFor(`!document.querySelector('#settings-triggers')?.innerText.includes('Production errors')`, 'the trigger to go');
 });
 
+test('a trigger for failed CI asks for nothing but a name', async () => {
+    const page = await open({}, { width: 1100, height: 900 });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="schedules"]');
+    await page.click('[data-trigger-new]');
+    await page.waitFor(`!!document.querySelector('#trg-name')`, 'the trigger dialog');
+    await page.eval(`document.querySelector('#trg-name').value = 'Red builds'`);
+    await page.pick('trg-when', 'failed_ci');
+    expect([await page.visible('#trg-label-field'), await page.visible('#trg-sentry-field'), await page.visible('#trg-outsiders-field')]).toEqual([false, false, false]);
+    expect(await page.eval(`document.querySelector('#trg-prompt').value`)).toBe('Find out why this workflow fails and fix it.');
+    await page.clickText('#dialog button', 'Add Trigger');
+    await page.waitFor(`document.querySelector('#settings-triggers')?.innerText.includes('CI failures on the base branch · shop · nothing started yet')`, 'the trigger to show');
+    expect((await page.calls('save_trigger'))[0].trigger).toMatchObject({ when: 'failed_ci', plan_first: true, on: true });
+});
+
+test('a trigger for Dependabot alerts starts at the severity picked, and opens on it again', async () => {
+    const page = await open({}, { width: 1100, height: 900 });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="schedules"]');
+    await page.click('[data-trigger-new]');
+    await page.waitFor(`!!document.querySelector('#trg-name')`, 'the trigger dialog');
+    expect(await page.visible('#trg-severity-field')).toBe(false);
+    await page.eval(`document.querySelector('#trg-name').value = 'Unsafe packages'`);
+    await page.pick('trg-when', 'dependabot_alert');
+    expect([await page.visible('#trg-severity-field'), await page.visible('#trg-label-field'), await page.visible('#trg-outsiders-field')]).toEqual([true, false, false]);
+    expect(await page.clipped('#dialog')).toEqual([]);
+    expect(await page.eval(`document.querySelector('#trg-severity').value`)).toBe('high');
+    await page.pick('trg-severity', 'medium');
+    await page.clickText('#dialog button', 'Add Trigger');
+    await page.waitFor(`document.querySelector('#settings-triggers')?.innerText.includes('Dependabot alerts rated medium or worse · shop')`, 'the trigger to show');
+    expect((await page.calls('save_trigger'))[0].trigger).toMatchObject({ when: 'dependabot_alert', severity: 'medium', plan_first: true });
+    await page.click('[data-trigger-edit="trigger-1"]');
+    await page.waitFor(`document.querySelector('#trg-severity')?.value === 'medium'`, 'the dialog to open on it');
+});
+
+test('a trigger for failed webhooks can narrow them to a path, and keeps it when edited', async () => {
+    const page = await open({}, { width: 1100, height: 900 });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="schedules"]');
+    await page.click('[data-trigger-new]');
+    await page.waitFor(`!!document.querySelector('#trg-name')`, 'the trigger dialog');
+    expect([await page.visible('#trg-path-field'), await page.text('#trg-note')]).toEqual([false, 'What’s there already starts nothing. Vixen looks every two minutes.']);
+    await page.eval(`document.querySelector('#trg-name').value = 'Broken webhooks'`);
+    await page.pick('trg-when', 'failed_webhook');
+    expect([await page.visible('#trg-path-field'), await page.visible('#trg-severity-field'), await page.visible('#trg-label-field')]).toEqual([true, false, false]);
+    expect(await page.text('#trg-note')).toBe('Counts answers of 500 and up, and no answer.');
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.eval(`document.querySelector('#trg-path').value = ' /webhooks/<b>stripe</b> '`);
+    await page.clickText('#dialog button', 'Add Trigger');
+    await page.waitFor(`document.querySelector('#settings-triggers')?.innerText.includes('Failed webhooks to /webhooks/<b>stripe</b> · shop')`, 'the trigger to show, as text');
+    expect((await page.calls('save_trigger'))[0].trigger).toMatchObject({ when: 'failed_webhook', webhook_path: '/webhooks/<b>stripe</b>', plan_first: true });
+    await page.click('[data-trigger-edit="trigger-1"]');
+    await page.waitFor(`document.querySelector('#trg-path')?.value === '/webhooks/<b>stripe</b>'`, 'the dialog to open on it');
+});
+
 test('a schedule whose project was removed is only saved once another project is picked', async () => {
     const orphan = {
         id: 'schedule-1',
@@ -7063,6 +7118,8 @@ const fullSettings = (phone: 'ntfy' | 'pushover', update: Scenario['update'] = {
             when: 'github_issue',
             label: 'zqx',
             sentry_project: '',
+            severity: 'high',
+            webhook_path: 'zqx',
             outsiders: false,
             plan_first: true,
             daily_limit: 5,

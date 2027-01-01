@@ -286,17 +286,17 @@ fn answer(gh: &Path, launch: &Launch, args: &[&str], patience: Duration) -> Resu
 
 /// What `gh` prints for `args`, or why it failed. It's stopped, with whatever it started, once it takes longer than `patience`.
 fn run(gh: &Path, launch: &Launch, args: &[&str], patience: Duration) -> Result<Vec<u8>, String> {
+    run_command(Command::new(gh).args(args), launch, patience)
+}
+
+/// `run`, in `folder`: `gh` finds the repository from there.
+pub(super) fn run_in(folder: &Path, launch: &Launch, args: &[&str], patience: Duration) -> Result<Vec<u8>, String> {
+    run_command(Command::new(gh(launch)?).args(args).current_dir(folder), launch, patience)
+}
+
+fn run_command(command: &mut Command, launch: &Launch, patience: Duration) -> Result<Vec<u8>, String> {
     let failed = |e: std::io::Error| format!("Couldn't run gh: {e}");
-    let mut child = Command::new(gh)
-        .args(args)
-        .env_clear()
-        .envs(launch.env.clone())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .map_err(failed)?;
+    let mut child = command.env_clear().envs(launch.env.clone()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn().map_err(failed)?;
     // Read on threads of their own: an answer longer than a pipe holds would keep gh from ending.
     let (stdout, stderr) = (collect(child.stdout.take()), collect(child.stderr.take()));
     let deadline = Instant::now() + patience;

@@ -31,6 +31,7 @@ pub mod edit_file;
 pub mod environment;
 pub mod events;
 pub mod existing_branch;
+mod failed_webhooks;
 pub mod files;
 pub mod finish;
 mod fork;
@@ -137,6 +138,10 @@ pub trait Host: Send + Sync + 'static {
     }
     /// The public address webhooks reach the agent's app at, while Vixen's tunnel is on.
     fn webhook_url(&self, _agent_id: &str) -> Option<String> {
+        None
+    }
+    /// The webhooks Vixen caught, for triggers on those an app failed on.
+    fn caught_webhooks(&self) -> Option<Arc<crate::webhooks::WebhookStore>> {
         None
     }
 }
@@ -3340,6 +3345,14 @@ fn default_start(repo: &Path, local: &[String], remote: &[String], current: Opti
     }
     let base = default_base(local, current, project);
     git::remote_of(repo, &base).filter(|pushed| remote.contains(pushed)).unwrap_or(base)
+}
+
+/// The branch tasks of `project` start from, without its remote's name: main for origin/main. Without
+/// a main or master it's the project's own, whatever is checked out, so it doesn't move by itself.
+fn base_of_tasks(project: &Project, of_tasks: &HashSet<String>) -> Result<String, String> {
+    let (local, remote) = (git::local_branches(&project.path)?, remote_bases(&project.path, of_tasks));
+    let start = default_start(&project.path, &local, &remote, None, project);
+    Ok(git::local_name(&start).filter(|_| remote.contains(&start)).unwrap_or(&start).to_string())
 }
 
 /// Where a new task's branch off `base` starts from, and what to tell the user about it.
