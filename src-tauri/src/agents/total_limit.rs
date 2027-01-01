@@ -227,6 +227,11 @@ impl AgentManager {
         }
     }
 
+    /// Whether the user, rather than the limit, is stopping the agent's turn.
+    pub(super) fn is_stopped_by_user(&self, id: &str) -> bool {
+        self.stopping.lock().unwrap().get(id) == Some(&StoppedBy::User)
+    }
+
     /// The agent's turn ended: its wait, when the spending limit is what stopped it.
     pub(super) fn take_total_stop(&self, id: &str, is_error: bool) -> Option<LimitWait> {
         let stopped = self.stopping.lock().unwrap().remove(id) == Some(StoppedBy::Limit);

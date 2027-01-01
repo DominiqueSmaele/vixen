@@ -207,12 +207,12 @@ impl AgentManager {
                 // Back to files that passed, or to none changed: the failures are behind it.
                 let _ = self.change(id, true, |saved| saved.agent.check.failures = 0);
                 self.finish_turn(id, None, "Finished. Ready for review.");
-                self.ready(id);
+                self.ended_well(id);
             }
             Outcome::Passed => {
                 let _ = self.change(id, true, |saved| saved.agent.check.failures = 0);
                 self.finish_turn(id, None, "Finished. The check passes.");
-                self.ready(id);
+                self.ended_well(id);
             }
             Outcome::Stopped { superseded: true } => {}
             Outcome::Stopped { superseded: false } => self.finish_turn(id, Some(("The check was stopped.".into(), false)), "The check was stopped."),

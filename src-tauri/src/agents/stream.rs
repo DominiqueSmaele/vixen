@@ -360,9 +360,10 @@ pub(super) fn truncate(text: &str) -> String {
 
 // ---- Messages Vixen writes to Claude Code's stdin ----------------------------
 
-pub fn user_message(message: &crate::engine::Message) -> String {
+/// A message for the agent, as `id`, which the result of the turn that answers it names.
+pub fn user_message(message: &crate::engine::Message, id: &str) -> String {
     if message.images.is_empty() {
-        return json!({ "type": "user", "message": { "role": "user", "content": message.text } }).to_string();
+        return json!({ "type": "user", "uuid": id, "message": { "role": "user", "content": message.text } }).to_string();
     }
     let mut content: Vec<Value> = message
         .images
@@ -370,7 +371,7 @@ pub fn user_message(message: &crate::engine::Message) -> String {
         .filter_map(|image| image.data().map(|(media_type, data)| json!({ "type": "image", "source": { "type": "base64", "media_type": media_type, "data": data } })))
         .collect();
     content.push(json!({ "type": "text", "text": message.text }));
-    json!({ "type": "user", "message": { "role": "user", "content": content } }).to_string()
+    json!({ "type": "user", "uuid": id, "message": { "role": "user", "content": content } }).to_string()
 }
 
 pub fn permission_response(request_id: &str, allow: bool, input: &Value) -> String {
@@ -393,8 +394,14 @@ fn control_response(request_id: &str, decision: &Value) -> String {
     .to_string()
 }
 
-pub fn interrupt_request(request_id: &str) -> String {
-    json!({ "type": "control_request", "request_id": request_id, "request": { "subtype": "interrupt" } }).to_string()
+/// Stop the turn. With `drop_waiting`, messages it hasn't read yet start no turn of their own
+/// after it either; versions that don't know that still stop the turn.
+pub fn interrupt_request(request_id: &str, drop_waiting: bool) -> String {
+    let mut request = json!({ "subtype": "interrupt" });
+    if drop_waiting {
+        request["cancel_queued"] = true.into();
+    }
+    json!({ "type": "control_request", "request_id": request_id, "request": request }).to_string()
 }
 
 /// Ask Claude Code how full the conversation is and when it summarizes it. `summary` has it
@@ -1223,8 +1230,9 @@ mod tests {
 
     #[test]
     fn writes_stdin_messages_in_the_stream_json_format() {
-        let message: Value = serde_json::from_str(&user_message(&"Fix the mail filter".to_string().into())).unwrap();
+        let message: Value = serde_json::from_str(&user_message(&"Fix the mail filter".to_string().into(), "message-1")).unwrap();
         assert_eq!(message["type"], "user");
+        assert_eq!(message["uuid"], "message-1");
         assert_eq!(message["message"]["content"], "Fix the mail filter");
 
         let allow: Value = serde_json::from_str(&permission_response("req-1", true, &json!({"command": "ls"}))).unwrap();
@@ -1235,8 +1243,10 @@ mod tests {
         let deny: Value = serde_json::from_str(&permission_response("req-2", false, &json!({}))).unwrap();
         assert_eq!(deny["response"]["response"]["behavior"], "deny");
 
-        let interrupt: Value = serde_json::from_str(&interrupt_request("int-1")).unwrap();
-        assert_eq!(interrupt["request"]["subtype"], "interrupt");
+        let interrupt: Value = serde_json::from_str(&interrupt_request("int-1", true)).unwrap();
+        assert_eq!(interrupt["request"], json!({ "subtype": "interrupt", "cancel_queued": true }));
+        let paused: Value = serde_json::from_str(&interrupt_request("int-2", false)).unwrap();
+        assert_eq!(paused["request"], json!({ "subtype": "interrupt" }));
     }
 
     #[test]

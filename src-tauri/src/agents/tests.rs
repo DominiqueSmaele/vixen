@@ -35,6 +35,7 @@ mod setup_scripts;
 mod side;
 mod title;
 mod total_limit;
+mod unfinished;
 mod viewed;
 
 /// How long a test waits for an agent to get somewhere. Some turns wait seconds on purpose,
@@ -212,6 +213,14 @@ while IFS= read -r line; do
       # A turn that costs that many cents.
       echo '{"type":"assistant","uuid":"'$sid-reply-$replies'","message":{"content":[{"type":"text","text":"Spent it"}]},"parent_tool_use_id":null}'
       end_turn "$(printf '%s\n' "$line" | sed -n 's/.*please-spend-\([0-9]*\).*/\1/p')"
+      ;;
+    *please-wait-and-name*)
+      # Writing its last words while the test holds it, then a result that names the message it answered.
+      while [ -f "$FAKE_CLAUDE_LOG.hold-turn" ]; do sleep 0.05; done
+      total=$((total + 5))
+      echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"duration_ms\":1,\"total_cost_usd\":$(printf '%d.%02d' $((total / 100)) $((total % 100))),\"result\":\"done\",\"session_id\":\"$sid\",\"user_message_uuids\":[\"$(printf '%s\n' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')\"]}"
+      # Held before it starts on the next one too.
+      while [ -f "$FAKE_CLAUDE_LOG.hold-next" ]; do sleep 0.05; done
       ;;
     *please-zero*)
       # The error after a session crash, which doesn't say what was spent.
@@ -4513,7 +4522,7 @@ async fn a_task_working_when_the_task_below_is_discarded_drops_its_commits_after
     // Its turn ends well.
     std::fs::write(worktree.join("more.txt"), "more\n").unwrap();
     fixture.manager.update(&above, |saved| saved.agent.status = AgentStatus::Idle).unwrap();
-    fixture.manager.ready(&above);
+    fixture.manager.ended_well(&above);
     fixture.wait_until(|| fixture.manager.agent(&above).is_err()).await;
     assert!(fixture.test.repo.join("more.txt").is_file(), "merged when ready");
     assert!(!fixture.test.repo.join("made.txt").exists(), "without the discarded task's work");

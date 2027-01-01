@@ -147,6 +147,12 @@ function loaded(): SettingsView {
     return settingsState.view;
 }
 
+/** The editor and terminal the user picked; empty until the settings are loaded. */
+export function chosenApps(): { editor?: string; terminal?: string } {
+    const { editor, terminal } = settingsState.view?.preferences ?? {};
+    return { editor, terminal };
+}
+
 const settingsIcons = {
     chevron: '<svg viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>',
     chevronRight: '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
@@ -1852,8 +1858,26 @@ async function savePreference(key: string, value: string | boolean | number): Pr
     await savePreferences(Settings.withPreference(previous, key, value));
 }
 
+/** How many saves of the preferences are under way. */
+let savingPreferences = 0;
+
+/** Read the settings again. Ones the user changes meanwhile stay: what was read is older. */
+async function reloadSettings(): Promise<void> {
+    const before = settingsState.view?.preferences;
+    const saving = savingPreferences > 0;
+    const view = await invoke<SettingsView>('get_settings');
+    const now = settingsState.view?.preferences;
+    settingsState.view = now && (saving || now !== before) ? { ...view, preferences: now } : view;
+}
+
+/** Whether the user types in a field of the settings, which drawing them again would empty. */
+function typingInSettings(): boolean {
+    return !!document.activeElement && need('#settings').contains(document.activeElement) && document.activeElement.matches('input, textarea');
+}
+
 async function savePreferences(preferences: Preferences): Promise<void> {
     const previous = loaded().preferences;
+    savingPreferences++;
     loaded().preferences = preferences;
     applyLook(preferences);
     redrawSettings();
@@ -1866,6 +1890,8 @@ async function savePreferences(preferences: Preferences): Promise<void> {
         loaded().preferences = now;
         applyLook(now);
         redrawSettings();
+    } finally {
+        savingPreferences--;
     }
 }
 
@@ -2430,9 +2456,9 @@ function bindSettingsEvents() {
     // The Claude Code path is found in the background; refresh when the page is opened.
     document.querySelectorAll('.nav-item[data-view="settings"]').forEach((item) =>
         item.addEventListener('click', async () => {
-            if (document.activeElement && need('#settings').contains(document.activeElement) && document.activeElement.matches('input, textarea')) return;
-            settingsState.view = await invoke<SettingsView>('get_settings');
-            redrawSettings();
+            if (typingInSettings()) return;
+            await reloadSettings();
+            if (!typingInSettings()) redrawSettings();
             if (settingsState.section === 'storage') refreshStorage();
             void refreshCodeFonts();
         }),

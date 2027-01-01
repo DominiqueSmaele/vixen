@@ -8506,3 +8506,137 @@ test('⌥ types a character in the terminal, as it does everywhere else', async 
     await page.waitFor(`window.vixenFake.callsOf('write_terminal').length > 0`, 'the shell to get it');
     expect((await page.calls('write_terminal')).map((call) => call.data).join('')).toBe('|');
 });
+
+/** Writes a line in the open conversation of the task `busy`, which scrolls to it, and waits until it did. */
+async function replyGrows(page: Page, line: number): Promise<void> {
+    await page.emit('agent-entry', { agent_id: 'busy', index: line, entry: { kind: 'assistant', text: `Line ${line}\n\n${'More of it. '.repeat(200)}` } });
+    await page.waitFor(`document.querySelector('#agent-body').innerText.includes('Line ${line}')`, 'the line to show');
+    await page.eval(`new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))`);
+}
+
+test('an open menu stays while the conversation scrolls by itself, and closes when the reader scrolls', async () => {
+    const busy = agent({ id: 'busy', project_id: 'shop', title: 'Fix the cart', branch: 'vixen/fix', base_commit: 'abc123', status: 'working', running: true });
+    const page = await open({ agents: [busy], transcripts: { busy: [{ kind: 'user', text: 'Fix the cart.' }] } }, { width: 1200, height: 700 });
+    await openTask(page, 'busy');
+    await replyGrows(page, 1);
+    const top = `document.querySelector('#agent-body').scrollTop`;
+    const before = await page.eval<number>(top);
+
+    const menu = `!!document.querySelector('.context-menu')`;
+    await page.click('[data-action="project-settings"]');
+    await page.waitFor(`!!document.querySelector('#ps-check')`, 'the project settings to open');
+    await page.click('[data-ps-section="git"]');
+    await page.openMenu('ps-check-tries');
+    await replyGrows(page, 2);
+    expect(await page.eval<number>(top), 'it follows the reply').toBeGreaterThan(before);
+    expect(await page.eval<boolean>(`!!document.querySelector('.select-menu.open')`), 'the dropdown stays').toBe(true);
+    await page.press('Escape');
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('#dialog').hidden`, 'the dialog to close');
+
+    await page.click('[data-panel-menu="open-in"]');
+    await page.waitFor(menu, 'the menu');
+    await replyGrows(page, 3);
+    expect(await page.eval<boolean>(menu), 'the menu stays').toBe(true);
+    await page.eval(`(() => {
+        const body = document.querySelector('#agent-body');
+        body.dispatchEvent(new WheelEvent('wheel', { deltaY: -80, bubbles: true }));
+        body.scrollTop -= 80;
+    })()`);
+    await page.waitFor(`!document.querySelector('.context-menu')`, 'the menu to close');
+});
+
+test('the menus name the editor and terminal picked in Settings', async () => {
+    const page = await open({ preferences: { editor: 'Zed', terminal: 'Ghostty' } });
+    await openTask(page, 'ready');
+    await page.click('[data-panel-menu="open-in"]');
+    await page.waitFor(`!!document.querySelector('.context-menu')`, 'the menu');
+    expect(await page.text('.context-menu')).toContain('Open in Zed');
+    expect(await page.text('.context-menu')).toContain('Open in Ghostty');
+    await page.clickText('.context-item', 'Open in Zed');
+    await page.waitFor(`window.vixenFake.callsOf('open_agent_in').length === 1`, 'it to open');
+    expect((await page.calls('open_agent_in'))[0]).toEqual({ id: 'ready', target: 'editor' });
+});
+
+test('the palette keeps the keys after a click in it, and after Tab', async () => {
+    const page = await open();
+    const focused = `document.activeElement?.id === 'palette-input'`;
+    await page.press('k', { meta: true });
+    await page.press('Tab');
+    expect(await page.eval<boolean>(focused), 'Tab stays in it').toBe(true);
+    await page.type('add project');
+    await page.press('Enter');
+    await page.waitFor(`document.querySelector('.palette-crumb')`, 'Add project');
+    await page.type('~/code/s');
+    await page.waitFor(`document.querySelector('#palette-list')?.innerText.includes('side-projects')`, 'the folders');
+    await page.clickText('.palette-item', 'side-projects');
+    await page.waitFor(`document.querySelector('#palette-input').value === '~/code/side-projects/'`, 'the path to go into the folder');
+    expect(await page.eval<boolean>(focused), 'a click on a folder leaves the keys in it').toBe(true);
+    await page.click('#palette-foot');
+    expect(await page.eval<boolean>(focused), 'and so does one on its foot').toBe(true);
+    await page.type('g');
+    await page.waitFor(`document.querySelector('#palette-input').value === '~/code/side-projects/g'`, 'what is typed next');
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('#palette').hidden`, 'the palette to close');
+});
+
+test('a setting changed while Settings is still loading stays changed', async () => {
+    const page = await open();
+    await searchSettings(page, 'menu bar usage');
+    await page.click('.settings-result');
+    const isOn = `document.querySelector('[data-toggle-pref="usage_in_menu_bar"]')?.getAttribute('aria-checked')`;
+    await page.waitFor(`${isOn} === 'true'`, 'the switch');
+    await page.eval(`window.vixenFake.hold('get_settings'), window.vixenFake.hold('save_preferences')`);
+    const asked = await page.eval<number>(`window.vixenFake.callsOf('get_settings').length`);
+    await page.eval(`document.activeElement?.blur()`);
+    await page.click('.nav-item[data-view="settings"]');
+    await page.waitFor(`window.vixenFake.callsOf('get_settings').length > ${asked}`, 'the settings to be asked for');
+    await page.click('[data-toggle-pref="usage_in_menu_bar"]');
+    await page.waitFor(`${isOn} === 'false'`, 'it to be off');
+    // The answer is from before the change, which isn't saved yet.
+    await page.eval(`document.querySelector('[data-toggle-pref="usage_in_menu_bar"]').dataset.before = ''`);
+    await page.eval(`window.vixenFake.release('get_settings')`);
+    await page.waitFor(`!document.querySelector('[data-before]')`, 'the page to be drawn again');
+    expect(await page.eval<string>(isOn)).toBe('false');
+    await page.eval(`window.vixenFake.release('save_preferences')`);
+});
+
+test('a spinner drawn again goes on in step with the others, drawn by the page itself', async () => {
+    const busy = agent({ id: 'busy', project_id: 'shop', title: 'Fix the cart', branch: 'vixen/fix', base_commit: 'abc123', status: 'working', running: true });
+    const tool = (id: string): Entry => ({ kind: 'tool', id, name: 'Bash', summary: `run ${id}`, input: { command: id }, output: null, is_error: false });
+    const page = await open({ agents: [busy], transcripts: { busy: [{ kind: 'user', text: 'Fix the cart.' }, tool('one')] } });
+    await openTask(page, 'busy');
+    await page.click('.tool-group-row');
+    await page.emit('agent-entry', { agent_id: 'busy', index: 2, entry: tool('two') });
+    await page.waitFor(`document.querySelectorAll('.tool-row .spinner').length === 2`, 'both calls to turn');
+    const clocks = `[...document.querySelectorAll('.spinner')].map((spinner) => spinner.getAnimations()[0]?.startTime)`;
+    await page.waitFor(`${clocks}.length > 2 && ${clocks}.every((start) => start === 0)`, 'every spinner on the same clock');
+    expect(await page.eval<string>(`getComputedStyle(document.querySelector('.tool-row .spinner')).animationTimingFunction`)).toContain('steps(28');
+});
+
+test('an image pasted while the conversation loads shows in the message box drawn after it', async () => {
+    const page = await open();
+    await page.waitFor(`!!document.querySelector('[data-toggle-group="settled"]')`, 'the tasks');
+    // Reading the picture takes until the test lets it.
+    await page.eval(`(() => {
+        const read = FileReader.prototype.readAsDataURL;
+        FileReader.prototype.readAsDataURL = function (blob) { window.readOn = () => read.call(this, blob); };
+        window.vixenFake.hold('agent_transcript');
+    })()`);
+    await openTask(page, 'ready');
+    await page.eval(`(async () => {
+        const canvas = Object.assign(document.createElement('canvas'), { width: 40, height: 20 });
+        canvas.getContext('2d').fillRect(0, 0, 40, 20);
+        const blob = await new Promise((done) => canvas.toBlob(done, 'image/png'));
+        const data = new DataTransfer();
+        data.items.add(new File([blob], 'screenshot.png', { type: 'image/png' }));
+        const form = document.querySelector('#agent-composer');
+        form.dataset.before = '';
+        form.querySelector('textarea').dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true }));
+    })()`);
+    await page.waitFor(`!!window.readOn`, 'the picture to be read');
+    await page.eval(`window.vixenFake.release('agent_transcript')`);
+    await page.waitFor(`!!document.querySelector('#agent-composer:not([data-before])')`, 'the message box to be drawn again');
+    await page.eval(`window.readOn()`);
+    await page.waitFor(`document.querySelectorAll('#agent-composer .composer-image').length === 1`, 'the thumbnail');
+});

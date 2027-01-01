@@ -43,6 +43,10 @@ pub struct MergeWhenReady {
     /// What GitHub waits for that only a person can give, as said in the conversation once.
     #[ts(skip)]
     pub blocked: Option<String>,
+    /// Its last turn hasn't ended well: it still runs, or was stopped or failed part way. Merging
+    /// waits for one that does, or for the user to switch this on again.
+    #[ts(skip)]
+    pub unfinished: bool,
 }
 
 /// What a reviewer concluded, from the verdict line its instructions ask it to end with. Only
@@ -104,14 +108,20 @@ impl AgentManager {
             return Err("Its work was merged already.".into());
         }
         self.update(id, |saved| {
+            let busy = matches!(saved.agent.status, AgentStatus::Working | AgentStatus::NeedsYou);
             let wish = &mut saved.agent.merge_when_ready;
             if on {
+                // The user takes what a stopped turn left as it is, but its check never saw that.
+                if wish.unfinished && !busy {
+                    wish.unfinished = false;
+                    saved.agent.check.edited = true;
+                }
                 // Switched on again: a reviewer looking or a pull request pushed still counts.
                 wish.on = true;
                 wish.review = review;
                 wish.rounds = 0;
             } else {
-                *wish = MergeWhenReady { review, ..MergeWhenReady::default() };
+                *wish = MergeWhenReady { review, unfinished: wish.unfinished, ..MergeWhenReady::default() };
             }
         })?;
         self.emit_agent(id);
@@ -121,8 +131,13 @@ impl AgentManager {
         Ok(())
     }
 
-    /// A turn ended well and its check, if any, passed: move a task that merges when ready on,
-    /// or take a reviewer's verdict on one.
+    /// A turn ended well and its check, if any, passed: what it left may be merged.
+    pub(super) fn ended_well(&self, id: &str) {
+        let _ = self.change(id, true, |saved| saved.agent.merge_when_ready.unfinished = false);
+        self.ready(id);
+    }
+
+    /// Move a task that merges when ready on, or take a reviewer's verdict on one.
     pub(super) fn ready(&self, id: &str) {
         let Some(this) = self.this.upgrade() else { return };
         let Ok(agent) = self.agent(id) else { return };
@@ -178,6 +193,7 @@ impl AgentManager {
         let Ok(agent) = self.agent(id) else { return };
         let wish = agent.merge_when_ready.clone();
         if !wish.on
+            || wish.unfinished
             || agent.status != AgentStatus::Idle
             || agent.limit_wait.is_some()
             || agent.archived.is_some()
@@ -277,7 +293,9 @@ impl AgentManager {
         // asks for this step again itself, or does so once the user switches merging back on.
         let Some(_finishing) = self.start_finishing(id) else { return };
         let unchecked = |now: &Agent| now.check.edited && self.check_command(id).is_some();
-        let still = self.agent(id).is_ok_and(|now| now.status == AgentStatus::Idle && now.limit_wait.is_none() && now.merge_when_ready.on && !unchecked(&now));
+        let still = self
+            .agent(id)
+            .is_ok_and(|now| now.status == AgentStatus::Idle && now.limit_wait.is_none() && now.merge_when_ready.on && !now.merge_when_ready.unfinished && !unchecked(&now));
         let worktree = agent.worktree.clone();
         let now = tokio::task::spawn_blocking(move || git::fingerprint(&worktree).ok()).await.ok().flatten();
         if !still || now.as_ref() != Some(&files) || self.leaves_step(id) {

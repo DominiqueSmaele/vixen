@@ -242,11 +242,22 @@ async fn deliver(relay: &Relay, password: Option<&str>, raw: &[u8], sender: &str
         extensions = session.hello().await?;
     }
     if !relay.username.is_empty() {
-        if !extensions.iter().any(|extension| extension.starts_with("AUTH") && extension.contains("PLAIN")) {
+        let encoded = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+        let password = password.unwrap_or_default();
+        let offers = |way: &str| extensions.iter().filter_map(|extension| extension.strip_prefix("AUTH")).any(|ways| ways.split([' ', '=']).any(|offered| offered == way));
+        if offers("PLAIN") {
+            let credentials = encoded(&format!("\0{}\0{password}", relay.username));
+            session.step(&format!("AUTH PLAIN {credentials}"), 235, "the username or password").await?;
+        } else if offers("LOGIN") {
+            // The only way Exchange offers.
+            session.step("AUTH LOGIN", 334, "to sign in").await?;
+            session.step(&encoded(&relay.username), 334, "the username").await?;
+            session.step(&encoded(password), 235, "the username or password").await?;
+        } else if relay.security == "none" {
             return Err(format!("{host} doesn't let Vixen sign in here. Turn on a secure connection in Settings > Mail."));
+        } else {
+            return Err(format!("{host} doesn't take a username and password. Use a server that does, set in Settings > Mail."));
         }
-        let credentials = base64::engine::general_purpose::STANDARD.encode(format!("\0{}\0{}", relay.username, password.unwrap_or_default()));
-        session.step(&format!("AUTH PLAIN {credentials}"), 235, "the username or password").await?;
     }
     // Bytes over 127 need the server to know they're coming; one that can't take them gets them anyway.
     let eight_bit = if !raw.is_ascii() && extensions.iter().any(|extension| extension == "8BITMIME") { " BODY=8BITMIME" } else { "" };
@@ -354,6 +365,45 @@ mod tests {
         let error = send(&relay, None, b"x", "a@b.example", &["c@d.example".into()]).await.unwrap_err();
 
         assert_eq!(error, "127.0.0.1 refused the address c@d.example: 550 5.7.1 Relaying denied");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_only_takes_a_login_in_steps_is_signed_in_to_that_way() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = socket.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            writer.write_all(b"220 exchange ready\r\n").await.unwrap();
+            let (mut said, mut in_mail) = (Vec::new(), false);
+            while let Ok(Some(line)) = lines.next_line().await {
+                if in_mail && line != "." {
+                    continue;
+                }
+                in_mail = line == "DATA";
+                let answer: &[u8] = match line.as_str() {
+                    line if line.starts_with("EHLO") => b"250-exchange\r\n250 AUTH LOGIN XOAUTH2\r\n",
+                    "AUTH LOGIN" => b"334 VXNlcm5hbWU6\r\n",
+                    // me@example.com, then secret.
+                    "bWVAZXhhbXBsZS5jb20=" => b"334 UGFzc3dvcmQ6\r\n",
+                    "c2VjcmV0" => b"235 Signed in\r\n",
+                    "DATA" => b"354 Go on\r\n",
+                    _ => b"250 OK\r\n",
+                };
+                said.push(line);
+                // Hung up on after QUIT, the answer to that reaches nobody.
+                if writer.write_all(answer).await.is_err() {
+                    break;
+                }
+            }
+            said
+        });
+
+        send(&relay(port, "none"), Some("secret"), b"Subject: x\r\n\r\nx", "a@b.example", &["c@d.example".into()]).await.unwrap();
+
+        let said = server.await.unwrap();
+        assert_eq!(said[1..4], ["AUTH LOGIN", "bWVAZXhhbXBsZS5jb20=", "c2VjcmV0"]);
     }
 
     /// What the test mail server below was told, and whether the connection was secure by then.

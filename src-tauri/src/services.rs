@@ -720,8 +720,8 @@ impl ServiceManager {
         let port = self.service_config(&instance).port.to_string();
         let mut command = match instance.kind() {
             "mysql" => {
-                let mut command = Command::new(self.binary_path(&instance, "mysql"));
-                command.args(["-uroot", "-h127.0.0.1", &format!("-P{port}"), "-e"]);
+                let mut command = self.mysql_command(&instance, "mysql");
+                command.arg("-e");
                 command.arg(format!("{statement} `{name}`"));
                 command
             }
@@ -747,8 +747,8 @@ impl ServiceManager {
         let port = self.service_config(&instance).port.to_string();
         let mut command = match instance.kind() {
             "mysql" => {
-                let mut command = Command::new(self.binary_path(&instance, "mysql"));
-                command.args(["-uroot", "-h127.0.0.1", &format!("-P{port}"), "-e"]);
+                let mut command = self.mysql_command(&instance, "mysql");
+                command.arg("-e");
                 command.arg(format!("DROP DATABASE IF EXISTS `{name}`"));
                 command
             }

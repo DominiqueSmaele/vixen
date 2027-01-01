@@ -7,6 +7,7 @@
 
 import { escapeHtml } from './app.ts';
 import { SelectMenu } from './select-menu-logic.ts';
+import { onUserScroll } from './user-scroll.ts';
 
 /** A choice in a form dropdown; a disabled one shows but can't be picked. */
 export type SelectOption = { value: string; label: string; disabled?: boolean };
@@ -203,15 +204,11 @@ export function installSelectMenus(): void {
         const option = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('.select-menu.open [data-select-value]:not(:disabled)') : null;
         if (option && document.activeElement !== option) option.focus({ preventScroll: true });
     });
-    // The menu sits over the window where it opened: when what's under it moves, it closes.
-    document.addEventListener(
-        'scroll',
-        (event) => {
-            const parts = openParts();
-            if (parts && !(event.target instanceof Node && parts.menu.contains(event.target))) close();
-        },
-        true,
-    );
+    // The menu sits over the window where it opened: when the user moves what's under it, it closes.
+    onUserScroll((event) => {
+        const parts = openParts();
+        if (parts && !(event.target instanceof Node && parts.menu.contains(event.target))) close();
+    });
     window.addEventListener('resize', () => close());
     window.addEventListener('blur', () => close());
 }

@@ -16,13 +16,15 @@ const KEPT_OUTPUT: usize = 1024 * 1024;
 
 #[derive(Default)]
 pub struct Jobs {
-    jobs: Mutex<HashMap<u64, Arc<Job>>>,
+    started: Mutex<HashMap<u64, Arc<Job>>>,
     last: Mutex<u64>,
+    /// The process groups of commands that ended but left something running, while it runs.
+    left: Mutex<Vec<Arc<Mutex<Option<u32>>>>>,
 }
 
 struct Job {
     command: String,
-    /// Its process group; None once it ended.
+    /// Its process group; None once nothing runs in it any more.
     group: Mutex<Option<u32>>,
     state: Mutex<State>,
 }
@@ -32,8 +34,26 @@ struct State {
     output: String,
     /// How much of `output` the agent has seen.
     read: usize,
-    /// How it ended, once it did.
+    /// How it ended, once it did. What it started may still run: then the job keeps its group.
     ended: Option<String>,
+}
+
+/// How often to look whether what a command left running still runs.
+const LEFT_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Forget the process group in `group` once nothing runs in it any more: its number may then
+/// become another program's, which must never be stopped for it.
+async fn forget_when_gone(group: &Mutex<Option<u32>>) {
+    loop {
+        {
+            let mut group = group.lock().unwrap();
+            if !group.is_some_and(crate::process::group_alive) {
+                *group = None;
+                return;
+            }
+        }
+        tokio::time::sleep(LEFT_POLL).await;
+    }
 }
 
 impl Jobs {
@@ -55,15 +75,28 @@ impl Jobs {
             for reader in readers.into_iter().flatten() {
                 let _ = reader.await;
             }
-            *watched.group.lock().unwrap() = None;
             watched.state.lock().unwrap().ended = Some(match status.map(|status| status.code()) {
                 Ok(Some(code)) => format!("It ended with exit code {code}."),
                 Ok(None) => "It was stopped by a signal.".into(),
                 Err(error) => format!("Vixen lost track of it: {error}"),
             });
+            forget_when_gone(&watched.group).await;
         });
-        self.jobs.lock().unwrap().insert(number, job);
+        self.started.lock().unwrap().insert(number, job);
         Ok(format!("Started in the background as job {number}. Read what it prints with BashOutput, and stop it with KillBash."))
+    }
+
+    /// Stop what a command that ended left running in its process `group`, if anything, once the
+    /// agent's tools go away.
+    pub fn keep(&self, group: u32) {
+        if !crate::process::group_alive(group) {
+            return;
+        }
+        let kept = Arc::new(Mutex::new(Some(group)));
+        let mut left = self.left.lock().unwrap();
+        left.retain(|group| group.lock().unwrap().is_some());
+        left.push(kept.clone());
+        tokio::spawn(async move { forget_when_gone(&kept).await });
     }
 
     /// What job `number` printed since the agent last asked, and whether it still runs.
@@ -72,7 +105,10 @@ impl Jobs {
         let mut state = job.state.lock().unwrap();
         let new = state.output[state.read..].to_string();
         state.read = state.output.len();
-        let status = state.ended.clone().unwrap_or_else(|| "It is still running.".into());
+        let mut status = state.ended.clone().unwrap_or_else(|| "It is still running.".into());
+        if state.ended.is_some() && job.group.lock().unwrap().is_some_and(crate::process::group_alive) {
+            status.push_str(" What it started still runs: stop that with KillBash.");
+        }
         let new = if new.trim().is_empty() { "(no new output)".to_string() } else { super::tools::cut(&new) };
         Ok(format!("{new}\n\n{status}"))
     }
@@ -91,14 +127,21 @@ impl Jobs {
     }
 
     fn job(&self, number: u64) -> Result<Arc<Job>, String> {
-        self.jobs.lock().unwrap().get(&number).cloned().ok_or_else(|| format!("There is no job {number}. Bash answers with the number when it starts a command in the background."))
+        self.started
+            .lock()
+            .unwrap()
+            .get(&number)
+            .cloned()
+            .ok_or_else(|| format!("There is no job {number}. Bash answers with the number when it starts a command in the background."))
     }
 }
 
 impl Drop for Jobs {
     fn drop(&mut self) {
-        for job in self.jobs.lock().unwrap().values() {
-            if let Some(pid) = *job.group.lock().unwrap() {
+        let jobs = self.started.lock().unwrap();
+        let left = self.left.lock().unwrap();
+        for group in jobs.values().map(|job| &job.group).chain(left.iter().map(AsRef::as_ref)) {
+            if let Some(pid) = *group.lock().unwrap() {
                 crate::process::signal_group(pid, libc::SIGKILL);
             }
         }
@@ -196,6 +239,44 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("the sleep it started still runs");
+    }
+
+    /// Waits until the process `pid` is gone.
+    async fn gone(pid: u32) {
+        for _ in 0..200 {
+            if !crate::process::alive(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{pid} still runs");
+    }
+
+    #[tokio::test]
+    async fn what_a_background_command_left_running_is_told_of_and_stops_with_it() {
+        let jobs = Jobs::default();
+        let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string())];
+        let leaves = "sleep 60 > /dev/null 2>&1 & echo $!";
+        jobs.start(&std::env::temp_dir(), &env, None, leaves).unwrap();
+        let server = printed_pid(&jobs, 1).await;
+        until(&jobs, 1, "What it started still runs").await;
+        assert!(crate::process::alive(server));
+        assert!(jobs.kill(1).unwrap().contains("Stopped job 1"));
+        gone(server).await;
+        for _ in 0..200 {
+            if jobs.kill(1).unwrap().contains("already ended") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(jobs.kill(1).unwrap().contains("already ended"), "its number is let go of");
+
+        // Left alone, it goes with the agent's tools.
+        jobs.start(&std::env::temp_dir(), &env, None, leaves).unwrap();
+        let server = printed_pid(&jobs, 2).await;
+        until(&jobs, 2, "What it started still runs").await;
+        drop(jobs);
+        gone(server).await;
     }
 
     #[tokio::test]

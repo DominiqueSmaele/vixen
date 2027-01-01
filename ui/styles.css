@@ -5603,7 +5603,8 @@ button.thought-row:hover {
     border: 2px solid var(--border-strong);
     border-top-color: var(--accent);
     border-radius: 50%;
-    animation: spin 0.7s linear infinite;
+    /* In steps, so the page draws each: macOS turns a smooth one by itself, and may stop after a while. */
+    animation: spin 0.7s steps(28) infinite;
     vertical-align: -2px;
 }
 

@@ -380,9 +380,11 @@ function bindPaletteEvents(): void {
             event.stopPropagation();
             const item = paletteState.items[paletteState.index];
             if (item) void choose(item.target).catch(() => {});
-        } else if (event.key === 'Tab' && paletteState.mode === 'add' && Palette.isPath(paletteState.query)) {
-            // Complete the typed path with the highlighted folder.
+        } else if (event.key === 'Tab') {
+            // Never on to the page behind, which would get the keys.
             event.preventDefault();
+            if (event.shiftKey || paletteState.mode !== 'add' || !Palette.isPath(paletteState.query)) return;
+            // Complete the typed path with the highlighted folder.
             const item = paletteState.items[paletteState.index];
             if (item?.target.kind === 'folder') setQuery(`${Palette.splitPath(paletteState.query).dir}${item.label}/`);
         } else if (event.key === 'Escape') {
@@ -397,8 +399,9 @@ function bindPaletteEvents(): void {
         }
     });
     palette.addEventListener('mousedown', (event) => {
-        // A click beside the box closes it.
+        // A click beside the box closes it. One in it leaves the focus in the field, which takes the keys.
         if (event.target === palette) closePalette();
+        else if (event.target !== input()) event.preventDefault();
     });
     palette.addEventListener('click', (event) => {
         const button = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-palette-index]') : null;
