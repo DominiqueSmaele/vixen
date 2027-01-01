@@ -278,6 +278,7 @@ for (const name of [
     'browser_size',
     'browser_snapshot',
     'browser_click',
+    'browser_hover',
     'browser_type',
     'browser_select',
     'browser_press',

@@ -65,6 +65,12 @@ pub(crate) async fn site() -> String {
                 if request.path == "/screen" { "<!doctype html><meta name=\"viewport\" content=\"width=device-width\">" } else { "<!doctype html>" },
                 if request.header("user-agent").is_some_and(|agent| agent.contains("Android")) { "a mobile browser" } else { "a desktop browser" },
             )),
+            "/menu" => html(
+                "<title>Menu</title><style>#more { display: none } nav:hover #more { display: block }</style><body style=\"height:3000px\">
+                 <nav style=\"margin-top:2000px\"><button>Products</button><div id=\"more\"><a href=\"/account\">Shoes</a></div></nav>
+                 <button id=\"help\">Help</button><p id=\"tip\"></p>
+                 <script>document.getElementById('help').addEventListener('pointerenter', () => setTimeout(() => { document.getElementById('tip').textContent = 'Call us any time'; }, 700));</script>",
+            ),
             // A server that hangs, or a long poll: it never answers while the test runs.
             "/never" => {
                 tokio::time::sleep(Duration::from_secs(600)).await;
@@ -270,6 +276,26 @@ async fn real_browser_lets_the_user_answer_a_pages_dialogs_and_opens_new_windows
     assert!(outline.contains("opened a new window") && outline.contains("Signed out"), "{outline}");
     assert!(agents.open(&format!("{base}/alert")).await.unwrap().contains("After the alert"));
     assert!(tab.look(0, 0).await.unwrap().url.ends_with("/account"));
+    browser.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "starts a real browser: npm run test:browser"]
+async fn real_browser_hovers_to_open_a_menu_or_tooltip_and_the_menu_can_then_be_used() {
+    let (browser, base) = (real_browser(), site().await);
+    let tab = browser.tab("agent-1").await.unwrap();
+    let outline = tab.open(&format!("{base}/menu")).await.unwrap();
+    assert!(!outline.contains("Shoes"), "{outline}");
+    // Far down the page, so it has to be scrolled to first.
+    let menu = tab.hover(&reference(&outline, "button \"Products\"")).await.unwrap();
+    assert!(menu.contains("link \"Shoes\""), "{menu}");
+    let tip = tab.hover(&reference(&menu, "button \"Help\"")).await.unwrap();
+    assert!(tip.contains("Call us any time") && !tip.contains("Shoes"), "the menu closed and a slow tooltip shows: {tip}");
+    let hidden = tab.hover(&reference(&menu, "link \"Shoes\"")).await.unwrap_err();
+    assert!(hidden.contains("can't be hovered"), "{hidden}");
+
+    let menu = tab.hover(&reference(&tip, "button \"Products\"")).await.unwrap();
+    assert!(tab.click(&reference(&menu, "link \"Shoes\"")).await.unwrap().contains("Signed out"));
     browser.stop().await;
 }
 

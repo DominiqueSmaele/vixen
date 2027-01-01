@@ -25,6 +25,8 @@ const TAP_REACTION: Duration = Duration::from_millis(450);
 /// How long a request may stay unanswered before Vixen stops waiting for it: a long poll or
 /// a hung request would otherwise hold up every later open and click for the whole timeout.
 const STUCK: Duration = Duration::from_secs(5);
+/// The same for hovering: a tooltip commonly waits up to 700 milliseconds before it shows.
+const HOVER_REACTION: Duration = Duration::from_millis(850);
 /// JPEG quality of screenshots: sharp enough to read text, small enough for a model.
 const SCREENSHOT_QUALITY: u8 = 80;
 /// The most log lines kept between reads.
@@ -349,6 +351,20 @@ impl Page {
         let (x, y) = self.place(reference, "clicked").await?;
         let before = self.start_action();
         self.click_at(x, y).await?;
+        self.after_action(before).await
+    }
+
+    /// Rest the pointer on the middle of the element, where it stays until the next action moves it.
+    pub async fn hover(&self, reference: &str) -> Result<String, String> {
+        self.touch();
+        let size = self.size();
+        if size.device.touch() {
+            return Err(format!("Your tab is {size}, which has no pointer to hover with. Click it, as a tap would, or pick desktop with browser_size."));
+        }
+        let (x, y) = self.place(reference, "hovered").await?;
+        let before = self.start_action();
+        self.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y })).await?;
+        tokio::time::sleep(HOVER_REACTION.saturating_sub(REACTION)).await;
         self.after_action(before).await
     }
 
@@ -711,6 +727,16 @@ pub(super) mod tests {
         assert_eq!(now(&sent), (json!(390), json!(3), json!(true), json!(true), true));
         page.set_size(Size::default()).await.unwrap();
         assert_eq!(now(&sent), desktop);
+    }
+
+    #[tokio::test]
+    async fn hovering_is_refused_where_there_is_no_pointer() {
+        let (connection, sent) = fake_browser("");
+        let page = Page::create(connection, "").await.unwrap();
+        page.set_size(PHONE).await.unwrap();
+        let error = page.hover("e1").await.unwrap_err();
+        assert!(error.contains("phone 390×844") && error.contains("browser_size"), "{error}");
+        assert!(!sent.lock().unwrap().iter().any(|command| command["method"] == "Input.dispatchMouseEvent"));
     }
 
     #[tokio::test]

@@ -795,7 +795,7 @@ pub fn tool_summary(name: &str, input: &Value, worktree: &str) -> String {
         "Task" | "Agent" => field("description"),
         "TodoWrite" => "Updated the task list".to_string(),
         "ExitPlanMode" => "Handed you its plan".to_string(),
-        "browser_click" => element(input),
+        "browser_click" | "browser_hover" => element(input),
         "browser_type" => {
             let typed = if field("text").is_empty() { format!("Cleared {}", element(input)) } else { format!("“{}” into {}", field("text"), element(input)) };
             if input["submit"].as_bool().unwrap_or(false) { format!("{typed}, then Enter") } else { typed }
@@ -1223,6 +1223,7 @@ mod tests {
         assert_eq!(tool_summary("browser_open", &json!({"url": "http://127.0.0.1:8001/register"}), "/w"), "http://127.0.0.1:8001/register");
         assert_eq!(tool_summary("browser_click", &json!({"ref": "e12", "element": "Sign up button"}), "/w"), "Sign up button");
         assert_eq!(tool_summary("browser_click", &json!({"ref": "e12"}), "/w"), "e12");
+        assert_eq!(tool_summary("browser_hover", &json!({"ref": "e12", "element": "Products menu"}), "/w"), "Products menu");
         assert_eq!(
             tool_summary("browser_type", &json!({"ref": "e3", "element": "email field", "text": "ada@example.com", "submit": true}), "/w"),
             "“ada@example.com” into email field, then Enter"

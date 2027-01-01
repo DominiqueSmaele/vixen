@@ -48,6 +48,17 @@ pub const DEFS: &[Def] = &[
         read_only: false,
     },
     Def {
+        name: "browser_hover",
+        description: "Rest the pointer on an element by its ref, for a menu or tooltip that shows on hover, and return the new outline.",
+        schema: || {
+            json!({"type": "object", "properties": {
+                "ref": {"type": "string", "description": "Such as e12."},
+                "element": {"type": "string", "description": "What it is in a few words, for the user following along."}
+            }, "required": ["ref"]})
+        },
+        read_only: true,
+    },
+    Def {
         name: "browser_type",
         description: "Replace the text in a field by its ref, optionally pressing Enter afterwards to submit, and return the new outline.",
         schema: || {
@@ -105,7 +116,7 @@ pub const DEFS: &[Def] = &[
 ];
 
 /// For the agent's system prompt.
-pub const INSTRUCTIONS: &str = "\n- browser_open opens a page in a headless browser of your own; browser_click, browser_type, browser_select and browser_press act on elements by the refs its outline shows, and browser_console shows what the page logged. browser_size shows pages as a tablet or phone does; check a change to a page's layout there too. Use them to try a change end to end the way a person would: start the app with dev_server, open it, go through the flow, and follow mail it sends with mail_wait.\
+pub const INSTRUCTIONS: &str = "\n- browser_open opens a page in a headless browser of your own; browser_click, browser_hover, browser_type, browser_select and browser_press act on elements by the refs its outline shows, and browser_console shows what the page logged. browser_size shows pages as a tablet or phone does; check a change to a page's layout there too. Use them to try a change end to end the way a person would: start the app with dev_server, open it, go through the flow, and follow mail it sends with mail_wait.\
     \n- When you change how a page looks, let the user compare. Before your first edit, start the app with dev_server, open the page and call browser_screenshot with before set to a short name for it, such as “Checkout”. Once you're done, open it again and call browser_screenshot with after set to the same name, with the page in the same state, at the same size and with the same full_page. Do this for each page the change shows on, up to about five. Skip it when your model can't see images, the app can't run or nothing visible changes.";
 
 pub fn offered(hub: &Hub) -> bool {
@@ -219,6 +230,7 @@ pub async fn call_for(hub: &Hub, owner: &str, app: Option<&str>, name: &str, inp
         }
         "browser_snapshot" => open_tab()?.snapshot().await,
         "browser_click" => open_tab()?.click(&reference()?).await,
+        "browser_hover" => open_tab()?.hover(&reference()?).await,
         "browser_type" => open_tab()?.type_text(&reference()?, input["text"].as_str().unwrap_or_default(), input["submit"].as_bool().unwrap_or(false)).await,
         "browser_select" => open_tab()?.select(&reference()?, &text("option")).await,
         "browser_press" => open_tab()?.press(&text("key")).await,
