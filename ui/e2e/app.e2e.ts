@@ -5049,6 +5049,39 @@ test('a working task can’t be put on hold, and a worker says it is on hold wit
     await page.waitFor(`!document.querySelector('.status-line')`, 'it to be back with its lead');
 });
 
+test('On hold and Archived close over the open task, and show it again once it is opened again', async () => {
+    const held = agent({ id: 'held', project_id: 'shop', title: 'Translate the invoices', on_hold: { at: '2026-12-15T09:00:00+01:00', until: null } });
+    const old = archivedTask({ id: 'old', project_id: 'shop', title: 'Speed up the cart', status: 'idle' });
+    const page = await open({ agents: [held], archived: [old], transcripts: { held: [], old: [] } });
+    for (const [group, card, title] of [
+        ['held', '[data-agent="held"]', 'Translate the invoices'],
+        ['archived', '[data-archived="old"]', 'Speed up the cart'],
+    ]) {
+        const head = `[data-toggle-group="${group}"]`;
+        const inGroup = `document.querySelector('#task-groups ${card}')`;
+        await page.click(head);
+        await page.click(`#task-groups ${card}`);
+        await page.waitFor(`document.querySelector('#task-groups ${card}.selected')`, 'the task to open');
+        await page.click(head);
+        await page.waitFor(`!${inGroup} && document.querySelector('${head}')`, `${group} to close over its open task`);
+        await page.click(head);
+        await page.waitFor(inGroup, `${group} to open again`);
+        await page.click(head);
+        await page.waitFor(`!${inGroup}`, `${group} to close again`);
+
+        // Opened from elsewhere, the task shows in its closed group, which one click closes.
+        await page.press('n', { meta: true });
+        await page.waitFor(`document.querySelector('#new-task-heading')`, 'a new task');
+        await page.press('k', { meta: true });
+        await page.type(title);
+        await page.waitFor(`document.querySelector('.palette-item.active')?.innerText.includes('${title}')`, '⌘K to find the task');
+        await page.press('Enter');
+        await page.waitFor(inGroup, `${group} to show the task opened again`);
+        await page.click(head);
+        await page.waitFor(`!${inGroup}`, `${group} to close with one click`);
+    }
+});
+
 test('a task marked unread stays so while it is open, until it is opened again', async () => {
     const page = await open();
     await openTask(page, 'ready');
