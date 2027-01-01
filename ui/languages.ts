@@ -20,7 +20,17 @@ const languagesState: {
     checking: boolean;
 } = { view: null, open: new Set(), checking: false };
 
+const CHEVRON = '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>';
 const MORE = '<svg viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="2.6"/></svg>';
+
+/** Drawn like the services' icons, in lines. */
+const languageIcons: Record<string, string> = {
+    php: '<svg viewBox="0 0 24 24"><path d="m7.5 7-5 5 5 5M16.5 7l5 5-5 5M13.5 5l-3 14"/></svg>',
+    node: '<svg viewBox="0 0 24 24"><path d="m12 2.5 8.2 4.75v9.5L12 21.5l-8.2-4.75v-9.5z"/><path d="M9 15V9.5l6 5V9"/></svg>',
+    python: '<svg viewBox="0 0 24 24"><path d="M12 7.5H6a3 3 0 0 0-3 3v2a3 3 0 0 0 3 3h2V13a2 2 0 0 1 2-2h4a2 2 0 0 0 2-2V5.5a2.5 2.5 0 0 0-2.5-2.5h-3A2.5 2.5 0 0 0 8 5.5v2"/><path d="M12 16.5h6a3 3 0 0 0 3-3v-2a3 3 0 0 0-3-3h-2M8 15.5v3A2.5 2.5 0 0 0 10.5 21h3a2.5 2.5 0 0 0 2.5-2.5v-2"/></svg>',
+    ruby: '<svg viewBox="0 0 24 24"><path d="M7 4h10l4.5 5.5L12 20.5 2.5 9.5z"/><path d="M2.5 9.5h19M8 9.5l4 11 4-11L12 4z"/></svg>',
+    go: '<svg viewBox="0 0 24 24"><path d="M2 9h4M1 12h4M3 15h2"/><path d="M14 9.5a3.5 3.5 0 1 0 .3 4.5v-1.700h-2.600"/><circle cx="19.5" cy="12" r="3"/></svg>',
+};
 
 const languageColors: Record<string, string> = {
     php: 'linear-gradient(135deg, #8d92c9, #4f5b93)',
@@ -56,7 +66,7 @@ function languageRow(language: LanguageView, view: LanguagesView): string {
     const nothing = !shown.length && !installing.length;
     return `
         <article class="service-row language-row" data-language="${id}">
-            <div class="service-icon language-icon" style="background:${languageColors[language.id] ?? 'var(--surface-3)'}" aria-hidden="true">${escapeHtml(language.name.slice(0, 2))}</div>
+            <div class="service-icon" style="background:${languageColors[language.id] ?? 'var(--surface-3)'}" aria-hidden="true">${languageIcons[language.id] ?? ''}</div>
             <div class="service-info">
                 <div class="service-name">${escapeHtml(language.name)}</div>
                 ${nothing ? `<div class="service-detail">${hidden ? 'None from Homebrew' : 'Not installed'}</div>` : ''}
@@ -69,7 +79,7 @@ function languageRow(language: LanguageView, view: LanguagesView): string {
                     ? `<div class="language-versions">
                 ${shown.map((version) => versionRow(language, version)).join('')}
                 ${installing.map((version) => jobRow(language, version)).join('')}
-                ${hidden || languagesState.open.has(language.id) ? `<button type="button" class="link-button" data-language-open="${id}">${hidden ? `Show ${hidden} from other tools` : 'Show fewer'}</button>` : ''}
+                ${hidden || languagesState.open.has(language.id) ? `<button type="button" class="language-more" aria-expanded="${!hidden}" data-language-open="${id}">${CHEVRON}${hidden ? `Show ${hidden} from other tools` : 'Show fewer'}</button>` : ''}
             </div>`
                     : ''
             }
@@ -80,12 +90,14 @@ function languageRow(language: LanguageView, view: LanguagesView): string {
 function versionRow(language: LanguageView, version: VersionView): string {
     const keys = `data-language="${escapeHtml(language.id)}" data-version="${escapeHtml(version.id)}"`;
     const busy = Logic.isBusy(version.job);
-    const notes = busy ? [Logic.jobText(version.job)] : [...Logic.versionNotes(version), version.path];
+    const notes = busy ? [Logic.jobText(version.job)] : Logic.versionNotes(version);
     return `
         <div class="language-version" ${keys}>
             <span class="version">${escapeHtml(version.version)}</span>
-            <span class="language-source" title="${escapeHtml(version.path)}">${escapeHtml(version.source)}</span>
-            <span class="language-note" title="${escapeHtml(notes.join(' · '))}">${escapeHtml(notes.join(' · '))}</span>
+            <div class="language-about">
+                <div>${escapeHtml([version.source, ...notes].join(' · '))}</div>
+                <div class="language-path" title="${escapeHtml(version.path)}">${escapeHtml(version.path)}</div>
+            </div>
             ${busy ? '<span class="spinner"></span>' : ''}
             ${version.update && !busy ? `<button type="button" class="button" data-language-update title="To ${escapeHtml(version.update)}">${escapeHtml(Logic.updateLabel(version))}</button>` : ''}
             <button type="button" class="icon-button" data-language-menu aria-haspopup="menu" title="More" ${busy ? 'disabled' : ''}>${MORE}</button>
@@ -99,8 +111,7 @@ function jobRow(language: LanguageView, version: LanguageView['available'][numbe
     return `
         <div class="language-version" data-language="${escapeHtml(language.id)}" data-line="${escapeHtml(version.line)}">
             <span class="version">${escapeHtml(version.version)}</span>
-            <span class="language-source">Homebrew</span>
-            <span class="language-note">${escapeHtml(busy ? Logic.jobText(version.job) : 'Not installed')}</span>
+            <div class="language-about"><div>Homebrew · ${escapeHtml(busy ? Logic.jobText(version.job) : 'Not installed')}</div></div>
             ${busy ? '<span class="spinner"></span>' : '<button type="button" class="button" data-language-retry>Try Again</button>'}
             ${failureHtml(version.job)}
         </div>`;

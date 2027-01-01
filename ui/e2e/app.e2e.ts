@@ -4092,7 +4092,7 @@ test('installed services come before the ones to install, and each has a menu wi
     const page = await open({}, { width: 1000, height: 700 });
     await page.click('.nav-item[data-view="services"]');
     await page.waitFor(`document.querySelector('.service-row')`, 'the services');
-    expect(await page.eval<string[]>(`[...document.querySelectorAll('.service-group h2')].map((title) => title.innerText)`)).toEqual(['Installed', 'Available']);
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('.service-group h2')].map((title) => title.innerText)`)).toEqual(['Installed', 'Available', 'Languages']);
     expect(await page.text('#services-subtitle')).toBe('1 of 1 running');
     expect(await page.text('[data-service="redis"]'), 'what it is for').toContain('Cache, sessions and queues');
     expect(await page.eval<boolean>(`document.querySelector('#start-all').disabled`), 'nothing left to start').toBe(true);

@@ -1911,60 +1911,77 @@ h1 {
     margin-left: auto;
 }
 
-.language-icon {
-    font-size: calc(13px * var(--text-scale));
-    font-weight: 650;
-}
-
 /* Under the language's name, as far in. */
 .language-versions {
-    display: flex;
     flex-basis: 100%;
-    flex-direction: column;
-    gap: 2px;
-    align-items: stretch;
     margin-left: 48px;
-}
-
-.language-versions:empty {
-    display: none;
-}
-
-.language-versions > .link-button {
-    align-self: flex-start;
 }
 
 .language-version {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 4px 10px;
-    min-height: 32px;
-    color: var(--muted);
-    font-size: calc(12px * var(--text-scale));
+    gap: 6px;
+    padding: 8px 0;
+    border-top: 1px solid var(--border);
 }
 
 .language-version .version {
-    min-width: 62px;
+    width: 72px;
+    flex-shrink: 0;
     color: var(--text);
-    font-size: calc(12px * var(--text-scale));
+    font-size: calc(12.5px * var(--text-scale));
 }
 
-.language-source {
-    min-width: 72px;
-}
-
-/* What's left of the line; it gives way before the buttons do. */
-.language-note {
+/* Who installed it and what runs on it, and where it is under that. */
+.language-about {
     flex: 1;
     min-width: 0;
+    color: var(--muted);
+    font-size: calc(12px * var(--text-scale));
+    line-height: 1.5;
+}
+
+.language-about > div {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
 
+.language-path {
+    color: var(--faint);
+    font-family: var(--mono);
+    font-size: calc(11px * var(--text-scale));
+}
+
 .language-version .service-error {
     margin-left: 0;
+}
+
+.language-more {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    width: 100%;
+    padding: 8px 0 0;
+    border: 0;
+    border-top: 1px solid var(--border);
+    background: transparent;
+    color: var(--muted);
+    font-size: calc(12px * var(--text-scale));
+}
+
+.language-more:hover {
+    color: var(--text);
+}
+
+.language-more svg {
+    width: 12px;
+    height: 12px;
+}
+
+.language-more[aria-expanded='true'] svg {
+    transform: rotate(90deg);
 }
 
 .php-limits {
@@ -1975,6 +1992,11 @@ h1 {
 
 #php-extensions .service-error {
     margin-left: 0;
+}
+
+/* In line with the text above them: a section of the project settings has no margin to undo. */
+#ps-languages {
+    padding: 0;
 }
 
 .php-loaded summary {

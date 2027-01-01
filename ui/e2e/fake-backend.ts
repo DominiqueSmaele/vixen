@@ -484,8 +484,8 @@ let languages: LanguagesView = {
     languages: [
         language('php', 'PHP', {
             versions: [
-                languageVersion({ id: 'homebrew:8.4', version: '8.4.12', used_by: ['Your login shell', 'shop'], update: '8.4.14' }),
-                languageVersion({ id: 'herd:8.3', version: '8.3.20', source: 'Herd', managed: false }),
+                languageVersion({ id: 'homebrew:8.4', version: '8.4.12', path: '/opt/homebrew/opt/php@8.4/bin', used_by: ['Your login shell', 'shop'], update: '8.4.14' }),
+                languageVersion({ id: 'herd:8.3', version: '8.3.20', source: 'Herd', path: '/Users/me/Library/Application Support/Herd/bin/php83', managed: false }),
             ],
             available: [
                 { line: '8.5', version: '8.5.1', drops_on: null, job: null },
@@ -494,12 +494,14 @@ let languages: LanguagesView = {
         }),
         language('node', 'Node', {
             versions: [
-                languageVersion({ id: 'homebrew:20', version: '20.20.2', dropped: true }),
-                ...[24, 22, 18].map((major) => languageVersion({ id: `nvm:${major}.1.0`, version: `${major}.1.0`, source: 'nvm', managed: false })),
+                languageVersion({ id: 'homebrew:20', version: '20.20.2', path: '/opt/homebrew/opt/node@20/bin', dropped: true }),
+                ...[24, 22, 18].map((major) =>
+                    languageVersion({ id: `nvm:${major}.1.0`, version: `${major}.1.0`, source: 'nvm', path: `/Users/me/.nvm/versions/node/v${major}.1.0/bin`, managed: false }),
+                ),
             ],
             available: [{ line: '22', version: '22.21.0', drops_on: null, job: null }],
         }),
-        language('python', 'Python', { versions: [languageVersion({ id: 'system:3.9.6', version: '3.9.6', source: 'macOS', managed: false })] }),
+        language('python', 'Python', { versions: [languageVersion({ id: 'system:3.9.6', version: '3.9.6', source: 'macOS', path: '/usr/bin', managed: false })] }),
         language('ruby', 'Ruby'),
         language('go', 'Go'),
     ],
