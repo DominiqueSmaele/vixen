@@ -72,4 +72,10 @@ actions: Array<ProjectAction>,
  * What its agents start with instead of what the Settings page says. Older settings follow
  * that page.
  */
-defaults: ProjectDefaults, };
+defaults: ProjectDefaults, 
+/**
+ * The version of each language it runs with, by the language's id: see
+ * `languages::Picks`. One without a pick, as all are in older settings, follows what the
+ * project's files ask for.
+ */
+languages: { [key in string]: string }, };

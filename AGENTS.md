@@ -25,6 +25,7 @@ npm run test:codex   # tests against the real Codex CLI, signed in; uses your pl
 npm run test:gemini  # tests against the real Gemini CLI, signed in; uses your quota, ask first
 npm run test:browser # tests in a real headless Chrome (downloads it once, about 100 MB)
 npm run test:services # MySQL (two versions), PostgreSQL, Redis, Memcached, Meilisearch, Typesense, MongoDB and S3 storage run for real (installs them with Homebrew)
+npm run test:languages # installs, runs and removes a Go through Homebrew for real, and builds extensions for a Homebrew PHP
 npm run test:ui      # the real UI in headless Chrome with a scripted backend (needs test:browser's Chrome)
 npm run test:runtimes # runtime context's reporters in real PHP, Node, Python and Ruby, whichever this Mac has
 npm run test:terminal # the built-in terminal with your own login shell
@@ -62,6 +63,7 @@ VIXEN_DATA_DIR=$(mktemp -d) VIXEN_HUB_PORT=26999 ./target/debug/vixen
 | `src-tauri/src/schedules.rs`, `triggers.rs` | Tasks that start on their own: at a time, or when something happens (`agents/events.rs` looks on GitHub, Linear and Sentry, `agents/failed_webhooks.rs` at caught webhooks) |
 | `src-tauri/src/mail.rs`, `smtp.rs` | Mail catcher |
 | `src-tauri/src/services.rs` | Homebrew services |
+| `src-tauri/src/languages/` | Languages: the versions on this Mac (`found.rs`), what a project asks for (`asked.rs`), Homebrew (`homebrew.rs`), PHP's settings and extensions (`php.rs`), and staying first in shells (`shell.rs`). Everything that runs for a project gets its environment from `AgentManager::language_env` |
 | `src-tauri/src/updates.rs` | Vixen updating itself from `updates/latest.json`, which `scripts/release.sh` writes |
 | `ui/*-logic.ts` | Pure, DOM-free logic, tested in `ui/tests/` |
 | `ui/app.ts`, `agents.ts`, `settings.ts` | Views; `main.ts` starts them |

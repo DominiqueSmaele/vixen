@@ -29,6 +29,7 @@ test(/::each_task_reads_only_what_its_own_app_reported_while_runtime_context_is_
 test(/::gives_each_agent_its_own_app_database_and_setup$/) +
 test(/::holding_stops_the_agent_and_its_app_and_changes_nothing_else$/) +
 test(/::restoring_makes_the_worktree_again_on_its_branch_and_the_agent_carries_on_its_conversation$/) +
+test(/::setup_the_app_checks_actions_the_terminal_and_teardown_all_run_on_the_projects_version$/) +
 test(/::starting_a_tasks_app_from_several_places_at_once_runs_it_once$/) +
 test(/::starting_an_app_again_ends_the_one_that_is_still_stopping_first$/) +
 test(/::starting_the_app_before_the_first_change_sets_up_the_worktree_once$/) +

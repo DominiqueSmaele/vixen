@@ -91,6 +91,7 @@ impl AgentManager {
             let agent = &saved.agent;
             (agent.worktree.clone(), agent.branch.clone(), agent.base_branch.clone(), agent.start_from.clone(), agent.existing_branch)
         })?;
+        self.check_languages(project)?;
         let repo = project.path.clone();
         let settings = project.settings.clone();
         let target = worktree.clone();
@@ -173,6 +174,7 @@ impl AgentManager {
             self.emit_entry(id, index);
         }
 
+        self.tell_of_missing_languages(id, project, &worktree);
         self.run_setup_scripts(id, &worktree, project).await?;
         // An agent that was only looking is set up in the middle of its turn, and keeps its status.
         self.update(id, |saved| {

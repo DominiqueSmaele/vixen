@@ -277,7 +277,7 @@ impl AgentManager {
     }
 
     /// The environment setup scripts and the dev server run with: the login shell's, plus
-    /// where the agent's app lives.
+    /// where the agent's app lives, with the project's own versions of its languages.
     pub(super) fn script_env(&self, id: &str) -> Result<Vec<(String, String)>, String> {
         let (agent, project) = self.with_agent(id, |saved| saved.agent.clone()).and_then(|agent| Ok((agent.clone(), self.project(&agent.project_id)?)))?;
         let mut env = self.launch.wait().env.clone();
@@ -303,7 +303,9 @@ impl AgentManager {
         for (key, value) in self.env_beside_git(id) {
             add(&key, value);
         }
-        Ok(env)
+        // What it asks for is in the project's own folder until the worktree is there.
+        let folder = if agent.worktree.join(".git").exists() { &agent.worktree } else { &project.path };
+        self.language_env(&project, folder, env)
     }
 
     /// What everything that runs in the worktree of agent `id` needs in its environment, as its `.env`

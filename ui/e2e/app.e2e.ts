@@ -397,7 +397,7 @@ test('a project’s settings show one section at a time, each in full, and keep 
     await openTask(page, 'ready');
     await page.click('.side-panel [data-action="project-settings"]');
     const sections = await page.eval<string[]>(`[...document.querySelectorAll('[data-ps-section]')].map((button) => button.dataset.psSection)`);
-    expect(sections).toEqual(['agents', 'permissions', 'worktrees', 'app', 'git', 'actions']);
+    expect(sections).toEqual(['agents', 'permissions', 'worktrees', 'app', 'languages', 'git', 'actions']);
     await page.waitFor(`document.querySelector('.dialog').getAnimations().length === 0`, 'the dialog to finish opening');
     const before = await page.box('.dialog');
     for (const section of sections) {
@@ -1194,6 +1194,91 @@ test('tasks held by the limit for all agents say why, with a way to go on or cha
     await page.emit('spending-changed', spending);
     await page.click('[data-action="change-limit"]');
     await page.waitFor(`document.querySelector('#view-settings.active [data-dropdown="daily_limit"]')`, 'the setting');
+});
+
+/** Open the Services view and wait for its languages. */
+async function openLanguages(page: Page): Promise<void> {
+    await page.click('.nav-item[data-view="services"]');
+    await page.waitFor(`document.querySelector('.language-row')`, 'the languages');
+}
+
+test('Services lists each language’s versions, with other tools’ folded away and never to remove', async () => {
+    const page = await open();
+    await openLanguages(page);
+    expect(await page.text('[data-language="php"].language-row')).toContain('Used by your login shell and shop');
+    expect(await page.text('[data-language="node"].language-row')).toContain('No longer in Homebrew');
+    expect(await page.text('[data-language="node"].language-row')).not.toContain('nvm');
+    await page.click('[data-language-open="node"]');
+    await page.waitFor(`document.querySelectorAll('.language-row[data-language="node"] .language-version').length === 4`, 'every Node');
+    expect(await page.clipped('#languages')).toEqual([]);
+    await page.click('[data-version="nvm:24.1.0"] [data-language-menu]');
+    await page.waitFor(`document.querySelector('.context-menu')`, 'its menu');
+    expect(await page.text('.context-menu')).not.toContain('Remove');
+});
+
+test('a version is installed through Homebrew while the page shows how far it is', async () => {
+    const page = await open();
+    await openLanguages(page);
+    await page.click('[data-language-add="php"]');
+    await page.clickText('.context-menu button', 'PHP 8.5');
+    await page.waitFor(`document.querySelector('[data-line="8.5"]')?.innerText.includes('Installing… Pouring php@8.5')`, 'how far it is');
+    await page.waitFor(`document.querySelector('[data-version="homebrew:8.5"]')`, 'the new version');
+    expect(await page.calls('install_language')).toEqual([{ language: 'php', line: '8.5' }]);
+});
+
+test('removing a version that runs something says what, and waits for a yes', async () => {
+    const page = await open();
+    await openLanguages(page);
+    await page.click('[data-version="homebrew:8.4"] [data-language-menu]');
+    await page.clickText('.context-menu button', 'Remove…');
+    await page.waitFor(`document.querySelector('.dialog')?.innerText.includes('Your login shell and shop run on it.')`, 'what runs on it');
+    await page.clickText('#dialog-actions button', 'Cancel');
+    expect(await page.calls('remove_language')).toEqual([]);
+    await page.click('[data-version="homebrew:8.4"] [data-language-menu]');
+    await page.clickText('.context-menu button', 'Remove…');
+    await page.clickText('#dialog-actions button', 'Remove Anyway');
+    await page.waitFor(`!document.querySelector('[data-version="homebrew:8.4"]')`, 'it to go');
+    expect(await page.calls('remove_language')).toEqual([{ language: 'php', id: 'homebrew:8.4', evenInUse: true }]);
+});
+
+test('a project’s settings show what each language runs on, install what’s missing and save a pick', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await openTask(page, 'ready');
+    await page.click('.side-panel [data-action="project-settings"]');
+    await page.click('[data-ps-section="languages"]');
+    await page.waitFor(
+        `document.querySelector('[data-project-language="php"]')?.innerText.includes('Asks for ~8.3.0 in composer.json. Runs 8.3.20 from Herd.')`,
+        'what PHP runs on',
+    );
+    expect(await page.text('[data-project-language="node"]')).toContain('which isn’t installed');
+    await page.clickText('[data-project-language="node"] button', 'Install Node 22');
+    await page.waitFor(`document.querySelector('[data-project-language="node"]')?.innerText.includes('Runs 22.21.0 from Homebrew.')`, 'the new Node to fit');
+
+    await page.click('[data-project-language="php"] [data-select-toggle]');
+    await page.clickText('[data-project-language="php"] .dropdown-option', '8.4.12 from Homebrew');
+    await page.waitFor(`document.querySelector('[data-project-language="php"]')?.innerText.includes('Runs your pick, 8.4.12')`, 'the pick');
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.clickText('#dialog-actions button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('save_project_settings').length === 1`, 'the settings to be saved');
+    expect((await page.calls('save_project_settings'))[0]).toMatchObject({ settings: { languages: { php: 'homebrew:8.4' } } });
+});
+
+test('a PHP’s limits are saved, and Xdebug is installed and switched off without losing what was typed', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await openLanguages(page);
+    await page.click('[data-version="homebrew:8.4"] [data-language-menu]');
+    await page.clickText('.context-menu button', 'PHP Settings…');
+    await page.waitFor(`document.querySelector('#php-extensions')`, 'the settings');
+    await page.click('[data-php-limit="memory_limit"]');
+    await page.type('1G');
+    await page.click('[data-php-add="xdebug"]');
+    await page.waitFor(`document.querySelector('[data-php-extension="xdebug"]').innerText.includes('Installing… Building')`, 'how far it is');
+    await page.waitFor(`document.querySelector('#php-xdebug')?.checked`, 'Xdebug to be on');
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.click('#php-xdebug');
+    await page.clickText('#dialog-actions button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('save_php_settings').length === 1`, 'the settings to be saved');
+    expect(await page.calls('save_php_settings')).toEqual([{ id: 'homebrew:8.4', settings: { limits: { memory_limit: '1G' }, xdebug: false } }]);
 });
 
 test('each button in the sidebar footer shows its view', async () => {
@@ -4083,7 +4168,7 @@ test('installed services come before the ones to install, and each has a menu wi
     const page = await open({}, { width: 1000, height: 700 });
     await page.click('.nav-item[data-view="services"]');
     await page.waitFor(`document.querySelector('.service-row')`, 'the services');
-    expect(await page.eval<string[]>(`[...document.querySelectorAll('.service-group h2')].map((title) => title.innerText)`)).toEqual(['Installed', 'Available']);
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('.service-group h2')].map((title) => title.innerText)`)).toEqual(['Installed', 'Available', 'Languages']);
     expect(await page.text('#services-subtitle')).toBe('1 of 1 running');
     expect(await page.text('[data-service="redis"]'), 'what it is for').toContain('Cache, sessions and queues');
     expect(await page.eval<boolean>(`document.querySelector('#start-all').disabled`), 'nothing left to start').toBe(true);

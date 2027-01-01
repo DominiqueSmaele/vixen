@@ -627,6 +627,8 @@ impl ServiceManager {
             return Ok(());
         }
         self.announce(&instance);
+        // Homebrew does one thing at a time: a language's version may be installing.
+        let _turn = crate::languages::homebrew::TURN.lock().await;
         let install = instance.install();
         self.log(&instance, format!("$ brew install {install}"));
 

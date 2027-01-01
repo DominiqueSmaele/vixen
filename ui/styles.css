@@ -1901,6 +1901,124 @@ h1 {
     }
 }
 
+/* ---- Languages, under the services ---- */
+
+.service-groups:not(:empty) + .service-groups:not(:empty) {
+    margin-top: 24px;
+}
+
+.service-group > header .link-button {
+    margin-left: auto;
+}
+
+/* Under the language's name, as far in. */
+.language-versions {
+    flex-basis: 100%;
+    margin-left: 48px;
+}
+
+.language-version {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 0;
+    border-top: 1px solid var(--border);
+}
+
+.language-version .version {
+    width: 72px;
+    flex-shrink: 0;
+    color: var(--text);
+    font-size: calc(12.5px * var(--text-scale));
+}
+
+/* Who installed it and what runs on it, and where it is under that. */
+.language-about {
+    flex: 1;
+    min-width: 0;
+    color: var(--muted);
+    font-size: calc(12px * var(--text-scale));
+    line-height: 1.5;
+}
+
+.language-about > div {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.language-path {
+    color: var(--faint);
+    font-family: var(--mono);
+    font-size: calc(11px * var(--text-scale));
+}
+
+.language-version .service-error {
+    margin-left: 0;
+}
+
+.language-more {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    width: 100%;
+    padding: 8px 0 0;
+    border: 0;
+    border-top: 1px solid var(--border);
+    background: transparent;
+    color: var(--muted);
+    font-size: calc(12px * var(--text-scale));
+}
+
+.language-more:hover {
+    color: var(--text);
+}
+
+.language-more svg {
+    width: 12px;
+    height: 12px;
+}
+
+.language-more[aria-expanded='true'] svg {
+    transform: rotate(90deg);
+}
+
+.php-limits {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px 16px;
+}
+
+#php-extensions .service-error {
+    margin-left: 0;
+}
+
+/* In line with the text above them: a section of the project settings has no margin to undo. */
+#ps-languages {
+    padding: 0;
+}
+
+.php-loaded summary {
+    color: var(--muted);
+    font-size: calc(12px * var(--text-scale));
+}
+
+.project-language {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    align-items: flex-start;
+}
+
+.project-language > .field-inline {
+    align-self: stretch;
+}
+
+.field-help.warning {
+    color: var(--amber-text);
+}
+
 /* ---- Settings ------------------------------------------------------------ */
 
 .settings {

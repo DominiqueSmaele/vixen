@@ -19,7 +19,6 @@ use crate::engine::Input;
 use crate::engine::rules::{Rules, Ruling};
 use crate::engine::tools::{Decision, Toolbox};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::mpsc;
 
 impl AgentManager {
@@ -164,6 +163,7 @@ impl AgentManager {
             env.retain(|(known, _)| *known != key);
             env.push((key, value));
         }
+        let env = self.language_env(&project, &root, env)?;
         let vixen = (endpoint.is_none() && options.vixen_tools && tools.is_some()).then(|| {
             Arc::new(VixenTools {
                 toolbox: Toolbox::new(root.clone(), env.clone(), options.search.clone())
@@ -212,7 +212,7 @@ impl AgentManager {
             return Ok(cli_updates::Started::Now);
         }
 
-        let mut command = Command::new(&launch.claude);
+        let mut command = super::languages::cli_command(&launch.claude, &launch.env, &env);
         // On Vixen's tools, Claude Code asks Vixen about every call and Vixen applies the agent's
         // mode. So it does on Claude Code's own tools while the agent is only looking, so that
         // Vixen hears of its first change, and in Allow all, which Vixen answers itself rather

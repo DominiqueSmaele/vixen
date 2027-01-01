@@ -39,6 +39,7 @@ mod gemini;
 pub mod git;
 pub mod handoff;
 mod hold;
+mod languages;
 mod limits;
 mod mcp_file;
 mod merging;
@@ -920,6 +921,8 @@ pub struct AgentManager {
     /// and branch. True when more was merged meanwhile, so it's fetched once more after.
     moving_bases: Mutex<HashMap<(PathBuf, String), bool>>,
     tools: OnceLock<Arc<dyn AgentTools>>,
+    /// The languages on this Mac, which projects run with versions of their own of.
+    languages: OnceLock<Arc<crate::languages::Languages>>,
     /// Each project's map of its code, which agents look things up in.
     code_maps: crate::code_map::CodeMaps,
     /// The coding CLIs' updates, and the gates that keep them apart from agents using them.
@@ -1263,6 +1266,7 @@ impl AgentManager {
             pull_request_check: tokio::sync::Mutex::default(),
             moving_bases: Mutex::default(),
             tools: OnceLock::new(),
+            languages: OnceLock::new(),
             code_maps,
             coding_tools: cli_updates::CodingTools::default(),
             clean_up_failures: Mutex::new(HashMap::new()),
