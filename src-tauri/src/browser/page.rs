@@ -130,9 +130,10 @@ pub struct Page {
     user_agent: String,
     /// The size pages show at. Changes only while `sizing` is held, once Chrome has all of it.
     size: Mutex<Size>,
-    /// Held while the size changes and while a picture is taken, so a picture is always of the
-    /// size it says. False while a change is halfway: one that failed or was given up leaves it
-    /// so, and whoever takes it next puts `size` back in full first (see `in_size`).
+    /// Held while the size changes, while a picture is taken and while the mouse or a finger does
+    /// something: a picture is always of the size it says, and Chrome puts clicks in the wrong
+    /// place during one. False while a change is halfway: one that failed or was given up leaves
+    /// it so, and whoever takes it next puts `size` back in full first (see `in_size`).
     sizing: tokio::sync::Mutex<bool>,
     /// What its file fields hold, kept for as long as the page may read it. Held while a page is
     /// asked what it wants files for, so two uploads can't answer each other's question.
@@ -234,6 +235,9 @@ impl Page {
         // The user looks at a pane on a Retina screen.
         let density = if pane { size.device.density().max(SHARPNESS) } else { size.device.density() };
         self.call("Emulation.setDeviceMetricsOverride", json!({ "width": size.width, "height": size.height, "deviceScaleFactor": density, "mobile": touch })).await?;
+        if let Some(pane) = self.pane.get() {
+            pane.laid_out(size.width, density);
+        }
         if all {
             self.call("Emulation.setTouchEmulationEnabled", touch_screen(size.device)).await?;
             if !self.user_agent.is_empty() {
@@ -406,7 +410,9 @@ impl Page {
         }
         let (x, y) = self.place(reference, "hovered").await?;
         let before = self.start_action();
+        let held = self.in_size().await?;
         self.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y })).await?;
+        drop(held);
         tokio::time::sleep(HOVER_REACTION.saturating_sub(REACTION)).await;
         self.after_action(before).await
     }
@@ -424,9 +430,11 @@ impl Page {
     }
 
     async fn click_at(&self, x: f64, y: f64) -> Result<(), String> {
+        let held = self.in_size().await?;
         if self.size().device.touch() {
             self.call("Input.dispatchTouchEvent", json!({ "type": "touchStart", "touchPoints": [{ "x": x, "y": y }] })).await?;
             self.call("Input.dispatchTouchEvent", json!({ "type": "touchEnd", "touchPoints": [] })).await?;
+            drop(held);
             tokio::time::sleep(TAP_REACTION.saturating_sub(REACTION)).await;
             return Ok(());
         }

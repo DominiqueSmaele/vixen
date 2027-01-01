@@ -263,7 +263,7 @@ async fn real_browser_shows_the_user_a_page_they_can_click_type_in_and_pick_from
 
     let enter = |down| pane::PageInput::Key { down, key: "Enter".into(), code: "Enter".into(), key_code: 13, text: "\r".into(), modifiers: 0, commands: Vec::new() };
     tab.play(&[enter(true), enter(false)]).await.unwrap();
-    look_until(&tab, "the welcome page", |view| view.url.contains("/welcome?")).await;
+    look_until(&tab, "the welcome page", |view| view.url.contains("/welcome?") && !view.loading).await;
     tab.step(pane::BrowserStep::Back).await.unwrap();
     look_until(&tab, "the first page again", |view| view.url == format!("{base}/")).await;
     browser.stop().await;
@@ -484,7 +484,7 @@ async fn real_browser_lets_the_user_tap_and_drag_a_page_shown_as_on_a_phone() {
     tab.show();
     tab.resize(390, 700, Device::Phone).await.unwrap();
     tab.go_to(&format!("{base}/zoomed")).await.unwrap();
-    let view = look_until(&tab, "the page zoomed out", |view| view.zoom < 0.5 && view.image.as_deref().is_some_and(|image| pixels_wide(image) == 1170)).await;
+    let view = look_until(&tab, "the page zoomed out", |view| !view.loading && view.zoom < 0.5 && view.image.as_deref().is_some_and(|image| pixels_wide(image) == 1170)).await;
     assert_eq!(view.width.round(), 390.0);
 
     // Places are in the page's own points, as the picture's zoom tells them.
@@ -522,6 +522,41 @@ async fn real_browser_lets_the_user_tap_and_drag_a_page_shown_as_on_a_phone() {
     tab.answer_dialog(true, "").await.unwrap();
     tapping.await.unwrap().unwrap();
     look_until(&tab, "the answer to reach the page", |view| view.dialog.is_none() && view.url.ends_with("#true")).await;
+    browser.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "starts a real browser: npm run test:browser"]
+async fn real_browser_puts_a_click_in_its_place_while_a_sharp_picture_is_taken() {
+    let (browser, base) = (real_browser(), site().await);
+    let tab = browser.tab(&pane::owner("agent-1")).await.unwrap();
+    let shown = tab.show();
+    for device in [Device::Desktop, Device::Phone] {
+        tab.resize(390, 700, device).await.unwrap();
+        tab.open(&format!("{base}/screen")).await.unwrap();
+        let listen = "window.places = []; document.querySelector('button').addEventListener(matchMedia('(hover: hover)').matches ? 'mousedown' : 'touchstart', (event) => places.push(Math.round((event.touches?.[0] ?? event).clientX)))";
+        tab.call("Runtime.evaluate", serde_json::json!({ "expression": listen })).await.unwrap();
+        for _ in 0..10 {
+            let click = click_at(300.0, 325.0);
+            let (picture, clicked) = tokio::join!(shown.still(), tab.play(&click));
+            clicked.unwrap();
+            assert_eq!(pixels_wide(&picture.unwrap()), if device == Device::Phone { 1170 } else { 780 });
+        }
+        let places = tab.call("Runtime.evaluate", serde_json::json!({ "expression": "places", "returnByValue": true })).await.unwrap();
+        assert_eq!(places["result"]["value"], serde_json::json!(vec![300; 10]), "{device:?}");
+    }
+
+    // An agent can ask for a picture and a click at once too.
+    let agents = browser.tab("agent-1").await.unwrap();
+    agents.set_size(Size { device: Device::Phone, width: 390, height: 844 }).await.unwrap();
+    for _ in 0..3 {
+        let outline = agents.open(&format!("{base}/screen")).await.unwrap();
+        let button = reference(&outline, "button \"Press\"");
+        let (picture, pressed) = tokio::join!(agents.screenshot(false), agents.click(&button));
+        assert!(picture.is_ok());
+        let pressed = pressed.unwrap();
+        assert!(pressed.contains("Did touchstart click"), "{pressed}");
+    }
     browser.stop().await;
 }
 

@@ -211,6 +211,8 @@ struct State {
     image: String,
     /// The last one Chrome streamed: a page that's still can send the same one again.
     streamed: String,
+    /// The width the page was last laid out for, and the screen's pixels per point.
+    screen: (f64, f64),
     /// Chrome was told to stream pictures.
     streaming: bool,
     /// When the window last looked.
@@ -227,6 +229,9 @@ pub struct Pane {
     state: Mutex<State>,
     /// The view's version, for looks to wait on.
     version: watch::Sender<u64>,
+    /// Held while the user's input is played, and while a sharp picture is taken: Chrome puts
+    /// clicks and taps in the wrong place during one.
+    turn: tokio::sync::Mutex<()>,
 }
 
 /// Close the windows the page in tab `target` opened.
@@ -244,8 +249,17 @@ impl Pane {
             connection,
             session,
             target,
-            state: Mutex::new(State { view: BrowserView::default(), image: String::new(), streamed: String::new(), streaming: false, looked: Instant::now(), ended: false }),
+            state: Mutex::new(State {
+                view: BrowserView::default(),
+                image: String::new(),
+                streamed: String::new(),
+                screen: (0.0, 1.0),
+                streaming: false,
+                looked: Instant::now(),
+                ended: false,
+            }),
             version: watch::Sender::new(0),
+            turn: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -271,6 +285,11 @@ impl Pane {
             // Under the lock, so versions are told in order.
             self.version.send_replace(state.view.version);
         }
+    }
+
+    /// Note the size the page is laid out for now.
+    pub(super) fn laid_out(&self, width: u32, density: u32) {
+        self.state.lock().unwrap().screen = (f64::from(width), f64::from(density));
     }
 
     /// The tab is gone: whoever waits hears so.
@@ -331,8 +350,11 @@ impl Pane {
             state.streamed = data.to_string();
             state.image = data.to_string();
             state.view.frame += 1;
-            state.view.width = size("deviceWidth");
-            state.view.height = size("deviceHeight");
+            // While a sharp picture is taken, Chrome measures these in pixels instead of points.
+            let (width, density) = state.screen;
+            let points = if (size("deviceWidth") - width * density).abs() < 1.0 { density } else { 1.0 };
+            state.view.width = size("deviceWidth") / points;
+            state.view.height = size("deviceHeight") / points;
             state.view.zoom = Some(size("pageScaleFactor")).filter(|zoom| *zoom > 0.0).unwrap_or(1.0);
             frame = Some(state.view.frame);
         });
@@ -350,15 +372,21 @@ impl Pane {
             if !newest() {
                 return;
             }
-            let Ok(answer) = pane.call("Page.captureScreenshot", json!({ "format": "jpeg", "quality": STILL_QUALITY })).await else { return };
-            let Some(data) = answer["data"].as_str().filter(|data| !data.is_empty()) else { return };
+            let Some(data) = pane.still().await else { return };
             pane.change(|state| {
                 if state.view.frame == frame {
-                    state.image = data.to_string();
+                    state.image = data;
                     state.view.frame += 1;
                 }
             });
         });
+    }
+
+    /// A sharp picture of what the pane shows.
+    pub(super) async fn still(&self) -> Option<String> {
+        let _turn = self.turn.lock().await;
+        let answer = self.call("Page.captureScreenshot", json!({ "format": "jpeg", "quality": STILL_QUALITY })).await.ok()?;
+        answer["data"].as_str().filter(|data| !data.is_empty()).map(str::to_string)
     }
 
     /// A link that opens a new window opens here instead: the pane has one page.
@@ -457,6 +485,8 @@ impl Page {
     /// Play what the user did, in order. One the page doesn't take is skipped, as a browser would.
     pub async fn play(&self, inputs: &[PageInput]) -> Result<(), String> {
         self.touch();
+        let pane = self.shown()?;
+        let _turn = pane.turn.lock().await;
         for input in inputs {
             let Some((method, params)) = input.command(self.size().device.touch()) else { continue };
             let played = self.call(method, params).await;
@@ -555,6 +585,19 @@ mod tests {
         let next = waiting.await.unwrap().unwrap();
         assert!(next.version > first.version);
         assert_eq!((next.url.as_str(), next.image), ("http://localhost/#cart", None), "the picture it has isn't sent again");
+    }
+
+    #[tokio::test]
+    async fn a_picture_measured_in_pixels_is_shown_at_its_size_in_points() {
+        let (page, pane, _sent) = pane().await;
+        page.resize(250, 300, Device::Desktop).await.unwrap();
+        pane.note(&picture("in pixels"));
+        let view = page.look(0, 0).await.unwrap();
+        assert_eq!((view.width, view.height), (250.0, 300.0));
+        page.resize(500, 600, Device::Desktop).await.unwrap();
+        pane.note(&picture("in points"));
+        let view = page.look(0, 0).await.unwrap();
+        assert_eq!((view.width, view.height), (500.0, 600.0));
     }
 
     #[tokio::test]
