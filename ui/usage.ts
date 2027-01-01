@@ -9,22 +9,45 @@ import { type Row, type Summary, Usage } from './usage-logic.ts';
 /** The stretch shown last, kept while Vixen runs. */
 let shownDays = 30;
 
-/** A breakdown under its title, with a closing line when there is one. Nothing when it's empty. */
-function rowsHtml(title: string, rows: Row[], last: string | null = null): string {
+/** Tasks the history shows before the rest are asked for, so the dialog stays short. */
+const TASKS_SHOWN = 5;
+
+/**
+ * A breakdown under its title, with a closing line when there is one. Nothing when it's empty.
+ * Rows past the first `shown` wait behind a button.
+ */
+function rowsHtml(title: string, rows: Row[], last: string | null = null, shown = rows.length): string {
     if (!rows.length && !last) return '';
     // One row is all of it: a full bar would say nothing.
     const bar = (row: Row) => (rows.length > 1 ? `<div class="usage-bar"><span style="width:${row.percent}%"></span></div>` : '');
     const closing = last ? `<div class="usage-before-tasks">${escapeHtml(last)}</div>` : '';
-    return `<div class="spending-group"><div class="usage-group-title">${escapeHtml(title)}</div>${rows
-        .map(
-            (row) => `
+    const list = (some: Row[]) =>
+        some
+            .map(
+                (row) => `
             <div class="spending-row">
                 <span class="spending-name" title="${escapeHtml(row.label)}">${escapeHtml(row.label)}${row.detail ? ` <span class="spending-detail">${escapeHtml(row.detail)}</span>` : ''}</span>
                 <span class="spending-cost">${escapeHtml(row.cost)}</span>
                 ${bar(row)}
             </div>`,
-        )
-        .join('')}${closing}</div>`;
+            )
+            .join('');
+    const more = rows.length - shown;
+    const rest =
+        more > 0
+            ? `<div class="usage-rest" id="usage-rest" hidden>${list(rows.slice(shown))}</div>
+               <button type="button" class="link-button usage-show-rest" aria-expanded="false" aria-controls="usage-rest" data-more="${more}">Show ${more} more</button>`
+            : '';
+    return `<div class="spending-group"><div class="usage-group-title">${escapeHtml(title)}</div>${list(rows.slice(0, shown))}${rest}${closing}</div>`;
+}
+
+/** Show the rows that wait behind `button`, or put them away again. */
+function toggleRest(button: HTMLElement): void {
+    const rest = $('#usage-rest');
+    if (!rest) return;
+    rest.hidden = !rest.hidden;
+    button.setAttribute('aria-expanded', String(!rest.hidden));
+    button.textContent = rest.hidden ? `Show ${button.dataset.more} more` : 'Show fewer';
 }
 
 function historyHtml(summary: Summary): string {
@@ -44,8 +67,8 @@ function historyHtml(summary: Summary): string {
         <div class="usage-chart" id="usage-chart">${bars}</div>
         <div class="usage-chart-axis"><span>${escapeHtml(first)}</span><span>${escapeHtml(last)}</span></div>
         <div class="usage-history-columns">
-            <div>${rowsHtml('Costliest tasks', summary.tasks, summary.beforeTasks)}${rowsHtml('By project', summary.projects)}</div>
-            <div>${rowsHtml('By provider', summary.providers)}${rowsHtml('By model', summary.models)}${rowsHtml('Rated replies', summary.ratings)}</div>
+            <div>${rowsHtml('Costliest tasks', summary.tasks, summary.beforeTasks, TASKS_SHOWN)}</div>
+            <div>${rowsHtml('By project', summary.projects)}${rowsHtml('By provider', summary.providers)}${rowsHtml('By model', summary.models)}${rowsHtml('Rated replies', summary.ratings)}</div>
         </div>
         <div class="usage-history-foot">
         ${summary.saved ? `<div class="usage-saved" id="usage-history-saved" title="Files agents didn’t read because a code map lookup told them enough.">${escapeHtml(summary.saved)}</div>` : ''}
@@ -86,6 +109,10 @@ async function openUsageHistory(): Promise<void> {
     picked?.addEventListener('change', () => {
         shownDays = Number(picked.value);
         void renderHistory().catch(() => {});
+    });
+    $('#usage-history')?.addEventListener('click', (event) => {
+        const button = event.target instanceof Element ? event.target.closest<HTMLElement>('.usage-show-rest') : null;
+        if (button) toggleRest(button);
     });
     await renderHistory().catch(() => {});
     await closed;

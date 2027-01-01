@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::mpsc;
 
 /// One CLI's protocol. Everything else about running a CLI is the same for each.
@@ -170,12 +169,17 @@ impl AgentManager {
     /// Run the agent in a coding CLI that speaks `protocol`.
     pub(super) fn start_cli(self: &Arc<Self>, id: &str, launching: Launching, protocol: Box<dyn Protocol>) -> Result<(), String> {
         let launch = self.launch.wait();
-        let mut child = Command::new(&launching.path)
+        // Its commands run in the worktree, with the versions the project uses there.
+        let project = self.project(&self.with_agent(id, |saved| saved.agent.project_id.clone())?)?;
+        let folder = launching.side.as_deref().unwrap_or(&launching.cwd);
+        let env = self.language_env(&project, folder, super::side::environment(&launch.env, launching.side.is_some()))?;
+        let mut child = super::languages::cli_command(&launching.path, &launch.env, &env)
             .args(&launching.args)
             .current_dir(&launching.cwd)
             .env_clear()
-            .envs(super::side::environment(&launch.env, launching.side.is_some()))
+            .envs(env)
             .envs(self.env_beside_git(id))
+            .envs(self.certificate_variables(id, &launch.env))
             .envs(launching.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

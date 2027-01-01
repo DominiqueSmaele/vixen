@@ -18,7 +18,13 @@ import type { Entry } from '../rust/Entry.ts';
 import type { AgentDiff } from '../rust/AgentDiff.ts';
 import type { FileDiff } from '../rust/FileDiff.ts';
 import type { FoundProject } from '../rust/FoundProject.ts';
+import type { LanguagesView } from '../rust/LanguagesView.ts';
+import type { LanguageJob } from '../rust/LanguageJob.ts';
+import type { PhpSettings } from '../rust/PhpSettings.ts';
+import type { PhpView } from '../rust/PhpView.ts';
+import type { ProjectLanguage } from '../rust/ProjectLanguage.ts';
 import type { Kind } from '../rust/Kind.ts';
+import type { LocalHttpsStatus } from '../rust/LocalHttpsStatus.ts';
 import type { MailDetail } from '../rust/MailDetail.ts';
 import type { MailSummary } from '../rust/MailSummary.ts';
 import type { Preferences } from '../rust/Preferences.ts';
@@ -29,6 +35,7 @@ import type { ScheduleView } from '../rust/ScheduleView.ts';
 import type { TriggerInput } from '../rust/TriggerInput.ts';
 import type { TriggerView } from '../rust/TriggerView.ts';
 import type { ServiceView } from '../rust/ServiceView.ts';
+import type { StartSnapshots } from '../rust/StartSnapshots.ts';
 import type { SettingsView } from '../rust/SettingsView.ts';
 import type { CodingToolView } from '../rust/CodingToolView.ts';
 import type { SetupView } from '../rust/SetupView.ts';
@@ -39,10 +46,12 @@ import type { Spending } from '../rust/Spending.ts';
 import type { ActionOutput } from '../rust/ActionOutput.ts';
 import type { ActionRun } from '../rust/ActionRun.ts';
 import type { BranchState } from '../rust/BranchState.ts';
+import type { RequestDetail } from '../rust/RequestDetail.ts';
+import type { RequestSummary } from '../rust/RequestSummary.ts';
 import type { WebhookDetail } from '../rust/WebhookDetail.ts';
 import type { WebhookStatus } from '../rust/WebhookStatus.ts';
 import type { WebhookSummary } from '../rust/WebhookSummary.ts';
-import { agent, branch, fileDiff, project, provider } from '../tests/fixtures.ts';
+import { agent, branch, fileDiff, language, languageVersion, project, provider } from '../tests/fixtures.ts';
 
 type Handler = (event: { payload: unknown }) => void;
 type Call = { command: string; args: Record<string, unknown> };
@@ -54,11 +63,15 @@ export type Scenario = {
     archived?: ArchivedTask[];
     /** How many older mails and webhooks were caught, besides the first ones. */
     caught?: { mails: number; webhooks: number };
+    /** The tasks' apps answered a few requests, which Vixen recorded. */
+    requests?: boolean;
     /** Where the tasks' branches stand, by task; two files to commit by default. */
     branches?: Record<string, BranchState>;
     /** Why Vixen keeps old archived tasks when it cleans up by itself, by id. */
     keeps?: Record<string, string>;
     transcripts?: Record<string, Entry[]>;
+    /** What a project's tasks can start with; without it the project has no local database. */
+    startSnapshots?: StartSnapshots;
     /** The files marked as viewed before Vixen opened: by task, their fingerprints by path. */
     viewed?: Record<string, Record<string, string>>;
     usage?: Usage | null;
@@ -72,6 +85,8 @@ export type Scenario = {
     spending?: Spending;
     /** Commands that fail from the start, with the message Rust gives. */
     refuses?: Record<string, string>;
+    /** What Paste in a field's menu puts in. */
+    clipboard?: string;
     /** What Continue all says about tasks that couldn't go on. */
     cantContinue?: string;
     /** The caught mail's HTML, instead of the welcome mail's. */
@@ -80,6 +95,8 @@ export type Scenario = {
     databases?: boolean;
     /** S3 storage runs beside the other services. */
     storage?: boolean;
+    /** The languages on this pretend Mac; some of each by default. */
+    languages?: LanguagesView;
     /** Redis is installed and running, and so is MongoDB, both with data to browse. */
     browsable?: boolean;
     preferences?: Partial<Preferences>;
@@ -120,6 +137,8 @@ export type Scenario = {
     noBrowser?: boolean;
     /** Vixen began recording spending this many days ago, with none of it by task; from before any range by default. */
     recordedDays?: number;
+    /** The usage history has as many tasks as Vixen lists, and several projects. */
+    busyHistory?: boolean;
 };
 
 const now = Math.floor(Date.now() / 1000);
@@ -143,6 +162,7 @@ const ready = agent({
         mail_user: 'agent-add-a-confirmation-page',
         changed: [['APP_URL', 'http://127.0.0.1:8101']],
     },
+    app_url: 'http://127.0.0.1:8101',
     changed_files: ['server.js', 'views/confirm.html'],
 });
 
@@ -283,6 +303,97 @@ const webhookDetail: WebhookDetail = {
     response_body: 'Payment tr_WDqYK6vllg is paid.',
 };
 
+const requestSummary = (fields: Partial<RequestSummary>): RequestSummary => ({
+    id: 'r1',
+    agent_id: 'ready',
+    received_at: new Date(Date.now() - 60_000).toISOString(),
+    kind: 'request',
+    method: 'GET',
+    url: '/orders',
+    status: 200,
+    duration_ms: 182.4,
+    failed: false,
+    queries: 0,
+    most_repeated: 0,
+    slow_queries: 0,
+    ...fields,
+});
+
+/** What the tasks' apps did, newest first: a failed checkout, a page with a query per row, and a plain one. */
+const recorded: RequestDetail[] = [
+    {
+        summary: requestSummary({ id: 'r3', method: 'POST', url: '/checkout', status: 500, duration_ms: 87.4, failed: true, queries: 1 }),
+        route: '/checkout (checkout.pay)',
+        queries: [{ sql: "insert into orders (email) values ('ann@shop.test')", duration_ms: 1.5, connection: 'mysql' }],
+        logs: [
+            { level: 'error', message: 'The payment failed', context: '{"order":42}' },
+            { level: 'info', message: 'Told the customer', context: '' },
+        ],
+        jobs: [{ name: 'SendReceipt', queue: 'mails', connection: 'redis', status: 'failed', error: 'Connection refused' }],
+        dumps: [{ text: 'array:1 [\n  "total" => 1250\n]', source: 'src/Checkout.php:31' }],
+        http: [{ method: 'POST', url: 'https://api.pay.test/v2/payments', status: null, duration_ms: 3000, error: 'Timed out' }],
+        left_out: 2,
+        repeated: [],
+        slow: [],
+    },
+    {
+        summary: requestSummary({ id: 'r2', queries: 5, most_repeated: 4, slow_queries: 1 }),
+        route: '/orders (orders.index)',
+        queries: [
+            { sql: 'select * from orders order by created_at desc', duration_ms: 140, connection: 'mysql' },
+            ...[1, 2, 3, 4].map((id) => ({ sql: `select * from users where users.id = ${id} limit 1`, duration_ms: 1.25, connection: 'mysql' })),
+        ],
+        logs: [],
+        jobs: [],
+        dumps: [],
+        http: [],
+        left_out: 0,
+        repeated: [{ sql: 'select * from users where users.id = ? limit ?', duration_ms: 5, queries: [1, 2, 3, 4] }],
+        slow: [0],
+    },
+    {
+        summary: requestSummary({ id: 'r1', agent_id: 'looking', url: '/about', duration_ms: 4.2 }),
+        route: '',
+        queries: [],
+        logs: [],
+        jobs: [],
+        dumps: [],
+        http: [],
+        left_out: 0,
+        repeated: [],
+        slow: [],
+    },
+];
+
+/** HTTPS addresses for tasks' apps, off until a test switches them on. */
+let localHttps: LocalHttpsStatus = {
+    on: false,
+    port: 8443,
+    state: 'off',
+    problem: null,
+    trusted: false,
+    test_names: false,
+    test_problem: null,
+    replaces_names: false,
+    names_left: false,
+};
+
+/** Give tasks' apps the addresses that go with `localHttps`, as Rust does. */
+function setLocalHttps(status: LocalHttpsStatus): LocalHttpsStatus {
+    localHttps = status;
+    emit('local-https-changed', status);
+    state.agents = state.agents.map((view) => {
+        if (!view.env.port) return view;
+        const app_url =
+            status.state === 'in_use'
+                ? `https://${view.branch.split('/').at(-1)}${status.test_names ? '.test' : `.localhost:${status.port}`}`
+                : `http://127.0.0.1:${view.env.port}`;
+        return { ...view, app_url, app_needs_restart: view.dev_server && app_url !== view.app_url };
+    });
+    for (const view of state.agents) emit('agent-changed', view);
+    return status;
+}
+
 /** The tunnel, off until a test switches it on. */
 const tunnel = { on: false, settings: { provider: 'cloudflared', ngrok_domain: '', expose_subdomain: '', expose_domain: '' } as WebhookStatus['settings'] };
 
@@ -402,6 +513,98 @@ function changeService(id: string, change: Partial<ServiceView>): null {
     return null;
 }
 
+/** The languages as they stand: Homebrew's list comes once something asked for it. */
+let languages: LanguagesView = {
+    homebrew: true,
+    listed: true,
+    languages: [
+        language('php', 'PHP', {
+            versions: [
+                languageVersion({ id: 'homebrew:8.4', version: '8.4.12', path: '/opt/homebrew/opt/php@8.4/bin', used_by: ['Your login shell', 'shop'], update: '8.4.14' }),
+                languageVersion({ id: 'herd:8.3', version: '8.3.20', source: 'Herd', path: '/Users/me/Library/Application Support/Herd/bin/php83', managed: false }),
+            ],
+            available: [
+                { line: '8.5', version: '8.5.1', drops_on: null, job: null },
+                { line: '8.2', version: '8.2.30', drops_on: '2027-12-31', job: null },
+            ],
+        }),
+        language('node', 'Node', {
+            versions: [
+                languageVersion({ id: 'homebrew:20', version: '20.20.2', path: '/opt/homebrew/opt/node@20/bin', dropped: true }),
+                ...[24, 22, 18].map((major) =>
+                    languageVersion({ id: `nvm:${major}.1.0`, version: `${major}.1.0`, source: 'nvm', path: `/Users/me/.nvm/versions/node/v${major}.1.0/bin`, managed: false }),
+                ),
+            ],
+            available: [{ line: '22', version: '22.21.0', drops_on: null, job: null }],
+        }),
+        language('python', 'Python', { versions: [languageVersion({ id: 'system:3.9.6', version: '3.9.6', source: 'macOS', path: '/usr/bin', managed: false })] }),
+        language('ruby', 'Ruby'),
+        language('go', 'Go'),
+    ],
+};
+
+/** Change a language and tell the page, as Rust does. */
+function changeLanguage(id: unknown, change: (found: LanguagesView['languages'][number]) => LanguagesView['languages'][number]): void {
+    languages = { ...languages, languages: languages.languages.map((one) => (one.id === id ? change(one) : one)) };
+    emit('languages-changed', null);
+}
+
+/** Install a version as Homebrew does: it takes a moment, and then it's on this Mac. */
+function installLanguage(id: unknown, line: unknown): Promise<null> {
+    const job: LanguageJob = { state: 'installing', message: `Pouring ${String(id)}@${String(line)}` };
+    changeLanguage(id, (found) => ({ ...found, available: found.available.map((one) => (one.line === line ? { ...one, job } : one)) }));
+    return new Promise((done) => {
+        setTimeout(() => {
+            changeLanguage(id, (found) => ({
+                ...found,
+                versions: [
+                    ...found.available.filter((one) => one.line === line).map((one) => languageVersion({ id: `homebrew:${one.line}`, version: one.version })),
+                    ...found.versions,
+                ],
+                available: found.available.filter((one) => one.line !== line),
+            }));
+            done(null);
+        }, 400);
+    });
+}
+
+/** PHP 8.4's settings and extensions. */
+let php: PhpView = {
+    version: '8.4.12',
+    settings: { limits: {}, xdebug: null },
+    own: { memory_limit: '128M', upload_max_filesize: '2M', post_max_size: '8M' },
+    extensions: [
+        { id: 'redis', name: 'Redis', state: 'own', job: null },
+        { id: 'xdebug', name: 'Xdebug', state: 'missing', job: null },
+        { id: 'imagick', name: 'Imagick', state: 'missing', job: null },
+        { id: 'pcov', name: 'PCOV', state: 'missing', job: null },
+    ],
+    loaded: ['Core', 'curl', 'intl', 'redis'],
+};
+
+/** Change one of PHP's extensions and tell the page, as Rust does. */
+function changeExtension(id: unknown, change: Partial<PhpView['extensions'][number]>): null {
+    php = { ...php, extensions: php.extensions.map((one) => (one.id === id ? { ...one, ...change } : one)) };
+    emit('languages-changed', null);
+    return null;
+}
+
+/** What shop runs with: it asks for PHP 8.3, which Herd has, and for Node 22, which isn't here until it's installed. */
+function projectLanguages(picks: Record<string, string>): ProjectLanguage[] {
+    return languages.languages.map((one) => {
+        const options = one.versions.map((version) => ({ id: version.id, label: `${version.version} from ${version.source}` }));
+        const pick = picks[one.id] ?? null;
+        const shown = { id: one.id, name: one.name, pick, options, asked: null, version: null, install: null };
+        if (pick === 'shell') return { ...shown, state: 'shell' };
+        if (pick) return { ...shown, state: 'own', version: options.find((option) => option.id === pick)?.label ?? null };
+        if (one.id === 'php') return { ...shown, asked: { file: 'composer.json', text: '~8.3.0', understood: true }, state: 'own', version: '8.3.20 from Herd' };
+        if (one.id !== 'node') return { ...shown, state: 'shell' };
+        const asked = { file: '.nvmrc', text: '22.21', understood: true };
+        const here = options.find((option) => option.id === 'homebrew:22');
+        return here ? { ...shown, asked, state: 'own', version: here.label } : { ...shown, asked, state: 'none_fits', install: '22' };
+    });
+}
+
 /** What the Browse drawer finds in Redis: database 3 is a task's, database 0 the project's own. */
 const redisData: Record<number, { name: string; kind: string; ttl: number; value: { text: string | null; rows: string[][]; length: number } }[]> = {
     0: [{ name: 'greeting', kind: 'string', ttl: -1, value: { text: 'hello', rows: [], length: 5 } }],
@@ -474,6 +677,7 @@ const preferences: Preferences = {
     pull_base_branch: true,
     split_requests: true,
     tell_conflicts: true,
+    offer_instructions: true,
     auto_start_dev_servers: false,
     runtime_context: false,
     editor: 'Visual Studio Code',
@@ -560,6 +764,7 @@ const codingTools: CodingToolView[] = [
 ];
 
 const scenario: Scenario = (window as unknown as { vixenScenario?: Scenario }).vixenScenario ?? {};
+if (scenario.languages) languages = scenario.languages;
 /** Changes as Rust sends them: each file's fingerprint follows from its contents. */
 const withFingerprints = (files: FileDiff[]): FileDiff[] => files.map((file) => ({ ...file, fingerprint: JSON.stringify({ ...file, fingerprint: '' }) }));
 
@@ -569,6 +774,7 @@ const allMails = [...mails, ...older(mails[0], scenario.caught?.mails)];
 const allWebhooks = [...webhooks, ...older(webhooks[0], scenario.caught?.webhooks)];
 
 const state = {
+    requests: scenario.requests ? recorded : [],
     agents: scenario.agents ?? [ready, looking],
     archived: scenario.archived ?? [],
     branches: { ...scenario.branches } as Record<string, BranchState>,
@@ -669,7 +875,16 @@ function actionPrints(id: string, actionId: string, line: string, ended?: { stat
 
 /** An agent as the archive lists it: what was said in its conversation, and its branch kept. */
 function toArchive(view: AgentView): ArchivedTask {
-    const { pending_permissions: _permissions, running: _running, summarizing: _summarizing, dev_server: _devServer, runtime: _runtime, ...task } = view;
+    const {
+        pending_permissions: _permissions,
+        running: _running,
+        summarizing: _summarizing,
+        dev_server: _devServer,
+        app_url: _appUrl,
+        app_needs_restart: _needsRestart,
+        runtime: _runtime,
+        ...task
+    } = view;
     const text = (state.transcripts[view.id] ?? []).map((entry) => (entry.kind === 'user' || entry.kind === 'assistant' ? entry.text : '')).join('\n');
     return {
         ...task,
@@ -914,6 +1129,30 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
             emit('agent-changed', rated);
             return null;
         }
+        case 'read_clipboard':
+            return scenario.clipboard ?? null;
+        case 'suggest_instruction': {
+            const entry = state.transcripts[id]?.[Number(args.entry)];
+            return entry?.kind === 'user' ? entry.text : '';
+        }
+        case 'keep_instruction':
+        case 'dismiss_instruction': {
+            const task = state.agents.find((candidate) => candidate.id === id);
+            const project = state.projects.find((candidate) => candidate.id === task?.project_id);
+            if (!task || !project) throw 'That agent no longer exists.';
+            if (command === 'dismiss_instruction' || args.offered !== null) {
+                const answered = { ...task, instruction_offer: null };
+                state.agents = state.agents.map((candidate) => (candidate.id === id ? answered : candidate));
+                emit('agent-changed', answered);
+            }
+            if (command === 'dismiss_instruction') return null;
+            // As Rust does, on a line of its own after the others, once.
+            const defaults = project.settings.defaults;
+            const lines = defaults.instructions.split('\n').filter(Boolean);
+            const added = !lines.includes(String(args.text));
+            if (added) project.settings = { ...project.settings, defaults: { ...defaults, instructions: [...lines, String(args.text)].join('\n') } };
+            return { project, added };
+        }
         case 'restore_agent': {
             const task = state.archived.find((candidate) => candidate.id === id);
             if (!task) throw "This task isn't archived.";
@@ -1021,6 +1260,32 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
             return `Bucket “${String(args.name)}” is ready.`;
         case 'list_services':
             return servicesNow();
+        case 'list_languages':
+            return languages;
+        case 'project_languages':
+            return projectLanguages(args.picks as Record<string, string>);
+        case 'php_settings':
+            return php;
+        case 'save_php_settings':
+            php = { ...php, settings: args.settings as PhpSettings };
+            return null;
+        case 'add_php_extension':
+            changeExtension(args.extension, { job: { state: 'installing', message: 'Building' } });
+            return new Promise((done) => setTimeout(() => done(changeExtension(args.extension, { state: 'added', job: null })), 400));
+        case 'remove_php_extension':
+            return changeExtension(args.extension, { state: 'missing' });
+        case 'refresh_languages':
+            languages = { ...languages, listed: true };
+            return null;
+        case 'install_language':
+            return installLanguage(args.language, args.line);
+        case 'update_language':
+            return changeLanguage(args.language, (found) => ({
+                ...found,
+                versions: found.versions.map((one) => (one.id === id ? { ...one, version: one.update ?? one.version, update: null } : one)),
+            }));
+        case 'remove_language':
+            return changeLanguage(args.language, (found) => ({ ...found, versions: found.versions.filter((one) => one.id !== id) }));
         case 'start_service':
             return changeService(id, { status: { state: 'running' } });
         case 'stop_service':
@@ -1144,16 +1409,20 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
                 since: all[0]?.day ?? '',
                 days,
                 total_usd: total,
-                projects: [{ id: 'shop', cost_usd: total }],
+                projects: scenario.busyHistory
+                    ? ['shop', 'blog', 'docs', 'api'].map((id, index) => ({ id, cost_usd: total / 2 ** (index + 1) }))
+                    : [{ id: 'shop', cost_usd: total }],
                 providers: [{ id: 'claude_code', cost_usd: total }],
                 models: [
                     { id: 'claude_code/claude-opus-5-5', cost_usd: total - 1 },
                     { id: 'claude_code/', cost_usd: 1 },
                 ],
-                tasks: [
-                    { id: 'ready', title: 'Add a confirmation page', project_id: 'shop', cost_usd: 3, outcome: 'merged' },
-                    { id: 'gone', title: 'Try a new font', project_id: 'shop', cost_usd: 1, outcome: 'discarded' },
-                ],
+                tasks: scenario.busyHistory
+                    ? Array.from({ length: 10 }, (_, index) => ({ id: `task-${index}`, title: `Task ${index + 1}`, project_id: 'shop', cost_usd: 20 - index, outcome: 'merged' }))
+                    : [
+                          { id: 'ready', title: 'Add a confirmation page', project_id: 'shop', cost_usd: 3, outcome: 'merged' },
+                          { id: 'gone', title: 'Try a new font', project_id: 'shop', cost_usd: 1, outcome: 'discarded' },
+                      ],
                 before_tasks_usd: 0,
                 merged: 3,
                 discarded: 1,
@@ -1200,6 +1469,45 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
         }
         case 'claude_usage':
             return state.usage;
+        case 'list_requests':
+            return state.requests.map((request) => request.summary);
+        case 'get_request': {
+            const request = state.requests.find((candidate) => candidate.summary.id === id);
+            if (!request) throw new Error('This request is gone. Vixen keeps the newest 100 of each task.');
+            return request;
+        }
+        case 'clear_requests':
+            state.requests = [];
+            emit('requests-changed', null);
+            return null;
+        case 'local_https_status':
+            return localHttps;
+        case 'set_local_https': {
+            const port = Number(args.port);
+            if (!args.on) return setLocalHttps({ ...localHttps, on: false, port, state: 'off', problem: null, trusted: false, test_names: false });
+            // As when another program listens there.
+            if (port === 9000)
+                return setLocalHttps({
+                    ...localHttps,
+                    on: true,
+                    port,
+                    state: 'failed',
+                    problem: 'Another program already uses port 9000, so apps keep their plain addresses. Choose another port.',
+                });
+            return setLocalHttps({
+                ...localHttps,
+                on: true,
+                port,
+                state: localHttps.trusted ? 'in_use' : 'needs_trust',
+                problem: null,
+                test_names: Boolean(args.testNames),
+                replaces_names: false,
+            });
+        }
+        case 'remove_test_names':
+            return setLocalHttps({ ...localHttps, names_left: false });
+        case 'trust_local_https':
+            return setLocalHttps({ ...localHttps, state: args.trust ? 'in_use' : 'needs_trust', trusted: Boolean(args.trust) });
         case 'webhook_status':
             return webhookStatus();
         case 'list_webhooks':
@@ -1341,7 +1649,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
             return null;
         }
         case 'agent_dev_server':
-            return { running: false, url: null, command: null, logs: [] };
+            return { running: false, url: null, needs_restart: false, command: null, logs: [] };
         case 'action_runs':
             return Object.values(state.runs[id] ?? {}).map((output) => output.run);
         case 'action_output':
@@ -1512,7 +1820,13 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
         }
         case 'project_settings': {
             const project = state.projects.find((candidate) => candidate.id === args.projectId);
-            return { settings: project?.settings, repo_script: false, repo_teardown: false, suggested_check: 'npm test -- --run --maxWorkers=$VIXEN_TEST_PROCESSES' };
+            return {
+                settings: project?.settings,
+                repo_script: false,
+                repo_teardown: false,
+                suggested_check: 'npm test -- --run --maxWorkers=$VIXEN_TEST_PROCESSES',
+                start_snapshots: scenario.startSnapshots ?? null,
+            };
         }
         case 'rename_project': {
             const project = state.projects.find((candidate) => candidate.id === args.id);

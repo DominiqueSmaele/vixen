@@ -183,6 +183,7 @@ mod tests {
         let old: super::super::Project = serde_json::from_str(old).unwrap();
         assert_eq!(old.settings.defaults, ProjectDefaults::default());
         assert_eq!(old.settings.merge_method, "squash");
+        assert!(old.settings.languages.is_empty(), "and every language is as it was");
         old.settings.validate().unwrap();
         let some: ProjectDefaults = serde_json::from_str(r#"{"effort":"low"}"#).unwrap();
         assert_eq!(some, ProjectDefaults { effort: Some("low".into()), ..ProjectDefaults::default() });

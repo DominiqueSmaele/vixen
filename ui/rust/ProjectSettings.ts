@@ -2,6 +2,7 @@
 import type { ProjectAction } from "./ProjectAction.ts";
 import type { ProjectDefaults } from "./ProjectDefaults.ts";
 import type { Rules } from "./Rules.ts";
+import type { StartSnapshot } from "./StartSnapshot.ts";
 
 /**
  * How a project's worktrees are set up and its app run. Kept per project in Vixen.
@@ -28,6 +29,10 @@ teardown_script: string,
  * Give each agent's app a database of its own.
  */
 own_database: boolean, 
+/**
+ * What that database starts as a copy of. `None`, also in older settings, starts it empty.
+ */
+start_snapshot: StartSnapshot | null, 
 /**
  * How to run the app for a preview; empty guesses from the project's files.
  */
@@ -67,4 +72,10 @@ actions: Array<ProjectAction>,
  * What its agents start with instead of what the Settings page says. Older settings follow
  * that page.
  */
-defaults: ProjectDefaults, };
+defaults: ProjectDefaults, 
+/**
+ * The version of each language it runs with, by the language's id: see
+ * `languages::Picks`. One without a pick, as all are in older settings, follows what the
+ * project's files ask for.
+ */
+languages: { [key in string]: string }, };

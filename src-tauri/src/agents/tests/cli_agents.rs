@@ -7,7 +7,7 @@ use super::*;
 /// A stand-in for `codex app-server`: it answers the handshake, keeps one thread, and plays a
 /// turn for each message by what the message asks for. It notes its arguments, environment
 /// and every line it reads in `claude.log.codex` beside the fake Claude's log.
-const FAKE_CODEX: &str = r#"#!/bin/sh
+pub(super) const FAKE_CODEX: &str = r#"#!/bin/sh
 log="$FAKE_CLAUDE_LOG.codex"
 echo "args $*" >> "$log"
 echo "token ${VIXEN_MCP_TOKEN-unset}" >> "$log"
@@ -116,7 +116,7 @@ done
 "#;
 
 /// Put a fake CLI on the agents' PATH.
-fn install(fixture: &Fixture, program: &str, script: &str) {
+pub(super) fn install(fixture: &Fixture, program: &str, script: &str) {
     use std::os::unix::fs::PermissionsExt;
     let bin = fixture.test.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -143,7 +143,7 @@ fn install_codex(fixture: &Fixture) {
     install(fixture, "codex", FAKE_CODEX);
 }
 
-fn codex(model: &str) -> ModelChoice {
+pub(super) fn codex(model: &str) -> ModelChoice {
     ModelChoice { provider: crate::providers::CODEX.into(), model: model.into() }
 }
 

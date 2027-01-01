@@ -1,12 +1,18 @@
 # typos: spelling mistakes in code, comments and file names. Words it gets wrong go here.
 
 [default.extend-words]
+# Node 22's release name.
+jod = "jod"
 # "Not in", as Linear's API filters.
 nin = "nin"
 # SMTP's greeting command.
 HELO = "HELO"
 # ngrok's log level for errors.
 eror = "eror"
+# French and German: what users say when they correct an agent.
+maintenant = "maintenant"
+projet = "projet"
+ist = "ist"
 
 [files]
 extend-exclude = ["src-tauri/Cargo.lock", "src-tauri/gen/", "src-tauri/icons/"]

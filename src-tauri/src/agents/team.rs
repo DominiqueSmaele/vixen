@@ -180,6 +180,7 @@ impl AgentManager {
             stacked_on: None,
             images: Vec::new(),
             files: Vec::new(),
+            own_words: None,
             existing: None,
             reads_issue: super::tickets::Reading::default(),
             issue: None,
@@ -315,6 +316,7 @@ impl AgentManager {
             checkpoints: Vec::new(),
             ratings: Vec::new(),
             writers: Vec::new(),
+            instruction_offer: None,
             note: None,
             interrupted: false,
             continuing: None,
@@ -348,6 +350,7 @@ impl AgentManager {
             held_back: super::total_limit::HeldBack::default(),
             viewed: std::collections::BTreeMap::new(),
             subagents: Vec::new(),
+            own_words: std::collections::BTreeMap::new(),
         };
         let created = self.view(&saved, RunState::default());
         {

@@ -82,7 +82,9 @@ impl AgentManager {
             env.push(("LANG".into(), "en_US.UTF-8".into()));
         }
 
-        let spawned = pty::spawn(&shell, &["-l"], &worktree, &env, cols, rows)?;
+        let (args, note) = self.terminal_shell(&shell, &mut env);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let spawned = pty::spawn(&shell, &args, &worktree, &env, cols, rows)?;
         let pid = spawned.child.id();
         let token = new_token();
         let mut child = spawned.child;
@@ -96,7 +98,7 @@ impl AgentManager {
                 std::thread::spawn(move || child.wait());
                 return Ok(running.history.clone());
             }
-            terminals.insert(id.to_string(), Terminal { pty: spawned.pty, typed, pid, token, history: String::new() });
+            terminals.insert(id.to_string(), Terminal { pty: spawned.pty, typed, pid, token, history: note.to_string() });
         }
         // Ends when the terminal is dropped, or the shell stops taking input for good.
         std::thread::spawn(move || {
@@ -142,7 +144,7 @@ impl AgentManager {
                 manager.host.emit("terminal-exited", json!(TerminalExited { agent_id: &agent }));
             }
         });
-        Ok(String::new())
+        Ok(note.to_string())
     }
 
     /// Type into the agent's terminal.

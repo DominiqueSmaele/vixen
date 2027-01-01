@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::net::TcpListener;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Where agents' dev servers listen: one port each, from here up.
 /// What a task's app signs in to Vixen's mail catcher as, before the task's name: mail from
@@ -39,6 +40,17 @@ pub struct AgentEnv {
     /// give them their own: the agent is told so.
     #[ts(skip)]
     pub shared_test_database: Option<String>,
+    /// What its HTTPS address starts with, picked once and kept for the task's life. None until
+    /// HTTPS addresses are switched on, as for tasks from before there were any.
+    #[ts(skip)]
+    pub name: Option<String>,
+    /// Its HTTPS address while those are in use, such as <https://fix-login.localhost:8443>.
+    #[ts(skip)]
+    pub https_url: Option<String>,
+    /// The database whose snapshot `database` started as a copy of; None when it started empty,
+    /// as in agents saved before there were such copies.
+    #[ts(skip)]
+    pub filled_from: Option<String>,
 }
 
 impl AgentEnv {
@@ -47,8 +59,37 @@ impl AgentEnv {
         self.database.take().into_iter().chain(self.test_database.take()).collect()
     }
 
+    /// Where its app is reached: the one address everything in Vixen gives.
     pub fn url(&self) -> Option<String> {
+        self.https_url.clone().or_else(|| self.plain_url())
+    }
+
+    /// The app on its port, which works also while it has an HTTPS address.
+    pub fn plain_url(&self) -> Option<String> {
         self.port.map(|port| format!("http://127.0.0.1:{port}"))
+    }
+
+    /// What follows the app's address in `url`, when that's a page of this app: at its plain
+    /// address, or at its HTTPS name or one under it. Not one that only starts alike, as port 80010 does.
+    pub fn path_on<'u>(&self, url: &'u str) -> Option<&'u str> {
+        let (scheme, rest) = url.split_once("://")?;
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (host, path) = rest.split_at(end);
+        let is_plain = || scheme == "http" && self.port.is_some_and(|port| host == format!("127.0.0.1:{port}"));
+        let is_named = || {
+            let Some(name) = &self.name else { return false };
+            let own = match host.rsplit_once(':') {
+                Some((_, port)) if port.parse::<u16>().is_ok() => format!("{name}{}:{port}", crate::local_https::LOCALHOST),
+                Some(_) => return false,
+                // Only while that's its address: otherwise it may be a site of Herd's.
+                None => match self.https_url.as_deref().and_then(|url| url.strip_prefix("https://")) {
+                    Some(own) => own.to_string(),
+                    None => return false,
+                },
+            };
+            scheme == "https" && (host == own || host.strip_suffix(&own).is_some_and(|before| before.ends_with('.')))
+        };
+        (is_plain() || is_named()).then_some(path)
     }
 }
 
@@ -59,6 +100,21 @@ pub struct Database {
     pub port: u16,
     pub name: String,
 }
+
+/// The snapshot a project's new tasks' databases start as a copy of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
+pub struct StartSnapshot {
+    /// The service it was taken on, such as `postgres` or `mysql@8.4`.
+    pub service: String,
+    /// The database it was taken of.
+    pub database: String,
+    /// The snapshot's id: its file's name.
+    pub snapshot: String,
+}
+
+/// Told how far the filling of a database is, a few words at a time.
+pub type Progress = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// What came of making a database for an agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -316,6 +372,12 @@ pub fn plan(inputs: &Inputs) -> Plan {
     plan
 }
 
+/// The database on this Mac a project's own `.env` names, if any.
+pub fn named_database(env: &str) -> Option<Database> {
+    let plan = plan(&Inputs { env, slug: "", port: FIRST_PORT, smtp_port: None, own_database: true, database_try: 1, redis_db: None });
+    Some(Database { name: plan.original?, ..plan.database? })
+}
+
 /// Where the app of a `.env` answers on this Mac: its first address key, such as `APP_URL`.
 /// An error says why there's none, or that it isn't on this Mac.
 pub fn local_app_url(text: &str) -> Result<String, String> {
@@ -360,6 +422,19 @@ fn read_value(written: &str) -> &str {
     // Unquoted, a `#` starts a comment only after a space: `pass#word` is a value.
     let comment = written.char_indices().find(|(at, c)| *c == '#' && written[..*at].ends_with(char::is_whitespace)).map(|(at, _)| at);
     written[..comment.unwrap_or(written.len())].trim()
+}
+
+/// Change a `.env` to what `change` makes of it, or leave it with None. A file that isn't there
+/// has nothing to change. One at a time, so a change made meanwhile isn't lost.
+pub fn change_file(path: &Path, change: impl FnOnce(&str) -> Option<String>) -> std::io::Result<()> {
+    static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = CHANGING.lock().unwrap();
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    change(&text).map_or(Ok(()), |text| std::fs::write(path, text))
 }
 
 /// The `.env` with `changes` made: lines already there change in place, others go at the end.
@@ -591,6 +666,15 @@ mod tests {
     }
 
     #[test]
+    fn a_projects_own_database_is_read_from_its_env() {
+        let named = |env: &str| super::named_database(env).map(|database| (database.connection, database.port, database.name));
+        assert_eq!(named("DB_CONNECTION=pgsql\nDB_PORT=5433\nDB_DATABASE=shop\n"), Some(("pgsql".into(), 5433, "shop".into())));
+        assert_eq!(named("DATABASE_URL=mysql://root@localhost/blog\n"), Some(("mysql".into(), 3306, "blog".into())));
+        assert_eq!(named("DATABASE_URL=postgres://db.example.com/shop\n"), None, "not on this Mac");
+        assert_eq!(named("PORT=3000\n"), None);
+    }
+
+    #[test]
     fn gives_long_named_agents_that_differ_only_at_the_end_their_own_databases() {
         let base = "a-task-whose-name-fills-all-forty-chars";
         let first = plan(&Inputs { slug: base, ..inputs(LARAVEL) }).database.unwrap().name;
@@ -663,6 +747,54 @@ mod tests {
         assert!(dev_command("", &dir).unwrap().starts_with("php artisan serve"));
         assert_eq!(dev_command(" composer run dev ", &dir).as_deref(), Some("composer run dev"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_page_of_the_app_is_known_at_each_of_its_addresses_and_no_other() {
+        let env = AgentEnv { port: Some(8001), name: Some("cart".into()), ..AgentEnv::default() };
+        for (url, path) in [
+            ("http://127.0.0.1:8001", ""),
+            ("http://127.0.0.1:8001/cart", "/cart"),
+            ("http://127.0.0.1:8001?a=1", "?a=1"),
+            ("https://cart.localhost:8443/x#y", "/x#y"),
+            ("https://tenant.cart.localhost:8443", ""),
+        ] {
+            assert_eq!(env.path_on(url), Some(path), "{url}");
+        }
+        for url in [
+            "http://127.0.0.1:80010/",
+            "https://example.com/",
+            "https://gocart.localhost:8443/",
+            "https://cart.localhost.evil.example:8443/",
+            "http://cart.localhost:8443/",
+            "https://evil.example/https://cart.localhost:8443",
+            "https://cart.localhost:8443@evil.example/",
+            "8001",
+            "",
+        ] {
+            assert_eq!(env.path_on(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_name_without_a_port_is_the_apps_only_while_that_is_its_address() {
+        let env = AgentEnv { port: Some(8001), name: Some("cart".into()), https_url: Some("https://cart.test".into()), ..AgentEnv::default() };
+        assert_eq!((env.path_on("https://cart.test/x"), env.path_on("https://tenant.cart.test")), (Some("/x"), Some("")));
+        for url in ["https://gocart.test/", "http://cart.test/", "https://cart.test.evil.example/", "https://cart.localhost/"] {
+            assert_eq!(env.path_on(url), None, "{url}");
+        }
+        for https_url in [None, Some("https://cart.localhost:8443".to_string())] {
+            assert_eq!(AgentEnv { https_url, ..env.clone() }.path_on("https://cart.test/"), None, "it may be another program's site");
+        }
+    }
+
+    #[test]
+    fn a_task_saved_before_https_addresses_keeps_its_plain_one() {
+        let saved: AgentEnv = serde_json::from_str(
+            r#"{"port": 8101, "database": null, "redis_db": 2, "mail_user": "agent-x", "changed": [["APP_URL", "http://127.0.0.1:8101"]], "env_in_git": false}"#,
+        )
+        .unwrap();
+        assert_eq!((saved.name.as_deref(), saved.url().as_deref()), (None, Some("http://127.0.0.1:8101")));
     }
 
     #[test]

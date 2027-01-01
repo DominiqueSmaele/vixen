@@ -427,6 +427,7 @@ mod tests {
             base_branch: "main".into(),
             settings: crate::agents::setup::ProjectSettings::default(),
             scratch: false,
+            dismissed_instructions: Vec::new(),
         }
     }
 

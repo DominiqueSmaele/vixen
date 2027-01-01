@@ -77,6 +77,9 @@ pub struct Browser {
     /// The browser launched last, which `stop_now` reaches even while an opening tab holds
     /// `running`, and whose version a download leaves in place.
     launched: Mutex<Option<Launched>>,
+    /// The key of the certificates Vixen makes for tasks' apps, as Chrome names keys. Certificates
+    /// with it are accepted, and all others checked as always.
+    app_key: Mutex<Option<String>>,
 }
 
 /// What Vixen must know about a browser it launched, without waiting for `running`.
@@ -90,6 +93,8 @@ struct Launched {
 
 /// A running browser.
 struct Running {
+    /// The `app_key` it was started with.
+    app_key: Option<String>,
     /// Which launch it is: an idle watcher only stops the browser it was started for.
     generation: u64,
     connection: Arc<cdp::Connection>,
@@ -151,6 +156,7 @@ impl Browser {
             tabs: Mutex::new(HashMap::new()),
             sizes: Mutex::new(HashMap::new()),
             launched: Mutex::new(None),
+            app_key: Mutex::new(None),
         })
     }
 
@@ -323,8 +329,12 @@ impl Browser {
         let pipe_error = |e: std::io::Error| format!("Couldn't start the browser: {e}");
         let (child_reads, we_write) = std::io::pipe().map_err(pipe_error)?;
         let (we_read, child_writes) = std::io::pipe().map_err(pipe_error)?;
+        let app_key = self.app_key.lock().unwrap().clone();
         let mut command = tokio::process::Command::new(program);
         command.args(SWITCHES);
+        if let Some(key) = &app_key {
+            command.arg(format!("--ignore-certificate-errors-spki-list={key}"));
+        }
         // In an agent's sandbox (its tests start this browser) Chrome can't start a sandbox of its own.
         if std::env::var_os(crate::engine::sandbox::SANDBOXED_VARIABLE).is_some() {
             command.arg("--no-sandbox");
@@ -347,7 +357,7 @@ impl Browser {
         let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(we_read.into()).map_err(pipe_error)?;
         let writer = tokio::net::unix::pipe::Sender::from_owned_fd(we_write.into()).map_err(pipe_error)?;
         let connection = cdp::Connection::start(reader, writer);
-        let running = Running { generation, connection: connection.clone(), pid, profile, user_agent: String::new(), _child: child };
+        let running = Running { app_key, generation, connection: connection.clone(), pid, profile, user_agent: String::new(), _child: child };
         let version = match connection.call(None, "Browser.getVersion", serde_json::json!({})).await {
             Ok(version) => version,
             Err(error) => {
@@ -401,6 +411,20 @@ impl Browser {
             self.end(&browser);
         }
         true
+    }
+
+    /// Accept certificates with the key `pin`. Chrome only hears of it when it starts, so one
+    /// that runs without it stops: tabs open again when they're next used.
+    pub async fn accept_key(&self, pin: Option<String>) {
+        self.app_key.lock().unwrap().clone_from(&pin);
+        let mut running = self.running.lock().await;
+        if pin.is_none() || running.as_ref().is_none_or(|browser| browser.app_key == pin) {
+            return;
+        }
+        self.tabs.lock().unwrap().clear();
+        if let Some(browser) = running.take() {
+            self.end(&browser);
+        }
     }
 
     /// Stop the browser, closing every tab.
@@ -494,7 +518,7 @@ mod status_tests {
         let (connection, _) = page::tests::fake_browser("");
         let profile = std::env::temp_dir().join(format!("vixen-browser-fake-{}-{generation}", std::process::id()));
         std::fs::create_dir_all(&profile).unwrap();
-        Running { generation, connection, pid: child.id().unwrap(), profile, user_agent: String::new(), _child: child }
+        Running { app_key: None, generation, connection, pid: child.id().unwrap(), profile, user_agent: String::new(), _child: child }
     }
 
     #[tokio::test]

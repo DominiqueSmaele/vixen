@@ -30,6 +30,8 @@
     --green: #15913f;
     --green-soft: rgba(21, 145, 63, 0.12);
     --amber: #d97706;
+    /* Amber that small text can be read in. */
+    --amber-text: #a85a05;
     --amber-soft: rgba(217, 119, 6, 0.12);
     --red: #dc2626;
     --red-soft: rgba(220, 38, 38, 0.1);
@@ -81,6 +83,7 @@
         --green: #34d399;
         --green-soft: rgba(52, 211, 153, 0.14);
         --amber: #fbbf24;
+        --amber-text: #fbbf24;
         --amber-soft: rgba(251, 191, 36, 0.14);
         --red: #f87171;
         --red-soft: rgba(248, 113, 113, 0.14);
@@ -1207,7 +1210,7 @@ h1 {
 
 .webhook-answer.warning {
     background: var(--amber-soft);
-    color: var(--amber);
+    color: var(--amber-text);
 }
 
 .webhook-answer.error {
@@ -1303,6 +1306,92 @@ h1 {
 
 .webhook-part-empty {
     color: var(--muted);
+}
+
+/* ---- Requests -------------------------------------------------------------
+   Drawn with the Webhooks view's list, header and cards; here is what only a request has. */
+
+/* A badge that says nothing is wrong or right, such as an info line's level. */
+.webhook-answer.plain {
+    background: var(--surface-3);
+    color: var(--muted);
+}
+
+.request-count {
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+}
+
+/* A query, log line, dump, job or HTTP call. */
+.request-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 8px 8px 8px 14px;
+    font-size: calc(12px * var(--text-scale));
+    line-height: 20px;
+}
+
+.request-row + .request-row {
+    border-top: 1px solid var(--border);
+}
+
+.request-row-badge:empty {
+    display: none;
+}
+
+.request-number {
+    display: inline-block;
+    min-width: 18px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+}
+
+.request-row-text {
+    flex: 1;
+    min-width: 0;
+    -webkit-user-select: text;
+    user-select: text;
+}
+
+.request-row pre {
+    margin: 0;
+    font-family: var(--mono);
+    font-size: calc(12px * var(--code-scale));
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.request-row .request-more {
+    color: var(--muted);
+    overflow-wrap: anywhere;
+}
+
+.request-row .request-error {
+    color: var(--red);
+}
+
+.request-row-side {
+    display: flex;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.request-row .icon-button {
+    flex-shrink: 0;
+    width: 22px;
+    height: 20px;
+    opacity: 0;
+}
+
+.request-row:hover .icon-button,
+.request-row .icon-button:focus-visible {
+    opacity: 1;
 }
 
 /* With nothing selected: the tunnel's introduction, and each app's webhook address. */
@@ -1810,6 +1899,124 @@ h1 {
     .port-button ~ .service-description {
         display: none;
     }
+}
+
+/* ---- Languages, under the services ---- */
+
+.service-groups:not(:empty) + .service-groups:not(:empty) {
+    margin-top: 24px;
+}
+
+.service-group > header .link-button {
+    margin-left: auto;
+}
+
+/* Under the language's name, as far in. */
+.language-versions {
+    flex-basis: 100%;
+    margin-left: 48px;
+}
+
+.language-version {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 0;
+    border-top: 1px solid var(--border);
+}
+
+.language-version .version {
+    width: 72px;
+    flex-shrink: 0;
+    color: var(--text);
+    font-size: calc(12.5px * var(--text-scale));
+}
+
+/* Who installed it and what runs on it, and where it is under that. */
+.language-about {
+    flex: 1;
+    min-width: 0;
+    color: var(--muted);
+    font-size: calc(12px * var(--text-scale));
+    line-height: 1.5;
+}
+
+.language-about > div {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.language-path {
+    color: var(--faint);
+    font-family: var(--mono);
+    font-size: calc(11px * var(--text-scale));
+}
+
+.language-version .service-error {
+    margin-left: 0;
+}
+
+.language-more {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    width: 100%;
+    padding: 8px 0 0;
+    border: 0;
+    border-top: 1px solid var(--border);
+    background: transparent;
+    color: var(--muted);
+    font-size: calc(12px * var(--text-scale));
+}
+
+.language-more:hover {
+    color: var(--text);
+}
+
+.language-more svg {
+    width: 12px;
+    height: 12px;
+}
+
+.language-more[aria-expanded='true'] svg {
+    transform: rotate(90deg);
+}
+
+.php-limits {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px 16px;
+}
+
+#php-extensions .service-error {
+    margin-left: 0;
+}
+
+/* In line with the text above them: a section of the project settings has no margin to undo. */
+#ps-languages {
+    padding: 0;
+}
+
+.php-loaded summary {
+    color: var(--muted);
+    font-size: calc(12px * var(--text-scale));
+}
+
+.project-language {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    align-items: flex-start;
+}
+
+.project-language > .field-inline {
+    align-self: stretch;
+}
+
+.field-help.warning {
+    color: var(--amber-text);
 }
 
 /* ---- Settings ------------------------------------------------------------ */
@@ -3391,13 +3598,13 @@ body:has(#view-agents.active #agent-composer) .toasts {
     min-width: 150px;
 }
 
-/* It scrolls in a short window, so the range and Close stay in reach. */
+/* It scrolls past a modest height, or in a short window, so the range and Close stay in reach. */
 .usage-history {
     display: flex;
     flex-direction: column;
     gap: 10px;
     min-height: min(260px, calc(100vh - 170px));
-    max-height: calc(100vh - 170px);
+    max-height: min(560px, calc(100vh - 170px));
     margin-top: 14px;
     overflow-y: auto;
 }
@@ -3488,6 +3695,25 @@ body:has(#view-agents.active #agent-composer) .toasts {
 }
 
 .usage-history .spending-row {
+    color: var(--text);
+}
+
+/* The costliest tasks past the first few, spaced as the rows before them. */
+.usage-rest {
+    display: contents;
+}
+
+.usage-rest[hidden] {
+    display: none;
+}
+
+.usage-history .usage-show-rest {
+    align-self: flex-start;
+    color: var(--muted);
+    font-size: calc(12px * var(--text-scale));
+}
+
+.usage-history .usage-show-rest:hover {
     color: var(--text);
 }
 
@@ -5979,6 +6205,31 @@ button.thought-row:hover {
     max-width: 660px;
     margin-left: auto;
     margin-right: auto;
+}
+
+.instruction-offer {
+    display: grid;
+    gap: 8px;
+    margin-bottom: 10px;
+    padding: 10px 12px 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    background: var(--surface-2);
+}
+
+.instruction-offer-title {
+    color: var(--muted);
+    font-size: calc(12px * var(--text-scale));
+}
+
+.instruction-offer-row {
+    display: flex;
+    gap: 8px;
+}
+
+.instruction-offer-row .input {
+    flex: 1;
+    min-width: 0;
 }
 
 .status-line {

@@ -307,7 +307,7 @@ impl AgentManager {
                 self.give_up(id, "Vixen merges a pull request once it watches it. Turn on watching pull requests in Settings.");
                 return;
             }
-            match self.open_pull_request_held(id, "").await {
+            match Box::pin(self.open_pull_request_held(id, "")).await {
                 Ok(_) => {
                     // The project's commit hooks may have changed the files, as a formatter does: what counts is what was pushed.
                     let worktree = agent.worktree.clone();

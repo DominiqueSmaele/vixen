@@ -66,6 +66,7 @@ import * as Limits from './spending-limit-logic.ts';
 import { checkResult } from './updates-logic.ts';
 import { refreshUpdateStatus, restartToUpdate, updateState } from './updates.ts';
 import { claudeAccountsHtml, refreshSignIns } from './claude-accounts.ts';
+import { localHttpsSectionHtml, refreshLocalHttps } from './local-https.ts';
 import { takeWebhooksKept, webhooksSectionHtml } from './webhooks.ts';
 
 type SettingsState = {
@@ -632,10 +633,18 @@ function agentsSectionHtml(view: SettingsView): string {
         sectionHtml(
             'While tasks work',
             rowHtml('Code map', 'Agents look up your code instead of reading whole files.', toggleHtml('code_map', preferences.code_map ?? true), { words: 'index codebase' }) +
-                rowHtml('Runtime context', 'Agents see each request’s queries, logs, jobs and HTTP calls.', toggleHtml('runtime_context', preferences.runtime_context ?? false)) +
+                rowHtml('Runtime context', 'You and your agents see what apps do on each request.', toggleHtml('runtime_context', preferences.runtime_context ?? false)) +
                 rowHtml('Tell agents about conflicts', 'When another task changes the same lines.', toggleHtml('tell_conflicts', preferences.tell_conflicts ?? true), {
                     words: 'merge conflict overlap',
                 }) +
+                rowHtml(
+                    'Offer to save corrections',
+                    'When one sounds like a rule for the whole project.',
+                    toggleHtml('offer_instructions', preferences.offer_instructions ?? true),
+                    {
+                        words: 'memory remember project instructions learn',
+                    },
+                ) +
                 rowHtml(
                     'Keep the Mac awake',
                     'Also while waiting for the Claude limit. A closed lid on battery still sleeps.',
@@ -643,6 +652,7 @@ function agentsSectionHtml(view: SettingsView): string {
                     { words: 'sleep caffeinate' },
                 ),
         ) +
+        localHttpsSectionHtml() +
         sectionHtml(
             'Limits',
             rowHtml('Agents at once', escapeHtml(Settings.maxAgentsHelp(preferences.max_agents)), dropdownHtml('max_agents', preferences.max_agents ?? '', Settings.maxAgents), {
@@ -1832,6 +1842,7 @@ function showSection(id: string, provider = ''): void {
     renderSettings();
     $('#view-settings .page-body')?.scrollTo({ top: 0 });
     if (settingsState.section === 'storage') refreshStorage();
+    if (settingsState.section === 'agents') void refreshLocalHttps().catch(() => {});
 }
 
 /** Tell the other views that the models they can offer, or the shortcuts, may have changed. */
@@ -2584,4 +2595,18 @@ ContextMenu.register('.provider-card[data-provider]', (card) => {
     ];
 });
 
-export { initSettings, keptRowHtml, openSettingsSection, renderSettingsMail, saveShortcuts, sending, showRowOf, takeProviders, takeTemplates, wholeSectionHtml };
+export {
+    initSettings,
+    keptRowHtml,
+    openSettingsSection,
+    renderSettingsMail,
+    rowHtml,
+    savePreference,
+    saveShortcuts,
+    sectionHtml,
+    sending,
+    showRowOf,
+    takeProviders,
+    takeTemplates,
+    wholeSectionHtml,
+};

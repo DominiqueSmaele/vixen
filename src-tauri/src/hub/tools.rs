@@ -344,11 +344,17 @@ fn environment(hub: &Hub, agent: &str) -> String {
             let env = &found.env;
             lines.push(format!("Worktree: {} (branch {})", found.worktree.display(), found.branch));
             match env.url() {
-                Some(url) => lines.push(format!("App URL: {url}")),
+                Some(url) => {
+                    lines.push(format!("App URL: {url}"));
+                    lines.extend(env.plain_url().filter(|plain| *plain != url).map(|plain| format!("The same app without HTTPS: {plain}")));
+                }
                 None => lines.push("App URL: none (Vixen found no free port)".into()),
             }
             match &env.database {
-                Some(database) => lines.push(format!("Own database: {} ({} on port {})", database.name, database.connection, database.port)),
+                Some(database) => {
+                    let from = env.filled_from.as_ref().map(|from| format!(", started as a copy of a snapshot of {from}")).unwrap_or_default();
+                    lines.push(format!("Own database: {} ({} on port {}){from}", database.name, database.connection, database.port));
+                }
                 None => lines.push("Own database: none; it uses what the .env says".into()),
             }
             if let Some(database) = &env.test_database {
@@ -598,9 +604,10 @@ async fn dev_server(hub: &Hub, agent: &str, action: &str) -> Result<String, Stri
             let tail = if action == "logs" { 200 } else { DEV_LOG_TAIL };
             let logs: Vec<String> = view.logs.iter().rev().take(tail).rev().cloned().collect();
             Ok(format!(
-                "{}{}\n{}",
+                "{}{}{}\n{}",
                 if view.running { "Running" } else { "Stopped" },
                 view.url.map(|url| format!(" at {url}")).unwrap_or_default(),
+                if view.needs_restart { ". That address is new: stop and start the app to have it use it" } else { "" },
                 if logs.is_empty() { "(no output yet)".to_string() } else { logs.join("\n") }
             ))
         }

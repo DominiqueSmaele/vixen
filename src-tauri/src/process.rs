@@ -55,6 +55,26 @@ pub fn alive(pid: u32) -> bool {
     pid_t(pid).is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0)
 }
 
+/// Whether a program in the process group `pid` leads listens on `port` of this Mac.
+pub fn group_listens(pid: u32, port: u16) -> bool {
+    let found = std::process::Command::new("/usr/sbin/lsof")
+        // `-a`: in that group and on that port, both.
+        .args(["-nP", "-t", "-a", "-g", &pid.to_string(), &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
+        .stdin(std::process::Stdio::null())
+        .output();
+    pid_t(pid).is_some() && found.is_ok_and(|output| !output.stdout.is_empty())
+}
+
+/// Have `socket` take connections from inside this Mac only, whatever address it listens on. To be
+/// called before it's bound.
+pub fn only_inside(socket: &impl std::os::fd::AsRawFd) -> std::io::Result<()> {
+    let inside = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
+    let length = libc::socklen_t::try_from(size_of_val(&inside)).map_err(std::io::Error::other)?;
+    let set = unsafe { libc::setsockopt(socket.as_raw_fd(), libc::IPPROTO_IP, libc::IP_BOUND_IF, (&raw const inside).cast(), length) };
+    // Index 0 would mean every network.
+    if inside == 0 || set != 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
 /// Wait for `child` on a thread of its own, so a short program Vixen starts and has no other
 /// reason to wait for (`open`, a banner's `osascript`) isn't left behind as a zombie process.
 pub fn reap_when_done(mut child: std::process::Child) {

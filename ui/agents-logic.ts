@@ -333,6 +333,12 @@ function diffTotals(files: FileDiff[]): { files: number; additions: number; dele
  * Where an agent's worktree stands: set up, still being set up, or not there yet because
  * the agent only reads the project until it changes something.
  */
+/** The setup step that runs now, with how far it is, or null between steps. */
+function runningSetup(entries: Entry[]): string | null {
+    const last = entries.findLast((entry) => entry.kind === 'tool');
+    return last?.kind === 'tool' && last.name === 'Setup' && last.output === null ? last.summary : null;
+}
+
 /** Whether a finished tool call may have changed the worktree, so its diff is worth loading again. */
 function mayChangeFiles(entry: Entry): boolean {
     if (entry.kind !== 'tool' || entry.output === null) return false;
@@ -1377,6 +1383,7 @@ export {
     worktreeState,
     branchLine,
     mayChangeFiles,
+    runningSetup,
     defaultModelLabel,
     changesView,
     applyEntry,
@@ -1551,4 +1558,13 @@ export function mergeWording(
         return { menu: 'Commit & Merge into the Task Below', title: 'Commit & merge into the task below', button, into: `“${below.title}”, which it builds on`, pushes: false };
     if (!here || agent.role === 'reviewer') return null;
     return { menu: `Commit & Merge into ${agent.base_branch}`, title: `Commit & merge into ${agent.base_branch}`, button, into: 'its base branch', pushes };
+}
+
+/** Where a task's app is, as its row says it: in short, and whole in the tooltip. Null without an app of its own. */
+export function appAddress(agent: Pick<AgentView, 'app_url' | 'app_needs_restart'>): { short: string; title: string } | null {
+    if (!agent.app_url) return null;
+    const host = agent.app_url.replace(/^https?:\/\//, '');
+    // The plain address is the same for every task but for its port.
+    const short = agent.app_url.startsWith('https:') ? host.replace(/:\d+$/, '') : host.replace(/^[^:]*/, '');
+    return agent.app_needs_restart ? { short: 'Needs a restart', title: `Restart the app to use ${agent.app_url}` } : { short, title: agent.app_url };
 }

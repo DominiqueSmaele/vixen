@@ -11,7 +11,9 @@ mod hub;
 mod instance;
 mod json;
 mod kept;
+mod languages;
 mod lines;
+mod local_https;
 mod mail;
 mod mail_check;
 mod mail_relay;
@@ -76,7 +78,7 @@ struct AppState {
     /// Provider keys read from the Keychain, so it's asked once per key, not on every save.
     keys: Mutex<HashMap<String, Option<String>>>,
     /// Has triggers look at once, rather than at their next time.
-    look_for_triggers: Arc<tokio::sync::Notify>,
+    look_for_triggers: triggers::Wakes,
 }
 
 impl AppState {
@@ -334,6 +336,71 @@ async fn set_smtp_port(app: AppHandle, state: State<'_, AppState>, port: u16) ->
     Ok(app.state::<MailServer>().status.lock().unwrap().clone())
 }
 
+// ---- HTTPS addresses for tasks' apps ------------------------------------------
+
+/// Bridges the HTTPS addresses to the settings, the agents, their browser and the window.
+struct TauriLocalHttps {
+    app: AppHandle,
+}
+
+impl local_https::Host for TauriLocalHttps {
+    fn app(&self, name: &str) -> Option<local_https::App> {
+        self.app.try_state::<Arc<AgentManager>>()?.app_named(name)
+    }
+
+    fn is_an_apps(&self, port: u16) -> bool {
+        self.app.try_state::<Arc<AgentManager>>().is_some_and(|agents| agents.is_an_apps_port(port))
+    }
+
+    fn use_addresses(&self, address: Option<&local_https::Address>) {
+        if let Some(agents) = self.app.try_state::<Arc<AgentManager>>() {
+            agents.use_https(address);
+        }
+    }
+
+    fn accept_key(&self, pin: Option<String>) -> engine::tools::BoxFuture<'static, ()> {
+        let browser = self.app.state::<Arc<browser::Browser>>().inner().clone();
+        Box::pin(async move { browser.accept_key(pin).await })
+    }
+
+    fn save(&self, settings: &local_https::LocalHttpsSettings) -> Result<(), String> {
+        self.app.state::<AppState>().config.lock().unwrap().change_and_save(|config| {
+            config.local_https = settings.clone();
+            Ok(())
+        })
+    }
+
+    fn changed(&self, status: &local_https::LocalHttpsStatus) {
+        let _ = self.app.emit("local-https-changed", status);
+    }
+}
+
+/// How tasks' HTTPS addresses are. Looks again whether they work, which "local-https-changed" tells.
+#[tauri::command]
+fn local_https_status(https: State<Arc<local_https::LocalHttps>>) -> local_https::LocalHttpsStatus {
+    let looking = https.inner().clone();
+    tauri::async_runtime::spawn(async move { looking.look_again().await });
+    https.status()
+}
+
+/// Switch tasks' HTTPS addresses on or off, on a port or with names under `.test`.
+#[tauri::command]
+async fn set_local_https(https: State<'_, Arc<local_https::LocalHttps>>, on: bool, port: u16, test_names: bool, replace: bool) -> Result<local_https::LocalHttpsStatus, String> {
+    https.switch(local_https::LocalHttpsSettings { on, port, test_names }, replace).await
+}
+
+/// Have macOS stop sending `.test` names to Vixen, which asks for the user's password.
+#[tauri::command]
+async fn remove_test_names(https: State<'_, Arc<local_https::LocalHttps>>) -> Result<local_https::LocalHttpsStatus, String> {
+    https.remove_names().await
+}
+
+/// Have macOS trust Vixen's certificate, which asks the user, or take that trust away again.
+#[tauri::command]
+async fn trust_local_https(https: State<'_, Arc<local_https::LocalHttps>>, trust: bool) -> Result<local_https::LocalHttpsStatus, String> {
+    if trust { https.trust().await } else { https.remove_trust().await }
+}
+
 // ---- Webhooks ---------------------------------------------------------------
 
 /// Bridges the webhook catcher to the settings, the Keychain, the agents and the window.
@@ -380,6 +447,11 @@ impl webhooks::Host for TauriWebhooks {
 
     fn received(&self, webhook: &webhooks::WebhookSummary) {
         let _ = self.app.emit("webhook-received", webhook);
+        if webhook.app_failed()
+            && let Some(state) = self.app.try_state::<AppState>()
+        {
+            state.look_for_triggers.webhook_failed.notify_one();
+        }
     }
 }
 
@@ -493,6 +565,26 @@ fn clear_webhooks(webhooks: State<Arc<webhooks::Webhooks>>, project: Option<Stri
 #[tauri::command]
 async fn replay_webhook(webhooks: State<'_, Arc<webhooks::Webhooks>>, id: String) -> Result<webhooks::WebhookSummary, String> {
     webhooks.replay(&id).await
+}
+
+// ---- Requests ---------------------------------------------------------------
+
+/// What every task's app did on each request, newest first.
+#[tauri::command]
+fn list_requests(hub: State<Arc<hub::Hub>>) -> Vec<runtime_context::RequestSummary> {
+    hub.runtime.summaries()
+}
+
+/// One request with its queries, log lines, jobs, dumps and HTTP calls.
+#[tauri::command]
+fn get_request(hub: State<Arc<hub::Hub>>, id: String) -> Result<runtime_context::RequestDetail, String> {
+    hub.runtime.detail(&id)
+}
+
+/// Delete every recorded request.
+#[tauri::command]
+fn clear_requests(hub: State<Arc<hub::Hub>>) {
+    hub.runtime.clear();
 }
 
 // ---- Services ---------------------------------------------------------------
@@ -655,6 +747,21 @@ impl agents::Host for TauriHost {
         Box::pin(async move { manager.create_agent_database(database.port, &database.name).await })
     }
 
+    fn create_filled_database(
+        &self,
+        database: &agents::environment::Database,
+        start: &agents::environment::StartSnapshot,
+        progress: agents::environment::Progress,
+    ) -> engine::tools::BoxFuture<'static, Result<agents::environment::Created, String>> {
+        let manager = self.app.state::<Arc<ServiceManager>>().inner().clone();
+        let (database, start) = (database.clone(), start.clone());
+        Box::pin(async move { manager.create_filled_agent_database(database.port, &database.name, &start, &progress).await })
+    }
+
+    fn start_snapshots_changed(&self, wanted: Vec<agents::environment::StartSnapshot>) {
+        self.app.state::<Arc<ServiceManager>>().keep_templates(wanted);
+    }
+
     fn drop_database(&self, database: &agents::environment::Database) -> engine::tools::BoxFuture<'static, Result<(), String>> {
         let manager = self.app.state::<Arc<ServiceManager>>().inner().clone();
         let database = database.clone();
@@ -663,6 +770,10 @@ impl agents::Host for TauriHost {
 
     fn webhook_url(&self, agent_id: &str) -> Option<String> {
         self.app.try_state::<Arc<webhooks::Webhooks>>()?.url_for(&format!("agent:{agent_id}"))
+    }
+
+    fn caught_webhooks(&self) -> Option<Arc<webhooks::WebhookStore>> {
+        Some(self.app.try_state::<Arc<webhooks::Webhooks>>()?.store.clone())
     }
 }
 
@@ -749,10 +860,12 @@ async fn create_agent(
     files: Option<Vec<String>>,
     on_branch: Option<String>,
     pull_request: Option<String>,
+    own_words: Option<String>,
 ) -> Result<AgentView, String> {
     let after = after.filter(|id| !id.is_empty());
     let (images, files) = (images.unwrap_or_default(), files.unwrap_or_default());
-    let picks = Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, stacked_on, images, files, existing: None, ..Picks::default() };
+    let picks =
+        Picks { choice, effort, permission_mode, base_branch, lead: lead.unwrap_or(false), after, stacked_on, images, files, existing: None, own_words, ..Picks::default() };
     match (pull_request, on_branch) {
         (Some(url), _) => manager.create_on(&project_id, &prompt, picks, WorkOn::PullRequest(url)).await,
         (None, Some(branch)) => manager.create_on(&project_id, &prompt, picks, WorkOn::Branch(branch)).await,
@@ -796,12 +909,16 @@ struct ProjectSettingsView {
     repo_teardown: bool,
     /// A check guessed from the project's test runner, run in parallel when it can be.
     suggested_check: Option<String>,
+    /// What its tasks' databases can start as a copy of; None without a local MySQL or PostgreSQL.
+    start_snapshots: Option<services::templates::StartSnapshots>,
 }
 
 #[tauri::command]
-fn project_settings(manager: State<Arc<AgentManager>>, project_id: String) -> Result<ProjectSettingsView, String> {
+fn project_settings(manager: State<Arc<AgentManager>>, services: State<Arc<ServiceManager>>, project_id: String) -> Result<ProjectSettingsView, String> {
     let project = manager.projects().into_iter().find(|project| project.id == project_id).ok_or("That project no longer exists.")?;
+    let database = std::fs::read_to_string(project.path.join(".env")).ok().and_then(|env| agents::environment::named_database(&env));
     Ok(ProjectSettingsView {
+        start_snapshots: database.and_then(|database| services.start_snapshots(database.port, &database.name)),
         suggested_check: agents::test_runner::suggested_check(&project.path),
         settings: project.settings,
         repo_script: manager.has_repo_script(&project_id)?,
@@ -812,6 +929,66 @@ fn project_settings(manager: State<Arc<AgentManager>>, project_id: String) -> Re
 #[tauri::command]
 fn save_project_settings(manager: State<Arc<AgentManager>>, project_id: String, settings: agents::setup::ProjectSettings) -> Result<Project, String> {
     manager.save_project_settings(&project_id, settings)
+}
+
+/// The versions of each language on this Mac, and those Homebrew has besides.
+#[tauri::command]
+async fn list_languages(manager: State<'_, Arc<AgentManager>>) -> Result<languages::LanguagesView, String> {
+    manager.languages_view().await
+}
+
+/// Read which versions Homebrew has; with `update`, look for new ones first.
+#[tauri::command]
+async fn refresh_languages(manager: State<'_, Arc<AgentManager>>, update: bool) -> Result<(), String> {
+    manager.refresh_languages(update).await
+}
+
+/// Install a version of a language with Homebrew.
+#[tauri::command]
+async fn install_language(manager: State<'_, Arc<AgentManager>>, language: String, line: String) -> Result<(), String> {
+    manager.install_language(&language, &line).await
+}
+
+/// Update a version Homebrew installed. Away from what runs on it only with `even_in_use`.
+#[tauri::command]
+async fn update_language(manager: State<'_, Arc<AgentManager>>, language: String, id: String, even_in_use: bool) -> Result<(), String> {
+    manager.update_language(&language, &id, even_in_use).await
+}
+
+/// Remove a version Homebrew installed. One something runs on only with `even_in_use`.
+#[tauri::command]
+async fn remove_language(manager: State<'_, Arc<AgentManager>>, language: String, id: String, even_in_use: bool) -> Result<(), String> {
+    manager.remove_language(&language, &id, even_in_use).await
+}
+
+/// A Homebrew PHP's settings and extensions.
+#[tauri::command]
+async fn php_settings(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<languages::PhpView, String> {
+    manager.php_view(&id).await
+}
+
+/// Save a Homebrew PHP's settings, in a file of Vixen's own.
+#[tauri::command]
+fn save_php_settings(manager: State<Arc<AgentManager>>, id: String, settings: languages::PhpSettings) -> Result<(), String> {
+    manager.save_php(&id, settings)
+}
+
+/// Build an extension for a Homebrew PHP and load it in what Vixen runs.
+#[tauri::command]
+async fn add_php_extension(manager: State<'_, Arc<AgentManager>>, id: String, extension: String) -> Result<(), String> {
+    manager.add_php_extension(&id, &extension).await
+}
+
+/// Remove an extension Vixen added.
+#[tauri::command]
+fn remove_php_extension(manager: State<Arc<AgentManager>>, id: String, extension: String) -> Result<(), String> {
+    manager.remove_php_extension(&id, &extension)
+}
+
+/// What a project runs with of each language, with the picks on the screen.
+#[tauri::command]
+async fn project_languages(manager: State<'_, Arc<AgentManager>>, project_id: String, picks: languages::Picks) -> Result<Vec<languages::ProjectLanguage>, String> {
+    manager.project_languages(&project_id, &picks).await
 }
 
 /// The project's own `.env`, in its main checkout, for the editor.
@@ -1008,8 +1185,15 @@ async fn chat_commands(
 }
 
 #[tauri::command]
-fn send_to_agent(manager: State<Arc<AgentManager>>, id: String, text: String, images: Option<Vec<agents::Upload>>, files: Option<Vec<String>>) -> Result<(), String> {
-    manager.send_with_files(&id, &text, &images.unwrap_or_default(), &files.unwrap_or_default())
+fn send_to_agent(
+    manager: State<Arc<AgentManager>>,
+    id: String,
+    text: String,
+    images: Option<Vec<agents::Upload>>,
+    files: Option<Vec<String>>,
+    own_words: Option<String>,
+) -> Result<(), String> {
+    manager.send_typed(&id, &text, &images.unwrap_or_default(), &files.unwrap_or_default(), own_words.as_deref())
 }
 
 /// Attach a file to a message that's still being written: gives the id its bytes and its message go by.
@@ -1154,7 +1338,7 @@ fn save_trigger(state: State<AppState>, manager: State<Arc<AgentManager>>, trigg
     trigger.check_project(manager.projects_with_scratch().iter().any(|project| project.id == trigger.project_id))?;
     let mut config = state.config.lock().unwrap();
     config.change_and_save(|config| triggers::save(&mut config.triggers, trigger))?;
-    state.look_for_triggers.notify_one();
+    state.look_for_triggers.saved.notify_one();
     Ok(trigger_views(&config))
 }
 
@@ -1196,6 +1380,24 @@ fn restore_checkpoint(manager: State<Arc<AgentManager>>, id: String, entry: usiz
 #[tauri::command]
 fn rate_reply(manager: State<Arc<AgentManager>>, id: String, entry: usize, good: Option<bool>) -> Result<(), String> {
     manager.rate_reply(&id, entry, good)
+}
+
+/// What to start from when the user wants one of their messages kept as a project instruction.
+#[tauri::command]
+fn suggest_instruction(manager: State<Arc<AgentManager>>, id: String, entry: usize) -> Result<String, String> {
+    manager.suggest_instruction(&id, entry)
+}
+
+/// Keep an instruction for the agent's project: one Vixen offered from the message at `offered`, or the user's own.
+#[tauri::command]
+fn keep_instruction(manager: State<Arc<AgentManager>>, id: String, text: String, offered: Option<usize>) -> Result<agents::KeptInstruction, String> {
+    manager.keep_instruction(&id, &text, offered)
+}
+
+/// Don't offer the instruction from the message at `entry` again.
+#[tauri::command]
+fn dismiss_instruction(manager: State<Arc<AgentManager>>, id: String, entry: usize) -> Result<(), String> {
+    manager.dismiss_instruction(&id, entry)
 }
 
 /// Have an agent answer again what its last reply answered, from the files as they were then.
@@ -1831,7 +2033,7 @@ fn set_linear_key(app: AppHandle, key: String) -> Result<String, String> {
 #[tauri::command]
 fn set_sentry_token(app: AppHandle, token: String) -> Result<String, String> {
     let hint = set_service_key(&app, config::SENTRY_ACCOUNT, &token)?;
-    app.state::<AppState>().look_for_triggers.notify_one();
+    app.state::<AppState>().look_for_triggers.saved.notify_one();
     Ok(hint)
 }
 
@@ -2209,9 +2411,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let agents = MenuItem::with_id(app, "agents", "Agents", true, None::<&str>)?;
     let mail = MenuItem::with_id(app, "mail", "Mail", true, None::<&str>)?;
     let webhooks = MenuItem::with_id(app, "webhooks", "Webhooks", true, None::<&str>)?;
+    let requests = MenuItem::with_id(app, "requests", "Requests", true, None::<&str>)?;
     let services = MenuItem::with_id(app, "services", "Services", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Vixen", true, Some("CmdOrCtrl+Q"))?;
-    let menu = Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &agents, &mail, &webhooks, &services, &PredefinedMenuItem::separator(app)?, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &agents, &mail, &webhooks, &requests, &services, &PredefinedMenuItem::separator(app)?, &quit])?;
 
     TrayIconBuilder::with_id("main")
         .icon_templated(Image::from_bytes(include_bytes!("../icons/tray.png"))?)
@@ -2220,7 +2423,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "quit" => app.exit(0),
-            "agents" | "mail" | "webhooks" | "services" => {
+            "agents" | "mail" | "webhooks" | "requests" | "services" => {
                 show_main_window(app);
                 let _ = app.emit("navigate", event.id.as_ref());
             }
@@ -2315,7 +2518,7 @@ fn main() {
             app.manage(MailServer { status: Mutex::new(MailServerStatus { port: smtp_port, running: false, error: None }), task: Mutex::new(None) });
             let manager = ServiceManager::new(Arc::new(services::TauriEvents(app.handle().clone())), data_dir.join("services"), config.clone());
             app.manage(manager.clone());
-            app.manage(AppState { config: config.clone(), data_dir: data_dir.clone(), keys: Mutex::new(HashMap::new()), look_for_triggers: Arc::default() });
+            app.manage(AppState { config: config.clone(), data_dir: data_dir.clone(), keys: Mutex::new(HashMap::new()), look_for_triggers: triggers::Wakes::default() });
             let listener = app.handle().clone();
             app.manage(dictation::Dictation::new(move |heard| {
                 let _ = listener.emit("dictation-heard", heard);
@@ -2339,14 +2542,21 @@ fn main() {
                 eprintln!("{error}");
             }
             let worktree_root = config::worktree_root(&home, custom_data_dir.as_deref());
+            let languages = Arc::new(languages::Languages::of_this_mac(home.clone(), data_dir.join("languages")));
             let agents = AgentManager::new(Arc::new(TauriHost { app: app.handle().clone() }), data_dir.clone(), worktree_root, move || {
                 let env = agents::shell_env::login_environment();
                 let fallback = home.join(".local").join("bin").join("claude");
                 let claude = agents::shell_env::find_executable("claude", &env, std::slice::from_ref(&fallback)).unwrap_or(fallback);
                 Launch { claude, env }
             });
+            let told = app.handle().clone();
+            languages.on_change(move || {
+                let _ = told.emit("languages-changed", ());
+            });
+            agents.set_languages(languages);
             // Before anything below puts a new date on a task: those tell it whether the clock can be right.
             agents.clean_up_by_itself();
+            agents.tell_start_snapshots();
             // Copy first: apply_preferences locks the config itself.
             let preferences = config.lock().unwrap().preferences.clone();
             apply_preferences(app.handle(), &agents, &preferences);
@@ -2375,10 +2585,6 @@ fn main() {
                         let _ = told.emit("schedules-changed", ());
                     },
                 );
-                let told = app.handle().clone();
-                triggers::watch(config.clone(), agents::events::Events(agents.clone()), app.state::<AppState>().look_for_triggers.clone(), move || {
-                    let _ = told.emit("triggers-changed", ());
-                });
             }
             let tidy = agents.clone();
             tauri::async_runtime::spawn(async move {
@@ -2411,9 +2617,30 @@ fn main() {
             });
             let caught = webhooks::Webhooks::new(&data_dir.join("webhooks"), Arc::new(TauriWebhooks { app: app.handle().clone() }), webhooks::DEFAULT_PORT, webhooks_kept);
             hub.set_webhooks(caught.clone());
+            let window = app.handle().clone();
+            hub.runtime.on_change(move || {
+                let _ = window.emit("requests-changed", ());
+            });
             app.manage(caught);
             app.manage(hub);
+            // Once there are caught webhooks to look at, and not on a copy of the data, as for schedules.
+            if custom_data_dir.is_none() {
+                let told = app.handle().clone();
+                triggers::watch(config.clone(), agents::events::Events(agents.clone()), app.state::<AppState>().look_for_triggers.clone(), move || {
+                    let _ = told.emit("triggers-changed", ());
+                });
+            }
             app.manage(agents);
+
+            // A copy of the data names the same worktrees as the Vixen in use, which says what
+            // address is in their `.env`: there it's off until it's switched on by hand.
+            let chosen = if custom_data_dir.is_none() { config.lock().unwrap().local_https.clone() } else { local_https::LocalHttpsSettings::default() };
+            let https =
+                local_https::LocalHttps::new(data_dir.join("https"), Arc::new(local_https::authority::ThisMac), Arc::new(TauriLocalHttps { app: app.handle().clone() }), chosen);
+            app.manage(https.clone());
+            if custom_data_dir.is_none() {
+                tauri::async_runtime::spawn(async move { https.start().await });
+            }
 
             missing_page::explain_if_missing(app.handle());
             build_tray(app.handle())?;
@@ -2470,6 +2697,10 @@ fn main() {
             save_attachment,
             mail_server_status,
             set_smtp_port,
+            local_https_status,
+            set_local_https,
+            remove_test_names,
+            trust_local_https,
             webhook_status,
             switch_webhooks,
             save_webhook_settings,
@@ -2480,6 +2711,9 @@ fn main() {
             delete_webhook,
             clear_webhooks,
             replay_webhook,
+            list_requests,
+            get_request,
+            clear_requests,
             list_services,
             start_service,
             stop_service,
@@ -2524,6 +2758,9 @@ fn main() {
             revise_plan,
             restore_checkpoint,
             rate_reply,
+            suggest_instruction,
+            keep_instruction,
+            dismiss_instruction,
             redo_reply,
             fork_agent,
             ask_side,
@@ -2576,6 +2813,16 @@ fn main() {
             project_branches,
             project_settings,
             save_project_settings,
+            list_languages,
+            refresh_languages,
+            install_language,
+            update_language,
+            remove_language,
+            php_settings,
+            save_php_settings,
+            add_php_extension,
+            remove_php_extension,
+            project_languages,
             project_env,
             save_project_env,
             agent_dev_server,
@@ -2668,6 +2915,7 @@ fn main() {
             stop_listening(app);
             app.state::<Arc<AgentManager>>().stop_all();
             app.state::<Arc<browser::Browser>>().stop_now();
+            app.state::<Arc<local_https::LocalHttps>>().stop_now();
             app.state::<Arc<webhooks::Webhooks>>().switch_off();
             app.state::<Arc<ServiceManager>>().stop_all_blocking();
         }

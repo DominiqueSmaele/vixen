@@ -6,6 +6,7 @@
 mod account_switch;
 pub mod accounts;
 pub mod actions;
+mod app_address;
 mod archive;
 mod attachments;
 pub mod auto_merge;
@@ -23,6 +24,7 @@ pub mod commands;
 mod commit;
 pub mod comparison;
 mod continue_all;
+mod corrections;
 mod dev_server;
 pub mod diff;
 pub mod disk;
@@ -30,6 +32,7 @@ pub mod edit_file;
 pub mod environment;
 pub mod events;
 pub mod existing_branch;
+mod failed_webhooks;
 pub mod files;
 pub mod finish;
 mod fork;
@@ -37,6 +40,7 @@ mod gemini;
 pub mod git;
 pub mod handoff;
 mod hold;
+mod languages;
 mod limits;
 mod mcp_file;
 mod merging;
@@ -83,7 +87,8 @@ pub use archive::ArchivedTask;
 use attachments::Along;
 pub use attachments::{AttachedFile, Upload};
 pub use checkpoint::Checkpoint;
-use environment::{AgentEnv, Created, Database};
+pub use corrections::KeptInstruction;
+use environment::{AgentEnv, Created, Database, Progress, StartSnapshot};
 pub use fork::{ForkedFrom, SessionFork};
 pub use projects::SCRATCH_ID;
 pub use ratings::{RatedReply, Writer};
@@ -129,12 +134,24 @@ pub trait Host: Send + Sync + 'static {
     fn create_database(&self, _database: &Database) -> BoxFuture<'static, Result<Created, String>> {
         Box::pin(async { Err("Vixen's services aren't available.".to_string()) })
     }
+    /// `create_database`, holding what `start` does. On an error nothing of it is left. `progress`
+    /// is told how far it is.
+    fn create_filled_database(&self, _database: &Database, _start: &StartSnapshot, _progress: Progress) -> BoxFuture<'static, Result<Created, String>> {
+        Box::pin(async { Err("Vixen's services aren't available.".to_string()) })
+    }
+    /// The snapshots projects start their tasks with are `wanted` from now on: what's kept to
+    /// copy others quickly can go.
+    fn start_snapshots_changed(&self, _wanted: Vec<StartSnapshot>) {}
     /// Drop a database Vixen made for an agent.
     fn drop_database(&self, _database: &Database) -> BoxFuture<'static, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
     /// The public address webhooks reach the agent's app at, while Vixen's tunnel is on.
     fn webhook_url(&self, _agent_id: &str) -> Option<String> {
+        None
+    }
+    /// The webhooks Vixen caught, for triggers on those an app failed on.
+    fn caught_webhooks(&self) -> Option<Arc<crate::webhooks::WebhookStore>> {
         None
     }
 }
@@ -219,6 +236,11 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub scratch: bool,
+    /// Instructions Vixen offered from the user's messages that they dismissed, as
+    /// `corrections.rs` compares them. Empty in projects saved before there were such offers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(skip)]
+    pub dismissed_instructions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, ts_rs::TS)]
@@ -402,6 +424,10 @@ pub struct Agent {
     #[serde(default)]
     #[ts(skip)]
     pub writers: Vec<Writer>,
+    /// A correction of the user's that Vixen offers to keep as an instruction of the project.
+    /// None in agents saved before there were such offers.
+    #[serde(default)]
+    pub instruction_offer: Option<corrections::InstructionOffer>,
     /// What Vixen tells the agent with the user's next message.
     #[serde(default)]
     pub note: Option<String>,
@@ -478,6 +504,10 @@ pub struct AgentView {
     pub summarizing: bool,
     /// Its app is running for a preview.
     pub dev_server: bool,
+    /// Where its app is reached; None without one of its own.
+    pub app_url: Option<String>,
+    /// Its app runs with another address than `app_url`, until it's started again.
+    pub app_needs_restart: bool,
     /// Interrupted when Vixen closed, and continued with the others: it goes on once there's room.
     pub waits_to_continue: bool,
     /// Where the agent's conversation lives, so the composer only offers models that can
@@ -545,6 +575,8 @@ pub struct Picks {
     pub reads_issue: tickets::Reading,
     /// The issue it starts for, when that isn't the first the message links to.
     pub issue: Option<String>,
+    /// The user's own words in the message, without what they pasted; None when nobody can tell.
+    pub own_words: Option<String>,
 }
 
 /// The branches a new agent can start from.
@@ -668,12 +700,19 @@ struct Saved {
     /// What its Task subagents did. Empty in agents saved before Vixen kept it.
     #[serde(default)]
     subagents: Vec<subagents::Subagent>,
+    /// The user's own words in their messages, by transcript entry: what they typed or said, without
+    /// what they pasted. A message that isn't here, as in agents saved before Vixen kept them, may
+    /// be anyone's words.
+    #[serde(default)]
+    own_words: BTreeMap<usize, String>,
 }
 
 /// An agent's app, running for a preview.
 struct DevServer {
     pid: u32,
     token: u64,
+    /// The address it was told when it started.
+    url: String,
     logs: VecDeque<String>,
 }
 
@@ -683,6 +722,8 @@ struct DevServer {
 pub struct DevServerView {
     pub running: bool,
     pub url: Option<String>,
+    /// It runs with the address it had before: it has to start again to use `url`.
+    pub needs_restart: bool,
     /// What runs it; None when Vixen can't tell how to run this project.
     pub command: Option<String>,
     pub logs: Vec<String>,
@@ -843,6 +884,10 @@ pub struct AgentManager {
     dev_ending: Arc<Mutex<HashMap<String, Vec<u32>>>>,
     /// Tasks whose app the user stopped: auto-start leaves them alone until it's started again.
     dev_stopped: Mutex<std::collections::HashSet<String>>,
+    /// What tasks' HTTPS addresses need, while those are in use. Never held while another lock is taken.
+    https: Mutex<Option<crate::local_https::Address>>,
+    /// Held while one task's address changes, in its `.env` and here. Taken before every other lock.
+    settling_addresses: Mutex<()>,
     /// Files that wait for the message they were attached to. Never locked while files are written.
     waiting_files: attachments::WaitingFiles,
     /// Agents' shells in the built-in terminal. Never locked while `agents` is wanted.
@@ -889,6 +934,8 @@ pub struct AgentManager {
     /// and branch. True when more was merged meanwhile, so it's fetched once more after.
     moving_bases: Mutex<HashMap<(PathBuf, String), bool>>,
     tools: OnceLock<Arc<dyn AgentTools>>,
+    /// The languages on this Mac, which projects run with versions of their own of.
+    languages: OnceLock<Arc<crate::languages::Languages>>,
     /// Each project's map of its code, which agents look things up in.
     code_maps: crate::code_map::CodeMaps,
     /// The coding CLIs' updates, and the gates that keep them apart from agents using them.
@@ -981,6 +1028,8 @@ pub struct AgentOptions {
     pub split_requests: bool,
     /// Agents hear when their changes conflict with another task's, and leads when their workers' do.
     pub tell_conflicts: bool,
+    /// Offer to keep the user's corrections as instructions of the project.
+    pub offer_instructions: bool,
     /// Start a task's app when its worktree is ready and when it's opened, unless its
     /// project says otherwise.
     pub auto_start_dev_servers: bool,
@@ -1037,6 +1086,7 @@ impl Default for AgentOptions {
             pull_base: false,
             split_requests: false,
             tell_conflicts: true,
+            offer_instructions: true,
             auto_start_dev_servers: false,
             linear: None,
             sentry: None,
@@ -1212,6 +1262,8 @@ impl AgentManager {
             dev_logs: Mutex::default(),
             dev_ending: Arc::default(),
             dev_stopped: Mutex::new(std::collections::HashSet::new()),
+            https: Mutex::default(),
+            settling_addresses: Mutex::default(),
             waiting_files: Mutex::default(),
             terminals: Mutex::new(HashMap::new()),
             actions: Mutex::default(),
@@ -1229,6 +1281,7 @@ impl AgentManager {
             pull_request_check: tokio::sync::Mutex::default(),
             moving_bases: Mutex::default(),
             tools: OnceLock::new(),
+            languages: OnceLock::new(),
             code_maps,
             coding_tools: cli_updates::CodingTools::default(),
             clean_up_failures: Mutex::new(HashMap::new()),
@@ -1420,6 +1473,7 @@ impl AgentManager {
             path,
             settings: ProjectSettings::default(),
             scratch: false,
+            dismissed_instructions: Vec::new(),
         };
         projects.push(project.clone());
         self.save_projects(&projects);
@@ -1437,6 +1491,7 @@ impl AgentManager {
         projects.retain(|project| project.id != id);
         self.save_projects(&projects);
         drop(projects);
+        self.tell_start_snapshots();
         self.code_maps.forget(id);
         Ok(())
     }
@@ -1480,9 +1535,19 @@ impl AgentManager {
             self.save_projects(&projects);
             saved
         };
+        self.tell_start_snapshots();
         // On another model, a waiting task may no longer wait for the Claude limit.
         self.start_queued();
         Ok(saved)
+    }
+
+    /// Tell the services which snapshots projects start their tasks with: at launch, and when
+    /// that may have changed.
+    pub fn tell_start_snapshots(&self) {
+        let projects = self.projects.lock().unwrap();
+        let wanted = projects.iter().filter(|project| project.settings.own_database).filter_map(|project| project.settings.start_snapshot.clone()).collect();
+        // Under the lock, so of two changes the last one is also told last.
+        self.host.start_snapshots_changed(wanted);
     }
 
     /// Whether the repository has its own setup script.
@@ -1583,7 +1648,7 @@ impl AgentManager {
 
     /// Start an agent. Workers and reviewers come with the agent that started them.
     fn create_agent(self: &Arc<Self>, project_id: &str, prompt: &str, picks: Picks, parent: Option<&Agent>, role: Role, reports: bool) -> Result<AgentView, String> {
-        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images, files, existing, reads_issue, issue } = picks;
+        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images, files, existing, reads_issue, issue, own_words } = picks;
         // Built on another task: its branch, with its work so far committed, is where this one starts.
         let below = match stacked_on.filter(|id| !id.is_empty()) {
             Some(id) if role == Role::Solo || role == Role::Lead => Some(self.stack_base(&id, project_id)?),
@@ -1697,6 +1762,7 @@ impl AgentManager {
             checkpoints: Vec::new(),
             ratings: Vec::new(),
             writers: Vec::new(),
+            instruction_offer: None,
             note: None,
             interrupted: false,
             continuing: None,
@@ -1738,6 +1804,7 @@ impl AgentManager {
             held_back: total_limit::HeldBack::default(),
             viewed: BTreeMap::new(),
             subagents: Vec::new(),
+            own_words: own_words.as_deref().filter(|_| parent.is_none()).and_then(corrections::kept_words).map(|words| (0, words)).into_iter().collect(),
         };
         self.persist(&saved);
         let created = self.view(&saved, RunState::default());
@@ -1920,7 +1987,13 @@ impl AgentManager {
 
     /// `send_from_user`, with the waiting files that have the ids `files` too.
     pub fn send_with_files(self: &Arc<Self>, id: &str, text: &str, images: &[Upload], files: &[String]) -> Result<(), String> {
-        let along = Along { images, files, ..Along::default() };
+        self.send_typed(id, text, images, files, None)
+    }
+
+    /// `send_with_files`, from the message box, which knows the user's `own_words` in `text`:
+    /// what they typed, without what they pasted. None when nobody can tell.
+    pub fn send_typed(self: &Arc<Self>, id: &str, text: &str, images: &[Upload], files: &[String], own_words: Option<&str>) -> Result<(), String> {
+        let along = Along { images, files, own_words, ..Along::default() };
         self.send_message(id, text, along, Sender::User)?;
         self.sent(&along);
         Ok(())
@@ -2085,12 +2158,11 @@ impl AgentManager {
             };
             let shown: Vec<usize> =
                 missed.iter().map(|text| saved.transcript.push(Entry::User { text: text.clone(), images: Vec::new(), files: Vec::new(), typed_by_user: Some(false) })).collect();
-            Ok((
-                saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone(), files: files.clone(), typed_by_user: Some(typed_by_user) }),
-                saved.agent.last_message.clone(),
-                (held_back.unheard, first),
-                (missed, shown),
-            ))
+            let index = saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone(), files: files.clone(), typed_by_user: Some(typed_by_user) });
+            if let Some(words) = along.own_words.filter(|_| typed_by_user).and_then(corrections::kept_words) {
+                saved.own_words.insert(index, words);
+            }
+            Ok((index, saved.agent.last_message.clone(), (held_back.unheard, first), (missed, shown)))
         });
         // Refused after all: nothing in the conversation would lead to what was saved for it.
         let (index, after, (unheard, first), (missed, shown)) = started.and_then(|started| started.map_err(String::from)).inspect_err(|_| stored.discard())?;
@@ -2109,6 +2181,7 @@ impl AgentManager {
             self.emit_agent(id);
             self.host.attention_changed();
         }
+        self.look_for_correction(id, index);
 
         let agent = id.to_string();
         let moved = sender == Sender::Moved;
@@ -2377,7 +2450,8 @@ impl AgentManager {
         let mut agents: Vec<Agent> = self.agents.lock().unwrap().values().filter(|saved| saved.agent.archived.is_none()).map(|saved| saved.agent.clone()).collect();
         agents.sort_by_key(|agent| agent.created_at);
         for agent in agents {
-            let Some(url) = agent.env.url() else { continue };
+            // On its port: the HTTPS address is for browsers.
+            let Some(url) = agent.env.plain_url() else { continue };
             let project = projects.iter().find(|project| project.id == agent.project_id).map(|project| project.name.clone()).unwrap_or_default();
             targets.push(crate::webhooks::Target {
                 id: format!("agent:{}", agent.id),
@@ -2444,6 +2518,11 @@ impl AgentManager {
     /// Ask a small, fast model one question about the agent's work: Claude Code's Haiku for
     /// Claude Code agents, the agent's own model for the others. None if it couldn't answer.
     async fn ask_small_model(&self, id: &str, system: &str, question: &str) -> Option<String> {
+        self.ask_small_model_priced(id, system, question).await?.0.text
+    }
+
+    /// `ask_small_model`, with what the answer cost and the model that gave it, for the ledger.
+    async fn ask_small_model_priced(&self, id: &str, system: &str, question: &str) -> Option<(engine::OneAnswer, Option<ModelChoice>)> {
         let choice = self.with_agent(id, |saved| saved.agent.choice.clone()).ok()?;
         let picked = {
             let options = self.options_of(id);
@@ -2451,12 +2530,13 @@ impl AgentManager {
             endpoint.cloned().zip(model)
         };
         if let Some((endpoint, model)) = picked {
-            engine::ask_once(endpoint, model, system, question, engine::SHORT_ANSWER).await.ok()
+            engine::ask_once_priced(endpoint, model, system, question, engine::SHORT_ANSWER).await.ok().map(|answer| (answer, choice))
         } else {
             // A quick question doesn't wait for Claude Code to finish updating.
             let _lease = self.coding_tools.try_use(cli::CLAUDE.program)?;
             let launch = self.launch_for(id).await.ok()?;
-            ask_claude_once(&launch, &self.data_dir, Some(SMALL_CLAUDE_MODEL), system, question).await
+            let ran_on = ModelChoice { provider: crate::providers::CLAUDE_CODE.into(), model: SMALL_CLAUDE_MODEL.into() };
+            ask_claude_once(&launch, &self.data_dir, Some(SMALL_CLAUDE_MODEL), system, question).await.map(|answer| (answer, Some(ran_on)))
         }
     }
 
@@ -2477,7 +2557,7 @@ impl AgentManager {
             (Runtime::ClaudeCode, _, model) => {
                 let _lease = self.coding_tools.try_use(cli::CLAUDE.program)?;
                 let launch = self.launch_for(id).await.ok()?;
-                tokio::time::timeout(room.timeout, ask_claude_once(&launch, &self.data_dir, model.as_deref(), system, question)).await.ok().flatten()
+                tokio::time::timeout(room.timeout, ask_claude_once(&launch, &self.data_dir, model.as_deref(), system, question)).await.ok().flatten()?.text
             }
             _ => None,
         }
@@ -2924,12 +3004,17 @@ impl AgentManager {
     }
 
     fn view(&self, saved: &Saved, live: RunState) -> AgentView {
+        let app_url = saved.agent.env.url();
+        // The address its app was started with, if it runs.
+        let runs_at = self.dev.lock().unwrap().get(&saved.agent.id).map(|server| server.url.clone());
         AgentView {
             agent: saved.agent.clone(),
             pending_permissions: saved.transcript.pending_permissions(),
             running: live.running,
             summarizing: live.summarizing,
-            dev_server: self.dev.lock().unwrap().contains_key(&saved.agent.id),
+            dev_server: runs_at.is_some(),
+            app_needs_restart: runs_at.is_some() && runs_at != app_url,
+            app_url,
             waits_to_continue: continue_all::waits_to_continue(&saved.agent),
             runtime: self.runtime(&saved.agent),
         }
@@ -2967,7 +3052,11 @@ impl AgentManager {
         self.spending.lock().unwrap().open.remove(id);
         self.pull_request_looks.lock().unwrap().forget(id);
         self.pull_request_follows.lock().unwrap().forget(id);
-        self.agents.lock().unwrap().remove(id);
+        let left = self.agents.lock().unwrap().remove(id).map(|mut saved| saved.agent.env.take_databases());
+        // Its setup may have made these after the discard gave back what it had: nothing else knows of them.
+        for database in left.unwrap_or_default() {
+            tauri::async_runtime::spawn(self.host.drop_database(&database));
+        }
         // After it's gone: a question asked until then is found here, and none can come after.
         self.let_go_of_sides(id, "discarded");
         self.start_queued();
@@ -3201,7 +3290,7 @@ fn set_up_note(worktree: &Path, branch: &str, base: &str, project: &Path, env: &
         worktree.display(),
         worktree.display(),
         project.display(),
-        environment_prompt(env)
+        environment_prompt(env, worktree)
     )
 }
 
@@ -3228,10 +3317,14 @@ fn inside(path: &str, folders: &[&Path]) -> bool {
 }
 
 /// What the agent should know about its app's corner: where it runs, its database, its mail.
-fn environment_prompt(env: &AgentEnv) -> String {
+fn environment_prompt(env: &AgentEnv, worktree: &Path) -> String {
     let mut lines = Vec::new();
     if let Some(url) = env.url() {
-        lines.push(format!("- The app in this worktree runs at {url} (its dev server port is {}). Use that address, not the project's usual one.", env.port.unwrap_or_default()));
+        lines.push(format!(
+            "- The app in this worktree runs at {url} (its dev server port is {}). Use that address, not the project's usual one.{}",
+            env.port.unwrap_or_default(),
+            app_address::prompt(env, worktree)
+        ));
     }
     if let Some(database) = &env.database {
         lines.push(format!(
@@ -3240,6 +3333,11 @@ fn environment_prompt(env: &AgentEnv) -> String {
             database.name,
             if env.shared_test_database.is_none() { " and tests" } else { "" }
         ));
+        if let Some(from) = &env.filled_from {
+            lines.push(format!(
+                "- That database started as a copy of a snapshot of `{from}`, so it holds realistic data. Migrations newer than the snapshot may still have to run."
+            ));
+        }
     }
     if let Some(database) = &env.test_database {
         lines.push(format!("- Its tests have a database of their own too: `{}`, in .env.testing.", database.name));
@@ -3304,6 +3402,14 @@ fn default_start(repo: &Path, local: &[String], remote: &[String], current: Opti
     }
     let base = default_base(local, current, project);
     git::remote_of(repo, &base).filter(|pushed| remote.contains(pushed)).unwrap_or(base)
+}
+
+/// The branch tasks of `project` start from, without its remote's name: main for origin/main. Without
+/// a main or master it's the project's own, whatever is checked out, so it doesn't move by itself.
+fn base_of_tasks(project: &Project, of_tasks: &HashSet<String>) -> Result<String, String> {
+    let (local, remote) = (git::local_branches(&project.path)?, remote_bases(&project.path, of_tasks));
+    let start = default_start(&project.path, &local, &remote, None, project);
+    Ok(git::local_name(&start).filter(|_| remote.contains(&start)).unwrap_or(&start).to_string())
 }
 
 /// Where a new task's branch off `base` starts from, and what to tell the user about it.
@@ -3380,7 +3486,7 @@ const SMALL_CLAUDE_MODEL: &str = "haiku";
 /// Ask Claude Code one question, on `model` or else its default. Its own system prompt,
 /// tools, settings and MCP servers are left out: they'd make a one-line answer slow and cost
 /// a hundred times more.
-async fn ask_claude_once(launch: &Launch, cwd: &Path, model: Option<&str>, system: &str, question: &str) -> Option<String> {
+async fn ask_claude_once(launch: &Launch, cwd: &Path, model: Option<&str>, system: &str, question: &str) -> Option<engine::OneAnswer> {
     use tokio::io::AsyncBufReadExt;
     let mut command = tokio::process::Command::new(&launch.claude);
     command.args(["-p", "--output-format", "json", "--no-session-persistence"]);
@@ -3404,10 +3510,9 @@ async fn ask_claude_once(launch: &Launch, cwd: &Path, model: Option<&str>, syste
     let mut line = String::new();
     tokio::io::BufReader::new(child.stdout.take()?).read_line(&mut line).await.ok()?;
     let value: Value = serde_json::from_str(&line).ok()?;
-    if value["is_error"] == true {
-        return None;
-    }
-    value["result"].as_str().map(str::to_string)
+    // An answer that failed may have cost something all the same.
+    let text = if value["is_error"] == true { None } else { value["result"].as_str().map(str::to_string) };
+    Some(engine::OneAnswer { text, cost_usd: value["total_cost_usd"].as_f64().unwrap_or(0.0) })
 }
 
 /// The title from a model's answer: its first line, without quotes, labels or a full stop.

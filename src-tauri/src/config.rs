@@ -77,6 +77,9 @@ pub struct Config {
     /// The tunnel webhooks reach Vixen through. Its keys are in the Keychain.
     #[serde(default)]
     pub webhooks: crate::webhooks::TunnelSettings,
+    /// HTTPS addresses for tasks' apps. Off in older settings.
+    #[serde(default)]
+    pub local_https: crate::local_https::LocalHttpsSettings,
     /// The setup page's Start was pressed, so it doesn't open on its own again.
     #[serde(default)]
     pub setup_done: bool,
@@ -210,6 +213,7 @@ impl Config {
             triggers: Vec::new(),
             relay: crate::mail_relay::Relay::default(),
             webhooks: crate::webhooks::TunnelSettings::default(),
+            local_https: crate::local_https::LocalHttpsSettings::default(),
             setup_done: false,
             coding_agents: crate::coding_agents::Record::default(),
             path: PathBuf::new(),
@@ -567,6 +571,9 @@ pub struct Preferences {
     /// Agents hear when their changes conflict with another task's. On in older settings too.
     #[serde(default = "yes")]
     pub tell_conflicts: bool,
+    /// Offer to keep the user's corrections as instructions of the project. On in older settings too.
+    #[serde(default = "yes")]
+    pub offer_instructions: bool,
     /// Start a task's app when its worktree is ready and when the task is opened. Projects
     /// with their own setting keep it.
     #[serde(default)]
@@ -705,6 +712,7 @@ impl Default for Preferences {
             pull_base_branch: true,
             split_requests: true,
             tell_conflicts: true,
+            offer_instructions: true,
             auto_start_dev_servers: false,
             runtime_context: false,
             editor: "Visual Studio Code".into(),
@@ -1123,6 +1131,7 @@ mod tests {
         let config = Config::load(&path);
         assert_eq!(config.smtp_port, 2626);
         assert_eq!(config.preferences, Preferences::default());
+        assert!(!config.local_https.on && config.local_https.port == 8443, "apps keep their plain addresses");
         assert!(!config.relay.is_set_up(), "no outgoing server until one is set up");
         assert!(config.service_versions.is_empty(), "only the usual versions until others are added");
         assert!(!config.setup_done, "the setup page hasn't been finished");
@@ -1164,6 +1173,7 @@ mod tests {
         assert!(preferences.pull_base_branch, "and the base branch pulled before a task starts");
         assert!(preferences.split_requests, "and big requests split into tasks");
         assert!(preferences.tell_conflicts, "and agents told of conflicts");
+        assert!(preferences.offer_instructions, "and corrections offered as instructions");
         assert!(!preferences.auto_start_dev_servers, "and no app started by itself");
         assert!(!preferences.runtime_context, "and runtime context off, so nothing is added to their apps");
         assert!(preferences.error_reports, "and error reports on, as the setup page says");
@@ -1610,6 +1620,8 @@ mod tests {
         std::fs::write(&path, format!(r#"{{"triggers": [{known}, {newer}]}}"#)).unwrap();
         let config = Config::load(&path);
         assert_eq!(config.triggers.iter().map(|trigger| (trigger.picked.id.as_str(), trigger.round)).collect::<Vec<_>>(), [("a", 3)]);
+        let picked = &config.triggers[0].picked;
+        assert_eq!((picked.severity, picked.webhook_path.as_str()), (crate::triggers::Severity::High, ""), "from before there were alerts and webhooks");
         config.try_save().unwrap();
         let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!((&saved["triggers"][0]["seen"][0], &saved["triggers"][1]["when"]), (&"12".into(), &"full_moon".into()));

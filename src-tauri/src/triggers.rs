@@ -1,13 +1,17 @@
-//! Tasks that start when something happens: a GitHub or Linear issue gets a label, someone asks
-//! for a review, or Sentry sees a new error. Vixen looks every few minutes, so it needs no public
-//! address, and what happened while it was closed starts its task when it's back.
+//! Tasks that start when something happens: a GitHub or Linear issue gets a label, someone asks for
+//! a review, Sentry sees a new error, CI fails on the base branch, Dependabot warns about a
+//! package, or the project's app fails on a webhook. Vixen looks every few minutes, so it needs no
+//! public address, and what happened while it was closed starts its task when it's back.
 //!
 //! What always holds:
 //! - An issue, review request or error starts at most one task per trigger. It's saved as started
 //!   before its task is, so neither a restart nor a second look starts another. A review asked for
 //!   again after it was given is a new request.
+//! - A workflow that keeps failing is one failure, whatever commits come meanwhile: only once it
+//!   passed can it fail anew. So is an address that keeps failing on webhooks, and a webhook the
+//!   service sends again; a replay starts nothing, nor does a webhook to a task's own app.
 //! - What was there already when a trigger was made, switched on or pointed elsewhere starts
-//!   nothing: the first look that succeeds only notes it.
+//!   nothing: the first look that succeeds only notes it. Webhooks tell by when they came.
 //! - A look or a start that fails loses nothing: the next look tries again.
 //! - A trigger that was switched off, changed or removed while Vixen looked starts nothing. `round`
 //!   tells: it goes up with each such change, and everything a look does checks it under the lock.
@@ -42,6 +46,23 @@ pub enum When {
     LinearIssue,
     /// Sentry sees an error for the first time.
     SentryError,
+    /// A workflow fails on the branch the project's tasks start from.
+    FailedCi,
+    /// Dependabot opens an alert on the project's GitHub repository.
+    DependabotAlert,
+    /// The project's own app fails on a webhook Vixen caught, or doesn't answer.
+    FailedWebhook,
+}
+
+/// How bad a Dependabot alert is, as GitHub rates it, mildest first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Low,
+    Medium,
+    #[default]
+    High,
+    Critical,
 }
 
 /// What the user picked for a trigger; an empty id makes a new one.
@@ -59,6 +80,12 @@ pub struct TriggerInput {
     /// The Sentry project, as `organization/project`; unused for the others.
     #[serde(default)]
     pub sentry_project: String,
+    /// The mildest Dependabot alert that starts a task; unused for the others.
+    #[serde(default)]
+    pub severity: Severity,
+    /// Only webhooks whose path contains this; empty for all, and unused for the others.
+    #[serde(default)]
+    pub webhook_path: String,
     /// Also start for what people outside the GitHub project wrote.
     #[serde(default)]
     pub outsiders: bool,
@@ -118,12 +145,34 @@ pub struct TriggerView {
 }
 
 /// One thing a look found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Item {
-    /// The same at every look.
+    /// The same at every look. For a failure it's `<what fails>:<number>`, numbered as they came,
+    /// and may be a newer one of those `covers` takes for the same. A webhook's ends in
+    /// `:<content>`, which a webhook that's sent again shares.
     pub id: String,
-    /// Where it is, for the agent.
+    /// Where it is, for the agent: a link, or a caught webhook's id.
     pub url: String,
+    /// For a failure: the number of the last time before it that the same thing passed, or 0.
+    pub passed: u64,
+    /// For a webhook: the number of the last time this very one passed, or 0.
+    pub passed_itself: u64,
+}
+
+/// Whether `item` is what was noted as `seen`, or a failure that goes on since then.
+fn covers(when: When, seen: &str, item: &Item) -> bool {
+    if seen == item.id {
+        return true;
+    }
+    if !matches!(when, When::FailedCi | When::FailedWebhook) {
+        return false;
+    }
+    let parts = |id: &str| -> Option<(String, u64, Option<String>)> {
+        let mut parts = id.split(':');
+        Some((parts.next()?.to_string(), parts.next()?.parse().ok()?, parts.next().map(str::to_string)))
+    };
+    let (Some((what, number, content)), Some((fails, _, sent))) = (parts(seen), parts(&item.id)) else { return false };
+    (what == fails && item.passed < number) || (content.is_some() && content == sent && item.passed_itself < number)
 }
 
 /// What a look found, oldest first.
@@ -168,7 +217,7 @@ impl TriggerInput {
 
     /// As it's saved: trimmed, and without what its kind doesn't use.
     fn tidy(mut self) -> Self {
-        for text in [&mut self.name, &mut self.prompt, &mut self.label, &mut self.sentry_project] {
+        for text in [&mut self.name, &mut self.prompt, &mut self.label, &mut self.sentry_project, &mut self.webhook_path] {
             *text = text.trim().to_string();
         }
         if !matches!(self.when, When::GithubIssue | When::LinearIssue) {
@@ -176,6 +225,12 @@ impl TriggerInput {
         }
         if self.when != When::SentryError {
             self.sentry_project.clear();
+        }
+        if self.when != When::FailedWebhook {
+            self.webhook_path.clear();
+        }
+        if self.when != When::DependabotAlert {
+            self.severity = Severity::default();
         }
         if !matches!(self.when, When::GithubIssue | When::GithubReview) {
             self.outsiders = false;
@@ -198,6 +253,9 @@ impl TriggerInput {
         if self.when == When::SentryError && !is_sentry_project(&self.sentry_project) {
             return Err("Write the Sentry project as organization/project, such as acme/shop.".into());
         }
+        if self.webhook_path.chars().count() > 200 {
+            return Err("Write at most 200 characters of the webhook's path, such as /webhooks/stripe.".into());
+        }
         if !(1..=MAX_DAILY).contains(&self.daily_limit) {
             return Err(format!("Pick between 1 and {MAX_DAILY} tasks a day."));
         }
@@ -206,12 +264,20 @@ impl TriggerInput {
 
     /// Whether both look for the same things in the same place.
     fn looks_like(&self, other: &Self) -> bool {
-        let place = |input: &Self| (input.when, input.project_id.clone(), input.label.to_lowercase(), input.sentry_project.clone(), input.outsiders);
+        let place = |input: &Self| {
+            let texts = [input.project_id.clone(), input.label.to_lowercase(), input.sentry_project.clone(), input.webhook_path.clone()];
+            (input.when, texts, input.severity, input.outsiders)
+        };
         place(self) == place(other)
     }
 }
 
 impl Trigger {
+    /// Whether a task was started for `item`, or it was there before the trigger.
+    fn knows(&self, item: &Item) -> bool {
+        self.seen.iter().any(|seen| covers(self.picked.when, seen, item))
+    }
+
     pub fn view(&self) -> TriggerView {
         TriggerView { picked: self.picked.clone(), last_run: self.last_run, last_error: self.last_error.clone(), waiting: self.waiting, left_alone: self.left_alone }
     }
@@ -268,7 +334,8 @@ fn current<'a>(config: &'a mut Config, looked: &Trigger) -> Option<&'a mut Trigg
 fn observe(config: &Mutex<Config>, looked: &Trigger, found: &Found) -> Vec<Item> {
     let mut config = config.lock().unwrap();
     let Some(trigger) = current(&mut config, looked) else { return Vec::new() };
-    let is_there = |id: &String| found.items.iter().any(|item| item.id == *id);
+    let when = trigger.picked.when;
+    let is_there = |id: &String| found.items.iter().any(|item| covers(when, id, item));
     let before = (trigger.armed, trigger.seen.clone());
     if trigger.picked.when == When::GithubReview {
         // Older versions of Vixen only noted the pull request: that was the request there is now.
@@ -291,11 +358,20 @@ fn observe(config: &Mutex<Config>, looked: &Trigger, found: &Found) -> Vec<Item>
             spare -= usize::from(forget);
             !forget
         });
+    } else if when == When::FailedWebhook {
+        // Only those from after the trigger began are found, so none was there already.
+        trigger.armed = true;
     } else {
         trigger.armed = true;
         trigger.seen = found.items.iter().map(|item| item.id.clone()).collect();
     }
-    let fresh = found.items.iter().filter(|item| !trigger.seen.contains(&item.id)).cloned().collect();
+    let mut fresh: Vec<Item> = Vec::new();
+    for item in &found.items {
+        // What an earlier one of this look starts for, too.
+        if !trigger.knows(item) && !fresh.iter().any(|earlier| covers(when, &earlier.id, item)) {
+            fresh.push(item.clone());
+        }
+    }
     if before != (trigger.armed, trigger.seen.clone()) {
         config.save();
     }
@@ -317,7 +393,7 @@ enum Claim {
 /// Mark `item` as started, before its task is.
 fn claim(config: &Mutex<Config>, looked: &Trigger, item: &Item, today: &str) -> Claim {
     let mut config = config.lock().unwrap();
-    let Some(trigger) = current(&mut config, looked).filter(|trigger| !trigger.seen.contains(&item.id)) else { return Claim::Gone };
+    let Some(trigger) = current(&mut config, looked).filter(|trigger| !trigger.knows(item)) else { return Claim::Gone };
     if trigger.day != today {
         trigger.day = today.to_string();
         trigger.started_today = 0;
@@ -399,9 +475,11 @@ async fn look_for(config: &Mutex<Config>, looked: &Trigger, watcher: &impl Watch
     true
 }
 
-/// Look once for every trigger that's on, one after another. True when any row changed.
-async fn look_for_all(config: &Mutex<Config>, watcher: &impl Watcher) -> bool {
-    let on: Vec<Trigger> = config.lock().unwrap().triggers.iter().filter(|trigger| trigger.picked.on).cloned().collect();
+/// Look once for every trigger that's on, or only those of one kind, one after another. True when
+/// any row changed.
+pub(crate) async fn look_for_all(config: &Mutex<Config>, watcher: &impl Watcher, only: Option<When>) -> bool {
+    let is_wanted = |trigger: &&Trigger| trigger.picked.on && only.is_none_or(|when| trigger.picked.when == when);
+    let on: Vec<Trigger> = config.lock().unwrap().triggers.iter().filter(is_wanted).cloned().collect();
     let mut changed = false;
     for trigger in on {
         changed |= look_for(config, &trigger, watcher).await;
@@ -409,17 +487,37 @@ async fn look_for_all(config: &Mutex<Config>, watcher: &impl Watcher) -> bool {
     changed
 }
 
-/// Look every `INTERVAL` for as long as Vixen runs, and at once when `wake` says a trigger was
-/// saved. Calls `changed` when the screen has something new to show.
-pub fn watch(config: Arc<Mutex<Config>>, watcher: impl Watcher + 'static, wake: Arc<Notify>, changed: impl Fn() + Send + 'static) {
-    tauri::async_runtime::spawn(async move {
-        loop {
-            if look_for_all(&config, &watcher).await {
-                changed();
-            }
-            let _ = tokio::time::timeout(INTERVAL, wake.notified()).await;
+/// What has triggers look before their next time.
+#[derive(Clone, Default)]
+pub struct Wakes {
+    /// A trigger was saved.
+    pub saved: Arc<Notify>,
+    /// An app failed on a webhook. Only triggers on that look: nobody asks a service sooner.
+    pub webhook_failed: Arc<Notify>,
+}
+
+/// Look every `INTERVAL` for as long as Vixen runs, and at once when `wakes` says so. Calls
+/// `changed` when the screen has something new to show.
+pub fn watch(config: Arc<Mutex<Config>>, watcher: impl Watcher + 'static, wakes: Wakes, changed: impl Fn() + Send + 'static) {
+    tauri::async_runtime::spawn(async move { keep_looking(&config, &watcher, &wakes, changed).await });
+}
+
+async fn keep_looking(config: &Mutex<Config>, watcher: &impl Watcher, wakes: &Wakes, changed: impl Fn() + Send) {
+    let mut next = tokio::time::Instant::now();
+    loop {
+        let only = tokio::select! {
+            () = tokio::time::sleep_until(next) => None,
+            () = wakes.saved.notified() => None,
+            () = wakes.webhook_failed.notified() => Some(When::FailedWebhook),
+        };
+        if look_for_all(config, watcher, only).await {
+            changed();
         }
-    });
+        // Webhooks that keep failing don't put off the others.
+        if only.is_none() {
+            next = tokio::time::Instant::now() + INTERVAL;
+        }
+    }
 }
 
 fn new_id() -> String {
@@ -429,13 +527,19 @@ fn new_id() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
 
     /// What there is to find, and the tasks started for it.
     #[derive(Default)]
     struct Fake {
         there: Mutex<Vec<String>>,
+        /// The last time before them that what fails passed.
+        passed: AtomicU64,
         started: Mutex<Vec<String>>,
+        /// The kinds that were looked for, in order.
+        looked: Mutex<Vec<When>>,
         look_fails: Mutex<Option<String>>,
         start_fails: Mutex<Option<String>>,
         /// Done while a look is under way, as when the user edits the trigger meanwhile.
@@ -453,12 +557,22 @@ mod tests {
     }
 
     impl Watcher for Fake {
-        async fn look(&self, _: &Trigger) -> Result<Found, String> {
+        async fn look(&self, trigger: &Trigger) -> Result<Found, String> {
+            self.looked.lock().unwrap().push(trigger.picked.when);
             tokio::task::yield_now().await;
             if let Some(error) = self.look_fails.lock().unwrap().clone() {
                 return Err(error);
             }
-            Ok(Found { items: self.there.lock().unwrap().iter().map(|id| Item { id: id.clone(), url: format!("u/{id}") }).collect(), left_alone: 0 })
+            Ok(Found {
+                items: self
+                    .there
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|id| Item { id: id.clone(), url: format!("u/{id}"), passed: self.passed.load(Ordering::Relaxed), passed_itself: 0 })
+                    .collect(),
+                left_alone: 0,
+            })
         }
 
         async fn describe(&self, _: &Trigger, item: &Item) -> String {
@@ -488,6 +602,8 @@ mod tests {
             when,
             label: "agent".into(),
             sentry_project: "acme/shop".into(),
+            severity: Severity::High,
+            webhook_path: String::new(),
             outsiders: false,
             plan_first: true,
             daily_limit: 5,
@@ -524,25 +640,25 @@ mod tests {
         let (config, path) = config("once", input(When::GithubIssue));
         let fake = Fake::default();
         fake.has(&["1", "2"]);
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         assert_eq!(fake.started(), Vec::<String>::new(), "what was there already starts nothing");
 
         fake.has(&["1", "2", "3"]);
-        assert!(look_for_all(&config, &fake).await);
+        assert!(look_for_all(&config, &fake, None).await);
         assert_eq!(fake.started(), ["Fix it.\n\nu/3"]);
         assert!(row(&config).last_run.is_some());
-        assert!(!look_for_all(&config, &fake).await, "nothing new to show");
+        assert!(!look_for_all(&config, &fake, None).await, "nothing new to show");
 
         let restarted = Mutex::new(Config::load(&path));
         fake.has(&["1", "2", "3", "4"]);
-        look_for_all(&restarted, &fake).await;
+        look_for_all(&restarted, &fake, None).await;
         assert_eq!(fake.started(), ["Fix it.\n\nu/4"], "what came while Vixen was closed starts, and nothing twice");
 
         // Its label taken off and put back.
         fake.has(&[]);
-        look_for_all(&restarted, &fake).await;
+        look_for_all(&restarted, &fake, None).await;
         fake.has(&["4"]);
-        look_for_all(&restarted, &fake).await;
+        look_for_all(&restarted, &fake, None).await;
         assert_eq!(fake.started(), Vec::<String>::new());
     }
 
@@ -550,15 +666,15 @@ mod tests {
     async fn two_looks_at_once_start_one_task() {
         let (config, _) = config("two-looks", input(When::GithubIssue));
         let fake = Fake::default();
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         fake.has(&["1"]);
-        tokio::join!(look_for_all(&config, &fake), look_for_all(&config, &fake));
+        tokio::join!(look_for_all(&config, &fake, None), look_for_all(&config, &fake, None));
         assert_eq!(fake.started().len(), 1);
 
         // Both found it new before either claimed it.
         fake.has(&["1", "2"]);
         let looked = config.lock().unwrap().triggers[0].clone();
-        let item = Item { id: "2".into(), url: "u/2".into() };
+        let item = Item { id: "2".into(), url: "u/2".into(), ..Item::default() };
         assert!(matches!(claim(&config, &looked, &item, "2026-12-25"), Claim::Taken(_)));
         assert!(matches!(claim(&config, &looked, &item, "2026-12-25"), Claim::Gone));
     }
@@ -569,19 +685,19 @@ mod tests {
         let fake = Fake::default();
         *fake.look_fails.lock().unwrap() = Some("No network.".into());
         fake.has(&["1"]);
-        assert!(look_for_all(&config, &fake).await);
+        assert!(look_for_all(&config, &fake, None).await);
         assert_eq!(row(&config).last_error.as_deref(), Some("No network."));
         *fake.look_fails.lock().unwrap() = None;
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         assert_eq!((fake.started().len(), row(&config).last_error), (0, None), "a look that failed didn't count as the first");
 
         fake.has(&["1", "2", "3"]);
         *fake.start_fails.lock().unwrap() = Some("The project is gone.".into());
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         assert_eq!(row(&config).last_error.as_deref(), Some("The project is gone."));
         assert_eq!(config.lock().unwrap().triggers[0].started_today, 0, "what didn't start doesn't count");
         *fake.start_fails.lock().unwrap() = None;
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         assert_eq!(fake.started(), ["Fix it.\n\nu/2", "Fix it.\n\nu/3"]);
         assert_eq!(row(&config).last_error, None);
     }
@@ -590,17 +706,17 @@ mod tests {
     async fn nothing_starts_when_it_cant_be_saved_as_started() {
         let (config, path) = config("unsaved", input(When::GithubIssue));
         let fake = Fake::default();
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path.parent().unwrap(), "a file in the folder's place").unwrap();
         fake.has(&["1"]);
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         assert_eq!(fake.started(), Vec::<String>::new());
         assert!(row(&config).last_error.is_some());
 
         std::fs::remove_file(path.parent().unwrap()).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         assert_eq!(fake.started().len(), 1);
     }
 
@@ -615,11 +731,11 @@ mod tests {
         for (name, change) in changes {
             let (config, _) = config(&format!("meanwhile-{name}"), input(When::GithubIssue));
             let fake = Fake::default();
-            look_for_all(&config, &fake).await;
+            look_for_all(&config, &fake, None).await;
             fake.has(&["1", "2"]);
             let edited = config.clone();
             *fake.meanwhile.lock().unwrap() = Some(Box::new(move || change(&edited)));
-            look_for_all(&config, &fake).await;
+            look_for_all(&config, &fake, None).await;
             assert_eq!(fake.started(), Vec::<String>::new(), "{name}");
         }
     }
@@ -628,23 +744,23 @@ mod tests {
     async fn switched_on_again_or_pointed_elsewhere_it_begins_anew_and_a_new_prompt_doesnt() {
         let (config, _) = config("anew", input(When::GithubIssue));
         let fake = Fake::default();
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
 
         edit(&config, |input| input.on = false);
         fake.has(&["1"]);
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         edit(&config, |input| input.on = true);
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         assert_eq!(fake.started(), Vec::<String>::new(), "what came while it was off is left alone");
 
         edit(&config, |input| input.label = "bug".into());
         fake.has(&["1", "7"]);
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         assert_eq!(fake.started(), Vec::<String>::new(), "so is what already had the other label");
 
         edit(&config, |input| input.prompt = "Look into it.".into());
         fake.has(&["1", "7", "8"]);
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         assert_eq!(fake.started(), ["Look into it.\n\nu/8"]);
     }
 
@@ -652,21 +768,21 @@ mod tests {
     async fn a_day_has_a_most_and_the_rest_wait_for_the_next() {
         let (config, _) = config("daily", TriggerInput { daily_limit: 2, ..input(When::SentryError) });
         let fake = Fake::default();
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         fake.has(&["1", "2", "3", "4"]);
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         assert_eq!((fake.started().len(), row(&config).waiting), (2, 2));
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         assert_eq!(fake.started().len(), 0);
         // Switching it off and on doesn't give it more.
         edit(&config, |input| input.on = false);
         edit(&config, |input| input.on = true);
         assert_eq!(config.lock().unwrap().triggers[0].started_today, 2);
 
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         fake.has(&["1", "2", "3", "4", "5"]);
         config.lock().unwrap().triggers[0].day = "2020-01-01".into();
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         assert_eq!((fake.started(), row(&config).waiting), (vec!["Fix it.\n\nu/5".to_string()], 0));
     }
 
@@ -674,10 +790,10 @@ mod tests {
     async fn a_review_asked_for_again_starts_another_task() {
         let (config, _) = config("review", input(When::GithubReview));
         let fake = Fake::default();
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         for there in [&["7"][..], &["7"], &[], &["7"]] {
             fake.has(there);
-            look_for_all(&config, &fake).await;
+            look_for_all(&config, &fake, None).await;
         }
         assert_eq!(fake.started().len(), 2);
     }
@@ -686,16 +802,16 @@ mod tests {
     async fn a_pull_request_closed_and_opened_again_doesnt_start_its_review_twice() {
         let (config, _) = config("review-reopened", input(When::GithubReview));
         let fake = Fake::default();
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         for there in [&["7:100"][..], &["7:100"], &[], &["7:100"]] {
             fake.has(there);
-            look_for_all(&config, &fake).await;
+            look_for_all(&config, &fake, None).await;
         }
         assert_eq!(fake.started().len(), 1);
         // Without knowing when it was asked, one that was gone is a new request.
         for there in [&["8:0"][..], &[], &["8:0"]] {
             fake.has(there);
-            look_for_all(&config, &fake).await;
+            look_for_all(&config, &fake, None).await;
         }
         assert_eq!(fake.started().len(), 2);
     }
@@ -704,17 +820,124 @@ mod tests {
     async fn a_review_asked_for_again_between_two_looks_starts_another_task() {
         let (config, _) = config("review-between", input(When::GithubReview));
         let fake = Fake::default();
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         for there in [&["7:100"][..], &["7:100"], &["7:200"], &["7:200"]] {
             fake.has(there);
-            look_for_all(&config, &fake).await;
+            look_for_all(&config, &fake, None).await;
         }
         assert_eq!(fake.started().len(), 2);
         // Noted by a Vixen that only knew the pull request: that request was started.
         config.lock().unwrap().triggers[0].seen = vec!["7".into()];
-        look_for_all(&config, &fake).await;
+        look_for_all(&config, &fake, None).await;
         assert!(fake.started().is_empty());
         assert_eq!(config.lock().unwrap().triggers[0].seen, ["7:200"]);
+    }
+
+    #[tokio::test]
+    async fn a_workflow_that_stays_red_starts_one_task_until_it_passed_and_fails_again() {
+        let (config, path) = config("ci", input(When::FailedCi));
+        let fake = Fake::default();
+        fake.has(&["7:100"]);
+        look_for_all(&config, &fake, None).await;
+        fake.has(&["7:110"]);
+        look_for_all(&config, &fake, None).await;
+        assert_eq!(fake.started(), Vec::<String>::new(), "it was red when the trigger was made");
+
+        // It passed between two looks, and failed again.
+        fake.passed.store(120, Ordering::Relaxed);
+        fake.has(&["7:130"]);
+        tokio::join!(look_for_all(&config, &fake, None), look_for_all(&config, &fake, None));
+        assert_eq!(fake.started(), ["Fix it.\n\nu/7:130"]);
+
+        // More commits while it's red, seen by a look from before and one after a restart.
+        let (looked, newer) = (config.lock().unwrap().triggers[0].clone(), Item { id: "7:140".into(), url: String::new(), passed: 120, passed_itself: 0 });
+        assert!(matches!(claim(&config, &looked, &newer, "2026-12-25"), Claim::Gone));
+        let restarted = Mutex::new(Config::load(&path));
+        fake.has(&["7:140"]);
+        look_for_all(&restarted, &fake, None).await;
+        // The run it started for is being retried, so an older failure is the newest there is.
+        fake.has(&["7:125"]);
+        look_for_all(&restarted, &fake, None).await;
+        assert_eq!(fake.started(), Vec::<String>::new());
+
+        // The run it started for passed on a retry, and a later one fails.
+        fake.passed.store(130, Ordering::Relaxed);
+        fake.has(&["7:150"]);
+        *fake.start_fails.lock().unwrap() = Some("The disk is full.".into());
+        look_for_all(&restarted, &fake, None).await;
+        *fake.start_fails.lock().unwrap() = None;
+        fake.has(&["7:160"]);
+        look_for_all(&restarted, &fake, None).await;
+        assert_eq!(fake.started(), ["Fix it.\n\nu/7:160"], "a start that failed is tried again, once");
+        fake.has(&["7:160", "8:155"]);
+        look_for_all(&restarted, &fake, None).await;
+        assert_eq!(fake.started(), ["Fix it.\n\nu/8:155"], "another workflow is another failure");
+    }
+
+    #[tokio::test]
+    async fn the_alerts_a_repository_had_start_nothing_also_once_milder_ones_count() {
+        let (config, path) = config("alerts", input(When::DependabotAlert));
+        let fake = Fake::default();
+        // Alerts are off at first: switched on later, what GitHub finds then was there already.
+        *fake.look_fails.lock().unwrap() = Some("Dependabot alerts are off.".into());
+        look_for_all(&config, &fake, None).await;
+        *fake.look_fails.lock().unwrap() = None;
+        let many: Vec<String> = (1..=80).map(|number| number.to_string()).collect();
+        fake.has(&many.iter().map(String::as_str).collect::<Vec<_>>());
+        look_for_all(&config, &fake, None).await;
+        edit(&config, |input| input.severity = Severity::Low);
+        fake.has(&["80", "81", "82"]);
+        look_for_all(&config, &fake, None).await;
+        assert_eq!(fake.started(), Vec::<String>::new());
+
+        // Fixed, then opened again by GitHub, which keeps its number.
+        let restarted = Mutex::new(Config::load(&path));
+        fake.has(&["83"]);
+        look_for_all(&restarted, &fake, None).await;
+        fake.has(&["80", "83"]);
+        look_for_all(&restarted, &fake, None).await;
+        assert_eq!(fake.started(), ["Fix it.\n\nu/83"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_webhook_starts_its_task_at_once_without_asking_any_service_sooner() {
+        let (config, _) = config("webhook-wake", input(When::FailedWebhook));
+        save(&mut config.lock().unwrap().triggers, TriggerInput { name: "Issues".into(), ..input(When::GithubIssue) }).unwrap();
+        let (fake, wakes) = (Arc::new(Fake::default()), Wakes::default());
+        let (watched, watcher, woken) = (config.clone(), fake.clone(), wakes.clone());
+        let looking = tokio::spawn(async move { keep_looking(&watched, &*watcher, &woken, || ()).await });
+        let wait_until = |count: usize| {
+            let fake = fake.clone();
+            async move {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while fake.looked.lock().unwrap().len() < count {
+                    assert!(std::time::Instant::now() < deadline, "never looked");
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
+        };
+        wait_until(2).await;
+        fake.has(&["a-broke:5:x"]);
+        wakes.webhook_failed.notify_one();
+        wait_until(3).await;
+        wakes.webhook_failed.notify_one();
+        wait_until(4).await;
+        looking.abort();
+        let mut looked = fake.looked.lock().unwrap().clone();
+        assert_eq!(looked.split_off(2), [When::FailedWebhook; 2], "only webhooks were looked for again");
+        assert_eq!(fake.started(), ["Fix it.\n\nu/a-broke:5:x"]);
+    }
+
+    #[test]
+    fn a_webhook_sent_again_is_known_wherever_it_fails_until_it_passed_itself() {
+        let item = |id: &str, passed: u64, passed_itself: u64| Item { id: id.into(), passed, passed_itself, ..Item::default() };
+        let known = |item: &Item| covers(When::FailedWebhook, "a-broke:50:x", item);
+        assert!(known(&item("a-broke:60:y", 40, 0)), "the address still fails");
+        assert!(!known(&item("a-broke:60:y", 55, 0)), "the address passed in between");
+        assert!(!known(&item("a-silent:60:y", 40, 0)), "the app being off is something else");
+        assert!(known(&item("a-silent:60:x", 55, 0)), "but not for a webhook that had its task");
+        assert!(!known(&item("a-broke:60:x", 55, 55)), "unless that webhook passed in between");
+        assert!(!covers(When::GithubReview, "7:50", &item("7:60", 0, 0)));
     }
 
     #[test]
@@ -727,7 +950,7 @@ mod tests {
             config.triggers[0].seen = ids;
         }
         let looked = config.lock().unwrap().triggers[0].clone();
-        let found = Found { items: vec![Item { id: "0".into(), url: String::new() }], left_alone: 0 };
+        let found = Found { items: vec![Item { id: "0".into(), url: String::new(), ..Item::default() }], left_alone: 0 };
         assert!(observe(&config, &looked, &found).is_empty());
         let config = config.lock().unwrap();
         let seen = &config.triggers[0].seen;
@@ -755,6 +978,10 @@ mod tests {
         let mut saved = Vec::new();
         save(&mut saved, TriggerInput { outsiders: true, ..input(When::SentryError) }).unwrap();
         assert_eq!((saved[0].picked.label.as_str(), saved[0].picked.outsiders), ("", false));
+        let unused = TriggerInput { severity: Severity::Low, webhook_path: "/a".into(), ..input(When::FailedCi) };
+        save(&mut saved, unused).unwrap();
+        assert_eq!((saved[1].picked.severity, saved[1].picked.webhook_path.as_str()), (Severity::High, ""));
+        assert!(refused(|input| input.webhook_path = "x".repeat(201), When::FailedWebhook).contains("path"));
         assert!(input(When::GithubIssue).check_project(false).is_err());
         assert!(TriggerInput { on: false, ..input(When::GithubIssue) }.check_project(false).is_ok());
     }

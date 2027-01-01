@@ -243,7 +243,11 @@ function fieldItems(field: HTMLInputElement | HTMLTextAreaElement): MenuEntry[] 
             run: async () => {
                 const text = await window.__TAURI__.core.invoke<string | null>('read_clipboard');
                 back();
-                if (text) document.execCommand('insertText', false, text);
+                if (!text) return;
+                // It reaches the field as if typed; this says it isn't what the user wrote.
+                field.dataset.pasting = 'true';
+                document.execCommand('insertText', false, text);
+                delete field.dataset.pasting;
             },
         },
         SEPARATOR,

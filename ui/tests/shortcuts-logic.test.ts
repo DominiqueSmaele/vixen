@@ -33,6 +33,7 @@ test('the common Mac shortcuts each do one thing', () => {
     expect(actionFor(press('2'))).toBe('mail');
     expect(actionFor(press('3'))).toBe('services');
     expect(actionFor(press('4'))).toBe('webhooks');
+    expect(actionFor(press('5'))).toBe('requests');
     expect(actionFor(press('/'))).toBe('shortcuts');
     expect(actionFor(press('L', { key: 'L' })), 'with Caps Lock on too').toBe('focus-message');
 });
@@ -81,7 +82,7 @@ test('keys without ⌘, or with Control, or with other modifiers are left alone'
     expect(actionFor(press('n', { shiftKey: true }))).toBe(null);
     expect(actionFor(press('k', { altKey: true }))).toBe(null);
     expect(actionFor(press('c')), '⌘C copies as usual').toBe(null);
-    expect(actionFor(press('5'))).toBe(null);
+    expect(actionFor(press('6'))).toBe(null);
 });
 
 test('every shortcut is listed once, with the keys that trigger it', () => {

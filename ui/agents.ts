@@ -11,12 +11,14 @@ import { cancelDictation, dictateOnlyIn, dictationButtonHtml, toggleDictation } 
 import { diffTableHtml, drawsSideBySide, shownDiff, toggleWhitespace, whitespaceAsked } from './diff.ts';
 import * as Attachments from './attachments.ts';
 import { attachable, fileSize } from './attachments-logic.ts';
+import { editProjectLanguages } from './languages.ts';
 import { look } from './look.ts';
 import { canEdit } from './edit-file-logic.ts';
 import { rememberScroll, withoutUnsaved, worktreeGone } from './edit-file.ts';
 import { closeFile, drawFile, editButtonHtml, fileIsOpen, forgetMissingFiles, installFiles, linkFiles, readFile } from './files.ts';
 import { Archive } from './archive-logic.ts';
 import { continuable } from './continue-logic.ts';
+import * as Corrections from './corrections-logic.ts';
 import * as Hold from './hold-logic.ts';
 import { closeFind, openFind, refreshFind } from './find.ts';
 import { branchOf, forgetBranch, isUnreadable, lookAtBranch, renderFinishBar } from './finish-bar.ts';
@@ -49,6 +51,8 @@ import type { Entry } from './rust/Entry.ts';
 import type { AgentDiff } from './rust/AgentDiff.ts';
 import type { FileDiff } from './rust/FileDiff.ts';
 import type { FileStatus } from './rust/FileStatus.ts';
+import type { InstructionOffer } from './rust/InstructionOffer.ts';
+import type { KeptInstruction } from './rust/KeptInstruction.ts';
 import type { Kind } from './rust/Kind.ts';
 import type { Line } from './rust/Line.ts';
 import type { Preferences } from './rust/Preferences.ts';
@@ -64,6 +68,7 @@ import * as Settings from './settings-logic.ts';
 import { focusSettingsSearch } from './settings-search.ts';
 import { sendHint, sendsMessage } from './sending.ts';
 import * as ProjectDefaults from './project-defaults-logic.ts';
+import * as StartSnapshot from './start-snapshot-logic.ts';
 import { chosenApps, openSettingsSection, takeTemplates } from './settings.ts';
 import { limitLine } from './spending-limit-logic.ts';
 import { doneStopping, isStopping, stopAgent } from './stopping.ts';
@@ -132,6 +137,10 @@ type AgentState = {
     /** Groups of tool calls shown whole though Settings hides calls, by the key `expanded` has: ⌘K went to one in it. */
     revealed: Set<string>;
     drafts: Record<string, string>;
+    /** Which words in each composer the user typed themselves, by the drafts' keys. */
+    words: Record<string, Corrections.Words>;
+    /** What the user made of the instruction Vixen offers in a task, by its id, until saved or dismissed. */
+    offerEdits: Record<string, InstructionOffer>;
     /** The earlier message ↑ put in the open task's message box, until it's edited or sent. It's no draft. */
     recall: Recall | null;
     search: string;
@@ -202,6 +211,8 @@ const agentState: AgentState = {
     expanded: new Set(),
     revealed: new Set(),
     drafts: {},
+    words: {},
+    offerEdits: {},
     recall: null,
     search: '',
     panelOpen: localStorage.getItem('vixen.panel') !== 'closed',
@@ -681,7 +692,7 @@ function renderAgentMain(): void {
                     ${agentState.view === 'chat' ? toLatestHtml() : ''}
                     ${panel ? `<aside class="side-panel" id="side-panel">${sidePanelHtml(agent)}</aside>` : ''}
                 </div>
-                ${agentState.view === 'chat' ? `<div class="composer-dock"><div id="status-line"></div>${composerHtml(agent)}</div>` : ''}
+                ${agentState.view === 'chat' ? `<div class="composer-dock"><div id="instruction-offer"></div><div id="status-line"></div>${composerHtml(agent)}</div>` : ''}
             </div>
             ${file ? '<div class="resize-handle" data-resize="file" role="separator" tabindex="0" aria-label="Resize the file" title="Drag to resize, double-click to reset"></div><aside class="file-panel" id="file-panel"></aside>' : ''}
             ${browser ? '<div class="resize-handle" data-resize="browser" role="separator" tabindex="0" aria-label="Resize the browser" title="Drag to resize, double-click to reset"></div><aside class="browser-panel" id="browser-panel"></aside>' : ''}
@@ -696,6 +707,7 @@ function renderAgentMain(): void {
     drawFile(diffsShown());
     shownStatusLine = '';
     renderStatusLine();
+    renderInstructionOffer();
 
     if (agentState.view === 'chat') {
         renderTranscript(true);
@@ -960,8 +972,10 @@ function statusLineHtml(agent: AgentView): string {
     if (ownLimit && cancel && !elsewhere && !isBusy(agent)) return ownLimitHtml(agent, cancel);
     if (isStopping(agent.id) && isBusy(agent)) return '<div class="status-line"><span class="spinner"></span> Stopping…</div>';
     switch (agent.status) {
-        case 'preparing':
-            return '<div class="status-line"><span class="spinner"></span> Setting up the worktree…</div>';
+        case 'preparing': {
+            const step = Agents.runningSetup(agentState.transcripts[agent.id] ?? []);
+            return `<div class="status-line"><span class="spinner"></span> ${escapeHtml(step ?? 'Setting up the worktree')}…</div>`;
+        }
         case 'queued': {
             const first = agent.after ? agentState.agents.find((candidate) => candidate.id === agent.after) : null;
             const archivedFirst = agent.after ? agentState.archived.find((candidate) => candidate.id === agent.after) : null;
@@ -1109,6 +1123,7 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
             return [
                 { label: 'Preview Beside Chat', icon: agentIcons.panel, disabled: !agent.base_commit, run: () => showBrowser(agent, true) },
                 { label: 'Preview in Your Browser', icon: agentIcons.globe, disabled: !agent.base_commit, run: run('preview') },
+                { label: 'Restart in Your Browser', icon: agentIcons.globe, hidden: !agent.app_needs_restart, run: run('dev-restart') },
                 { label: 'Show Logs', icon: agentIcons.logs, disabled: !agent.base_commit, run: run('dev-logs') },
                 { label: 'Stop App', icon: agentIcons.stopSquare, hidden: !agent.dev_server, run: run('dev-stop') },
             ];
@@ -1250,18 +1265,18 @@ function askToUpdate(agent: AgentView): void {
 function appSectionHtml(agent: AgentView, ready: boolean): string {
     const env = agent.env;
     if (!env.port && !env.database && !env.mail_user) return '';
-    const url = env.port ? `http://127.0.0.1:${env.port}` : null;
+    const address = Agents.appAddress(agent);
     const running = agent.dev_server;
     return `
         <div class="panel-section">
             ${
-                url
+                address
                     ? menuRowHtml(
                           'app',
                           agentIcons.globe,
                           'App',
                           !ready,
-                          `<span class="panel-value mono" title="${escapeHtml(url)}">${running ? '<span class="live-dot"></span>' : ''}:${env.port}</span>`,
+                          `<span class="panel-value mono" title="${escapeHtml(address.title)}">${running ? '<span class="live-dot"></span>' : ''}${escapeHtml(address.short)}</span>`,
                       )
                     : ''
             }
@@ -1298,6 +1313,7 @@ const PROJECT_SECTIONS = [
     { id: 'permissions', label: 'Permissions' },
     { id: 'worktrees', label: 'Worktrees' },
     { id: 'app', label: 'App' },
+    { id: 'languages', label: 'Languages' },
     { id: 'git', label: 'Checks and Git' },
     { id: 'actions', label: 'Actions' },
 ];
@@ -1330,6 +1346,7 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
         repo_script: repoScript,
         repo_teardown: repoTeardown,
         suggested_check: suggestedCheck,
+        start_snapshots: startSnapshots,
     } = await call<ProjectSettingsView>('project_settings', { projectId });
     const settings = retry ?? known;
     const offer = Agents.checkOffer(settings.check_command ?? '', suggestedCheck);
@@ -1443,6 +1460,19 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
                     <span class="field-text"><span class="field-label">Own database for each agent</span><span class="field-help">Created on local MySQL or PostgreSQL, dropped when the task ends.</span></span>
                     <input type="checkbox" role="switch" id="ps-db" ${settings.own_database ? 'checked' : ''}>
                 </label>
+                <div class="field-inline" id="ps-snapshot-row" ${settings.own_database ? '' : 'hidden'}>
+                    <span class="field-text"><span class="field-label">New tasks start with this snapshot</span><span class="field-help">${StartSnapshot.helpText(startSnapshots)}</span></span>
+                    ${selectMenuHtml({
+                        id: 'ps-snapshot',
+                        name: 'New tasks start with this snapshot',
+                        value: StartSnapshot.menuValue(settings.start_snapshot),
+                        options: StartSnapshot.menuOptions(startSnapshots, settings.start_snapshot, relativeTime),
+                    })}
+                </div>
+                </section>
+                <section class="form-stack" id="ps-section-languages" hidden>
+                <span class="field-help">For all that runs in this project, its tasks included.</span>
+                <div class="form-stack" id="ps-languages"></div>
                 </section>
                 <section class="form-stack" id="ps-section-git" hidden>
                 <div class="field">
@@ -1502,11 +1532,16 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
         if (section) showProjectSection(section);
     };
     const actions = editActions(need('#ps-actions'), settings.actions ?? []);
+    const languages = editProjectLanguages(need('#ps-languages'), project.id, settings.languages);
     const prefixFrom = need<HTMLInputElement>('#ps-prefix-from');
     const prefix = need<HTMLInputElement>('#ps-prefix');
     prefixFrom.onchange = () => {
         prefix.hidden = prefixFrom.value === ProjectDefaults.FOLLOW;
         if (!prefix.hidden) prefix.focus();
+    };
+    const ownDatabase = need<HTMLInputElement>('#ps-db');
+    ownDatabase.onchange = () => {
+        need('#ps-snapshot-row').hidden = !ownDatabase.checked;
     };
     const use = $<HTMLButtonElement>('#ps-check-use');
     if (use && offer)
@@ -1518,6 +1553,7 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
         };
     const result = await dialog;
     actions.close();
+    languages.close();
     if (!result) return;
     const list = (id: string) =>
         ($<HTMLTextAreaElement>(id)?.value ?? '')
@@ -1532,12 +1568,14 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
         dev_command: $<HTMLInputElement>('#ps-dev')?.value.trim() ?? '',
         auto_start_dev_server: Agents.autoStartSetting($<HTMLInputElement>('#ps-auto-start')?.value ?? ''),
         own_database: $<HTMLInputElement>('#ps-db')?.checked ?? false,
+        start_snapshot: StartSnapshot.pickOf(need<HTMLInputElement>('#ps-snapshot').value),
         clone_build_output: $<HTMLInputElement>('#ps-build')?.checked ?? true,
         rules: { allow: list('#ps-allow'), deny: list('#ps-deny') },
         check_command: $<HTMLTextAreaElement>('#ps-check')?.value.trim() ?? '',
         check_tries: Number($<HTMLInputElement>('#ps-check-tries')?.value ?? 3),
         merge_method: $<HTMLInputElement>('#ps-merge')?.value ?? '',
         actions: actions.typed(),
+        languages: languages.picks(),
         defaults: {
             model: ProjectDefaults.modelPickOf(need<HTMLInputElement>('#ps-model').value),
             effort: ProjectDefaults.pickOf(need<HTMLInputElement>('#ps-effort').value),
@@ -2837,6 +2875,73 @@ function activityHtml(doing: Agents.Activity): string {
     return `${escapeHtml(doing.verb)} <code>${escapeHtml(doing.detail)}</code>${ellipsis}`;
 }
 
+/** The correction Vixen offers to keep as an instruction of the project, above the message box. */
+function renderInstructionOffer(): void {
+    const slot = $('#instruction-offer');
+    const agent = selectedAgent();
+    if (!slot || !agent) return;
+    const offer = agent.instruction_offer;
+    const shown = offer ? JSON.stringify(offer) : '';
+    // Drawn again only for another offer, so the field keeps its caret.
+    if ((slot.dataset.shown ?? '') === shown) return;
+    slot.dataset.shown = shown;
+    slot.innerHTML = offer
+        ? `<form class="instruction-offer" id="instruction-form" data-entry="${offer.entry}">
+            <label class="instruction-offer-title" for="instruction-text">Save as a project instruction?</label>
+            <div class="instruction-offer-row">
+                <input class="input" id="instruction-text" value="${escapeHtml(Corrections.offerText(offer, agentState.offerEdits[agent.id]))}" title="Later tasks in this project follow it." autocomplete="off" spellcheck="false">
+                <button class="button button-primary" type="submit">Save</button>
+                <button class="button" type="button" data-action="dismiss-instruction">Dismiss</button>
+            </div>
+        </form>`
+        : '';
+}
+
+/** Keep the instruction Vixen offered, as the user left it. */
+function saveOffered(agent: AgentView, offer: InstructionOffer): Promise<void> {
+    return once(`instruction:${agent.id}`, async () => {
+        const text = Corrections.offerText(offer, agentState.offerEdits[agent.id]);
+        takeKept(await call<KeptInstruction>('keep_instruction', { id: agent.id, text, offered: offer.entry }));
+        delete agentState.offerEdits[agent.id];
+    });
+}
+
+function dismissOffered(agent: AgentView, offer: InstructionOffer): Promise<void> {
+    return once(`instruction:${agent.id}`, async () => {
+        await call('dismiss_instruction', { id: agent.id, entry: offer.entry });
+        delete agentState.offerEdits[agent.id];
+    });
+}
+
+/** Save an instruction the user starts from their message at `entry`; `typed` is theirs from a try that failed. */
+async function keepFromMessage(agent: AgentView, entry: number, typed?: string): Promise<void> {
+    const value = typed ?? (await call<string>('suggest_instruction', { id: agent.id, entry }));
+    const result = await showDialog({
+        title: 'Save as a project instruction',
+        body: `<p class="dialog-text">Later tasks in ${escapeHtml(projectOf(agent)?.name ?? 'this project')} follow it.</p>`,
+        input: { value, placeholder: 'One sentence, like “Use pnpm, never npm.”' },
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Save', value: 'save', className: 'button-primary' },
+        ],
+    });
+    const text = result?.value?.trim();
+    if (!text) return;
+    let kept: KeptInstruction;
+    try {
+        kept = await call<KeptInstruction>('keep_instruction', { id: agent.id, text, offered: null });
+    } catch {
+        // The toast says why; what was typed isn't lost.
+        return keepFromMessage(agent, entry, text);
+    }
+    takeKept(kept);
+}
+
+function takeKept(kept: KeptInstruction): void {
+    takeSavedProject(kept.project);
+    toast(Corrections.keptNotice(kept));
+}
+
 function renderStatusLine(): void {
     const line = $('#status-line');
     const agent = selectedAgent();
@@ -3591,6 +3696,7 @@ async function createAgent(projectId: string, prompt: string): Promise<void> {
         effort,
         permissionMode,
         baseBranch,
+        ownWords: ownWordsIn(`new:${projectId}`, prompt),
         lead: agentState.leadChoice,
         after: Agents.afterChoiceShown(agentState.agents, projectId, agentState.afterChoice),
         stackedOn: Agents.stackChoiceShown(agentState.agents, projectId, agentState.stackChoice),
@@ -3681,17 +3787,24 @@ async function sendMessage(agent: AgentView, text: string): Promise<void> {
     // Taken now: what's attached while this one is on its way goes with the next message.
     const attached = agentState.attachments[agent.id] ?? [];
     if (!text.trim() && !attached.length) return;
+    const words = Corrections.follow(agentState.words[agent.id], text, false);
     agentState.drafts[agent.id] = '';
     agentState.attachments[agent.id] = [];
     showComposer(agent.id);
     try {
         const files = await Attachments.filesOf(attached);
-        await call('send_to_agent', { id: agent.id, text, images: Attachments.imagesOf(attached), files });
+        await call('send_to_agent', { id: agent.id, text, images: Attachments.imagesOf(attached), files, ownWords: Corrections.ownWords(words) });
     } catch {
         agentState.drafts[agent.id] = Agents.restoredDraft(text, agentState.drafts[agent.id] ?? '');
+        agentState.words[agent.id] = words;
         agentState.attachments[agent.id] = [...attached, ...(agentState.attachments[agent.id] ?? [])].filter(isAttached);
         showComposer(agent.id);
     }
+}
+
+/** The user's own words in the message `text` from the composer `key` (the drafts' keys). */
+function ownWordsIn(key: string, text: string): string {
+    return Corrections.ownWords(Corrections.follow(agentState.words[key], text, false));
 }
 
 /** Show agent `id`'s draft and what's attached in the composer, if it's the one open. */
@@ -4350,6 +4463,12 @@ function handleAction(action: string, agent: AgentView | null): void {
         case 'dev-stop':
             if (agent) void call('stop_agent_dev_server', { id: agent.id });
             break;
+        case 'dev-restart':
+            if (agent)
+                void call('stop_agent_dev_server', { id: agent.id })
+                    .then(() => previewAgent(agent))
+                    .catch(() => {});
+            break;
         case 'project-settings':
             editProjectSettings(agent?.project_id ?? newTaskProject()?.id).catch(() => {});
             break;
@@ -4398,6 +4517,9 @@ function handleAction(action: string, agent: AgentView | null): void {
             break;
         case 'send-comments':
             if (agent) sendDiffComments(agent).catch(() => {});
+            break;
+        case 'dismiss-instruction':
+            if (agent?.instruction_offer) dismissOffered(agent, agent.instruction_offer).catch(() => {});
             break;
         case 'raise-budget':
             if (agent) call('raise_budget', { id: agent.id, more: budgetStep(agent) }).catch(() => {});
@@ -4726,6 +4848,11 @@ function bindAgentEvents(): void {
         event.preventDefault();
         const form = event.target;
         if (!(form instanceof HTMLFormElement)) return;
+        if (form.id === 'instruction-form') {
+            const agent = selectedAgent();
+            if (agent?.instruction_offer) saveOffered(agent, agent.instruction_offer).catch(() => {});
+            return;
+        }
         const box = form.querySelector<HTMLTextAreaElement>('#new-agent-input, #agent-input');
         // What's in the box is what's sent: words still on their way aren't.
         if (box) cancelDictation();
@@ -4800,6 +4927,11 @@ function bindAgentEvents(): void {
             if (list) list.innerHTML = projectMenuListHtml(newTaskProject());
             return;
         }
+        if (event.target instanceof HTMLInputElement && event.target.id === 'instruction-text') {
+            const agent = selectedAgent();
+            if (agent?.instruction_offer) agentState.offerEdits[agent.id] = { entry: agent.instruction_offer.entry, text: event.target.value };
+            return;
+        }
         const target = event.target;
         // The file editor fills its panel, and keeps its own text.
         if (!(target instanceof HTMLTextAreaElement) || target.closest('.terminal-panel, .file-edit')) return;
@@ -4827,6 +4959,10 @@ function bindAgentEvents(): void {
         const form = target.id === 'new-agent-input' || target.id === 'agent-input' ? closest(event, 'form.composer') : null;
         const key = form ? composerKey(form) : undefined;
         if (key) {
+            // What the box held before this may have been put there, such as a recalled message or a template.
+            const before = Corrections.follow(agentState.words[key], key.startsWith('new:') ? (agentState.drafts[key] ?? '') : messageShown(key), false);
+            const typed = event instanceof InputEvent && Corrections.isTyping(event.inputType) && !target.dataset.pasting;
+            agentState.words[key] = Corrections.follow(before, target.value, typed);
             agentState.recall = null;
             agentState.drafts[key] = target.value;
             updateCommandMenu(target, commandsFor());
@@ -4879,6 +5015,7 @@ function bindAgentEvents(): void {
             case 'mail':
             case 'services':
             case 'webhooks':
+            case 'requests':
             case 'settings':
                 setView(action);
                 break;
@@ -4911,7 +5048,7 @@ function bindAgentEvents(): void {
                     focusSettingsSearch();
                     break;
                 }
-                // Mail and Webhooks have their own search on the same keys.
+                // Mail, Webhooks and Requests have their own search on the same keys.
                 if (state.view !== 'agents') return;
                 need<HTMLInputElement>('#task-search').select();
                 break;
@@ -5078,6 +5215,7 @@ async function listenToAgents(): Promise<void> {
             renderPickers();
         // What it says also depends on limits, holds and spending; it draws only when it reads differently.
         renderStatusLine();
+        renderInstructionOffer();
         if (previous?.budget_usd !== payload.budget_usd) renderSidePanel();
         if (
             !previous ||
@@ -5085,6 +5223,8 @@ async function listenToAgents(): Promise<void> {
             previous.running !== payload.running ||
             previous.base_commit !== payload.base_commit ||
             previous.dev_server !== payload.dev_server ||
+            previous.app_url !== payload.app_url ||
+            previous.app_needs_restart !== payload.app_needs_restart ||
             previous.pull_request !== payload.pull_request ||
             previous.pull_request_watch?.state !== payload.pull_request_watch?.state
         ) {
@@ -5435,6 +5575,11 @@ ContextMenu.register('.message-user[data-entry]', (block) => {
             label: 'Edit as New Message',
             hidden: !$<HTMLTextAreaElement>('#agent-input'),
             run: () => agent && editAsNew(agent, entry.text),
+        },
+        {
+            label: 'Save as Project Instruction…',
+            hidden: !Corrections.canKeep(agent, entry, agent && projectOf(agent)),
+            run: () => agent && keepFromMessage(agent, index).catch(() => {}),
         },
     ];
 });

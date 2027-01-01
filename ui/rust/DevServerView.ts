@@ -5,6 +5,10 @@
  */
 export type DevServerView = { running: boolean, url: string | null, 
 /**
+ * It runs with the address it had before: it has to start again to use `url`.
+ */
+needs_restart: boolean, 
+/**
  * What runs it; None when Vixen can't tell how to run this project.
  */
 command: string | null, logs: Array<string>, };

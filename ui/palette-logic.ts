@@ -16,7 +16,19 @@ import type { Shortcuts } from './shortcuts-logic.ts';
 export type Target =
     | {
           kind: 'action';
-          action: 'new-task' | 'continue-all' | 'add-project' | 'new-project' | 'mail' | 'webhooks' | 'services' | 'settings' | 'setup' | 'shortcuts' | 'usage-history';
+          action:
+              | 'new-task'
+              | 'continue-all'
+              | 'add-project'
+              | 'new-project'
+              | 'mail'
+              | 'webhooks'
+              | 'requests'
+              | 'services'
+              | 'settings'
+              | 'setup'
+              | 'shortcuts'
+              | 'usage-history';
       }
     | { kind: 'project'; id: string }
     | { kind: 'task'; id: string }
@@ -65,6 +77,14 @@ const actionsWith = (shortcuts: Shortcuts): Item[] => [
         hint: 'Mollie, Stripe and other webhooks to your apps',
         shortcut: shortcuts.webhooks,
         target: { kind: 'action', action: 'webhooks' },
+    },
+    {
+        key: 'requests',
+        group: 'Actions',
+        label: 'Open Requests',
+        hint: 'Queries, logs and dumps of your tasks’ apps',
+        shortcut: shortcuts.requests,
+        target: { kind: 'action', action: 'requests' },
     },
     { key: 'services', group: 'Actions', label: 'Open Services', hint: '', shortcut: shortcuts.services, target: { kind: 'action', action: 'services' } },
     { key: 'settings', group: 'Actions', label: 'Open Settings', hint: '', shortcut: shortcuts.settings, target: { kind: 'action', action: 'settings' } },

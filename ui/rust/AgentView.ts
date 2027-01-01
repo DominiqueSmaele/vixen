@@ -7,6 +7,7 @@ import type { Checkpoint } from "./Checkpoint.ts";
 import type { CodeMapSaved } from "./CodeMapSaved.ts";
 import type { Context } from "./Context.ts";
 import type { ForkedFrom } from "./ForkedFrom.ts";
+import type { InstructionOffer } from "./InstructionOffer.ts";
 import type { LimitWait } from "./LimitWait.ts";
 import type { MergeWhenReady } from "./MergeWhenReady.ts";
 import type { ModelChoice } from "./ModelChoice.ts";
@@ -27,6 +28,14 @@ summarizing: boolean,
  * Its app is running for a preview.
  */
 dev_server: boolean, 
+/**
+ * Where its app is reached; None without one of its own.
+ */
+app_url: string | null, 
+/**
+ * Its app runs with another address than `app_url`, until it's started again.
+ */
+app_needs_restart: boolean, 
 /**
  * Interrupted when Vixen closed, and continued with the others: it goes on once there's room.
  */
@@ -168,6 +177,11 @@ checkpoints: Array<Checkpoint>,
  * The replies the user gave a thumbs up or down. None in agents saved before Vixen had them.
  */
 ratings: Array<RatedReply>, 
+/**
+ * A correction of the user's that Vixen offers to keep as an instruction of the project.
+ * None in agents saved before there were such offers.
+ */
+instruction_offer: InstructionOffer | null, 
 /**
  * What Vixen tells the agent with the user's next message.
  */

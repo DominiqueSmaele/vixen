@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
-use super::environment::{AgentEnv, Created};
+use super::environment::{AgentEnv, Created, Progress, StartSnapshot};
 use super::setup::ProjectSettings;
 use super::stream::{Entry, Event};
 use super::{AgentManager, AgentStatus, DATABASE_TRIES, DISCARDING, Project, archive, branches, environment, existing_branch, fork, git, new_token, setup, starting_point};
@@ -14,6 +14,8 @@ use serde_json::json;
 
 /// How often what waits for setup scripts to be gone, or for a discard to end, looks again.
 const SETUP_POLL: Duration = Duration::from_millis(50);
+/// The setup step that fills a task's database from a snapshot, as the conversation knows it.
+const SNAPSHOT_STEP: &str = "setup-database";
 
 /// A task's setup scripts while they run, so discarding the task or quitting Vixen ends them.
 #[derive(Default)]
@@ -89,6 +91,7 @@ impl AgentManager {
             let agent = &saved.agent;
             (agent.worktree.clone(), agent.branch.clone(), agent.base_branch.clone(), agent.start_from.clone(), agent.existing_branch)
         })?;
+        self.check_languages(project)?;
         let repo = project.path.clone();
         let settings = project.settings.clone();
         let target = worktree.clone();
@@ -139,7 +142,7 @@ impl AgentManager {
         self.release(id).await;
         let (env, problems) = self.give_environment(id, &worktree, &project.settings).await;
         let mut made = env.clone();
-        let index = self.update(id, |saved| {
+        let saved = self.update(id, |saved| {
             // The agent reports resolved paths (/private/var, not /var); match them in summaries.
             if let Ok(resolved) = std::fs::canonicalize(&saved.agent.worktree) {
                 saved.agent.worktree = resolved;
@@ -148,28 +151,35 @@ impl AgentManager {
             if !on_its_branch || saved.agent.base_commit.is_empty() {
                 saved.agent.base_commit = commit;
             }
-            saved.agent.env = env.clone();
+            saved.agent.env = env;
+        });
+        // Discarded while its database was made: the discard couldn't see it yet.
+        if saved.is_err() {
+            return Err(self.undo_discarded_setup(&project.path, &worktree, own_branch.as_deref(), made.take_databases()).await);
+        }
+        // Before the setup scripts, which may build the address into the app.
+        self.settle_address(id);
+        let index = self.update(id, |saved| {
+            let env = &saved.agent.env;
             let copied = if copied.is_empty() { String::new() } else { format!(" Copied {} from the project.", copied.join(", ")) };
             let mut given = Vec::new();
             if let Some(url) = env.url() {
                 given.push(format!("the address {url} for its app"));
             }
             if let Some(database) = &env.database {
-                given.push(format!("its own database {}", database.name));
+                let from = env.filled_from.as_ref().map(|from| format!(", a copy of the snapshot of {from}")).unwrap_or_default();
+                given.push(format!("its own database {}{from}", database.name));
             }
             let given = if given.is_empty() { String::new() } else { format!(" It gets {}.", given.join(" and ")) };
             saved.transcript.push(Entry::Notice { text: format!("Working on branch {} in its own worktree.{copied}{given}", saved.agent.branch), is_error: false })
-        });
-        // Discarded while its database was made: the discard couldn't see it yet.
-        let Ok(index) = index else {
-            return Err(self.undo_discarded_setup(&project.path, &worktree, own_branch.as_deref(), made.take_databases()).await);
-        };
+        })?;
         self.emit_entry(id, index);
         for problem in problems {
             let index = self.update(id, |saved| saved.transcript.push(Entry::Notice { text: problem, is_error: true }))?;
             self.emit_entry(id, index);
         }
 
+        self.tell_of_missing_languages(id, project, &worktree);
         self.run_setup_scripts(id, &worktree, project).await?;
         // An agent that was only looking is set up in the middle of its turn, and keeps its status.
         self.update(id, |saved| {
@@ -205,7 +215,7 @@ impl AgentManager {
         let slug = self.with_agent(id, |saved| branches::own_name(&saved.agent)).unwrap_or_default();
         // Chosen and held on the agent under one lock, before anything waits: agents set up at
         // the same time would otherwise all find the same port and Redis database free.
-        let (port, redis_db) = {
+        let (port, redis_db, name) = {
             let mut agents = self.agents.lock().unwrap();
             let others = || agents.iter().filter(|(other, _)| other.as_str() != id).map(|(_, saved)| &saved.agent.env);
             let taken: Vec<u16> = others().filter_map(|env| env.port).collect();
@@ -213,13 +223,16 @@ impl AgentManager {
             let port = environment::free_port(&taken);
             // Redis has databases 0 to 15; 0 stays the main checkout's.
             let redis_db = (1..=15).find(|number| !redis_taken.contains(number));
+            // The name of its HTTPS address is kept when its environment is made again.
+            let mut name = None;
             if let Some(saved) = agents.get_mut(id) {
                 saved.agent.env.port = port;
                 saved.agent.env.redis_db = redis_db;
+                name.clone_from(&saved.agent.env.name);
             }
-            (port, redis_db)
+            (port, redis_db, name)
         };
-        let mut env = AgentEnv { port, ..AgentEnv::default() };
+        let mut env = AgentEnv { port, name, ..AgentEnv::default() };
         let mut problems = Vec::new();
         let env_file = worktree.join(".env");
         let Ok(text) = std::fs::read_to_string(&env_file) else { return (env, problems) };
@@ -239,9 +252,24 @@ impl AgentManager {
         // The plan that names the database it got, so every key in the `.env` agrees with it.
         let mut plan = plan_with(1);
         let mut database_try = 1;
+        let mut start = settings.start_snapshot.as_ref().filter(|_| plan.database.is_some());
+        let progress = start.map(|start| self.begin_snapshot_step(id, start));
+        let mut unfilled = None;
         while let Some(database) = plan.database.take() {
-            let error = match self.host.create_database(&database).await {
+            let created = match (start, &progress) {
+                (Some(from), Some(progress)) => match self.host.create_filled_database(&database, from, progress.clone()).await {
+                    Err(error) => {
+                        // Nothing of the copy is left: the task gets an empty one, and is told.
+                        (start, unfilled) = (None, Some(error));
+                        self.host.create_database(&database).await
+                    }
+                    created => created,
+                },
+                _ => self.host.create_database(&database).await,
+            };
+            let error = match created {
                 Ok(Created::Made) => {
+                    env.filled_from = start.map(|start| start.database.clone());
                     env.database = Some(database);
                     break;
                 }
@@ -254,7 +282,21 @@ impl AgentManager {
                 Err(error) => error,
             };
             plan.changes.retain(|(_, value)| !value.contains(&database.name));
+            // What kept the snapshot from being copied says more: it came first.
+            let error = unfilled.take().unwrap_or(error);
             problems.push(format!("Couldn't give this agent its own database, so it shares the project's: {error}"));
+        }
+        if let Some(progress) = progress {
+            progress("");
+            let output = match (&env.filled_from, &unfilled) {
+                (Some(_), _) => "The database is a copy of the snapshot.".to_string(),
+                (None, Some(error)) => error.clone(),
+                (None, None) => "The snapshot wasn't copied.".to_string(),
+            };
+            self.handle_event(id, Event::ToolResult { tool_use_id: SNAPSHOT_STEP.into(), output, is_error: env.filled_from.is_none() });
+        }
+        if let Some(error) = unfilled {
+            problems.push(format!("Couldn't copy the snapshot, so this task's database starts empty. {error}"));
         }
         if env.port.is_none() {
             // Without a port of its own the app keeps its usual address.
@@ -289,6 +331,29 @@ impl AgentManager {
             }
         }
         (env, problems)
+    }
+
+    /// Show the setup step that fills the task's database from `start`; what comes back says
+    /// in that step how far it is.
+    fn begin_snapshot_step(&self, id: &str, start: &StartSnapshot) -> Progress {
+        let name = format!("Database from the snapshot of {}", start.database);
+        self.handle_event(id, Event::ToolUse { id: SNAPSHOT_STEP.into(), name: "Setup".into(), input: json!({ "name": name }) });
+        let (manager, id) = (self.this.clone(), id.to_string());
+        Arc::new(move |far: &str| {
+            let Some(manager) = manager.upgrade() else { return };
+            // Not saved: it's out of date a second later, and the step's end is saved.
+            let shown = manager.change(&id, false, |saved| {
+                let entries = &mut saved.transcript.entries;
+                let index = entries.iter().rposition(|entry| matches!(entry, Entry::Tool { id, output: None, .. } if id == SNAPSHOT_STEP))?;
+                if let Entry::Tool { summary, .. } = &mut entries[index] {
+                    *summary = if far.is_empty() { name.clone() } else { format!("{name} · {far}") };
+                }
+                Some(index)
+            });
+            if let Ok(Some(index)) = shown {
+                manager.emit_entry(&id, index);
+            }
+        })
     }
 
     /// Give the agent's tests a database of their own when `.env.testing` names one: agents that
