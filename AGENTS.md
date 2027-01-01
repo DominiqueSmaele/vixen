@@ -60,7 +60,7 @@ VIXEN_DATA_DIR=$(mktemp -d) VIXEN_HUB_PORT=26999 ./target/debug/vixen
 | `src-tauri/src/hub/` | MCP/HTTP server on 127.0.0.1 that gives agents Vixen's tools |
 | `src-tauri/src/code_map/` | The code map agents look things up in (`code_*` tools in `hub/code.rs`): tree-sitter grammars and queries per language, saved per project; `lookup.rs` answers by name, `links.rs` finds uses, tests and calls, `search.rs` answers questions (measure a change to it with `cargo test search_quality -- --ignored --nocapture`), `printed.rs` tells which lines a shell command prints |
 | `src-tauri/src/dictation.rs` | Dictating in the message box: when the microphone is on; `dictation/apple.rs` is macOS's speech recognition |
-| `src-tauri/src/schedules.rs`, `triggers.rs` | Tasks that start on their own: at a time, or when something happens (`agents/events.rs` looks on GitHub, Linear and Sentry) |
+| `src-tauri/src/schedules.rs`, `triggers.rs` | Tasks that start on their own: at a time, or when something happens (`agents/events.rs` looks on GitHub, Linear and Sentry, `agents/failed_webhooks.rs` at caught webhooks) |
 | `src-tauri/src/mail.rs`, `smtp.rs` | Mail catcher |
 | `src-tauri/src/services.rs` | Homebrew services |
 | `src-tauri/src/languages/` | Languages: the versions on this Mac (`found.rs`), what a project asks for (`asked.rs`), Homebrew (`homebrew.rs`), PHP's settings and extensions (`php.rs`), and staying first in shells (`shell.rs`). Everything that runs for a project gets its environment from `AgentManager::language_env` |

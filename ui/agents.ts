@@ -68,6 +68,7 @@ import * as Settings from './settings-logic.ts';
 import { focusSettingsSearch } from './settings-search.ts';
 import { sendHint, sendsMessage } from './sending.ts';
 import * as ProjectDefaults from './project-defaults-logic.ts';
+import * as StartSnapshot from './start-snapshot-logic.ts';
 import { chosenApps, openSettingsSection, takeTemplates } from './settings.ts';
 import { limitLine } from './spending-limit-logic.ts';
 import { doneStopping, isStopping, stopAgent } from './stopping.ts';
@@ -967,8 +968,10 @@ function statusLineHtml(agent: AgentView): string {
     if (ownLimit && cancel && !elsewhere && !isBusy(agent)) return ownLimitHtml(agent, cancel);
     if (isStopping(agent.id) && isBusy(agent)) return '<div class="status-line"><span class="spinner"></span> Stopping…</div>';
     switch (agent.status) {
-        case 'preparing':
-            return '<div class="status-line"><span class="spinner"></span> Setting up the worktree…</div>';
+        case 'preparing': {
+            const step = Agents.runningSetup(agentState.transcripts[agent.id] ?? []);
+            return `<div class="status-line"><span class="spinner"></span> ${escapeHtml(step ?? 'Setting up the worktree')}…</div>`;
+        }
         case 'queued': {
             const first = agent.after ? agentState.agents.find((candidate) => candidate.id === agent.after) : null;
             const archivedFirst = agent.after ? agentState.archived.find((candidate) => candidate.id === agent.after) : null;
@@ -1338,6 +1341,7 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
         repo_script: repoScript,
         repo_teardown: repoTeardown,
         suggested_check: suggestedCheck,
+        start_snapshots: startSnapshots,
     } = await call<ProjectSettingsView>('project_settings', { projectId });
     const settings = retry ?? known;
     const offer = Agents.checkOffer(settings.check_command ?? '', suggestedCheck);
@@ -1451,6 +1455,15 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
                     <span class="field-text"><span class="field-label">Own database for each agent</span><span class="field-help">Created on local MySQL or PostgreSQL, dropped when the task ends.</span></span>
                     <input type="checkbox" role="switch" id="ps-db" ${settings.own_database ? 'checked' : ''}>
                 </label>
+                <div class="field-inline" id="ps-snapshot-row" ${settings.own_database ? '' : 'hidden'}>
+                    <span class="field-text"><span class="field-label">New tasks start with this snapshot</span><span class="field-help">${StartSnapshot.helpText(startSnapshots)}</span></span>
+                    ${selectMenuHtml({
+                        id: 'ps-snapshot',
+                        name: 'New tasks start with this snapshot',
+                        value: StartSnapshot.menuValue(settings.start_snapshot),
+                        options: StartSnapshot.menuOptions(startSnapshots, settings.start_snapshot, relativeTime),
+                    })}
+                </div>
                 </section>
                 <section class="form-stack" id="ps-section-languages" hidden>
                 <span class="field-help">For all that runs in this project, its tasks included.</span>
@@ -1521,6 +1534,10 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
         prefix.hidden = prefixFrom.value === ProjectDefaults.FOLLOW;
         if (!prefix.hidden) prefix.focus();
     };
+    const ownDatabase = need<HTMLInputElement>('#ps-db');
+    ownDatabase.onchange = () => {
+        need('#ps-snapshot-row').hidden = !ownDatabase.checked;
+    };
     const use = $<HTMLButtonElement>('#ps-check-use');
     if (use && offer)
         use.onclick = () => {
@@ -1546,6 +1563,7 @@ async function editProjectSettings(projectId: string | undefined, retry?: Projec
         dev_command: $<HTMLInputElement>('#ps-dev')?.value.trim() ?? '',
         auto_start_dev_server: Agents.autoStartSetting($<HTMLInputElement>('#ps-auto-start')?.value ?? ''),
         own_database: $<HTMLInputElement>('#ps-db')?.checked ?? false,
+        start_snapshot: StartSnapshot.pickOf(need<HTMLInputElement>('#ps-snapshot').value),
         clone_build_output: $<HTMLInputElement>('#ps-build')?.checked ?? true,
         rules: { allow: list('#ps-allow'), deny: list('#ps-deny') },
         check_command: $<HTMLTextAreaElement>('#ps-check')?.value.trim() ?? '',

@@ -40,7 +40,7 @@ pub(super) fn check_name(name: &str) -> Result<(), String> {
 }
 
 /// `error` as a sentence that ends with a full stop, to say more after it.
-fn sentence(error: &str) -> String {
+pub(super) fn sentence(error: &str) -> String {
     let error = error.trim_end();
     if error.ends_with('.') { error.to_string() } else { format!("{error}.") }
 }
@@ -93,8 +93,17 @@ fn snapshot_folder(root: &Path, name: &str) -> PathBuf {
     if there.contains(&apart) || (!there.iter().any(|folder| folder == name) && taken()) { root.join(apart) } else { root.join(name) }
 }
 
+/// The databases with snapshots in `root`, also those that are gone, each with its snapshots.
+pub(super) fn snapshotted(root: &Path) -> Vec<(String, Vec<Snapshot>)> {
+    let databases = std::fs::read_dir(root).into_iter().flatten().flatten().map(|entry| {
+        let folder = entry.file_name().to_string_lossy().into_owned();
+        (folder.split(CAPITALS).next().unwrap_or(&folder).to_string(), read_snapshots(&entry.path()))
+    });
+    databases.filter(|(_, snapshots)| !snapshots.is_empty()).collect()
+}
+
 /// Whether loading a PostgreSQL snapshot failed on a role that isn't there any more.
-fn names_missing_role(error: &str) -> bool {
+pub(super) fn names_missing_role(error: &str) -> bool {
     error.contains("role \"") && error.contains("does not exist")
 }
 
@@ -131,15 +140,13 @@ impl ServiceManager {
             command
         };
 
-        let listed = parse_list(&self.run_captured(&mut command, None).await?);
+        let mut listed = parse_list(&self.run_captured(&mut command, None).await?);
+        listed.retain(|(name, _)| !self.is_template_in_the_making(&instance, name));
         let root = self.snapshot_root(&instance);
         let mut views: Vec<DatabaseView> =
             listed.into_iter().map(|(name, size)| DatabaseView { snapshots: read_snapshots(&snapshot_folder(&root, &name)), name, size: Some(size) }).collect();
-        for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-            let folder = entry.file_name().to_string_lossy().into_owned();
-            let name = folder.split(CAPITALS).next().unwrap_or(&folder).to_string();
-            let snapshots = read_snapshots(&entry.path());
-            if !snapshots.is_empty() && !views.iter().any(|view| view.name == name) {
+        for (name, snapshots) in snapshotted(&root) {
+            if !views.iter().any(|view| view.name == name) {
                 views.push(DatabaseView { name, size: None, snapshots });
             }
         }
@@ -202,7 +209,7 @@ impl ServiceManager {
 
     /// Give the PostgreSQL database `to` what a dump leaves out of `from`: its owner, who may use
     /// it, and the settings made on it with ALTER DATABASE, such as its search path.
-    async fn copy_settings(&self, instance: &Instance, from: &str, to: &str) -> Result<(), String> {
+    pub(super) async fn copy_settings(&self, instance: &Instance, from: &str, to: &str) -> Result<(), String> {
         let port = self.service_config(instance).port.to_string();
         let mut command = Command::new(self.binary_path(instance, "psql"));
         command.args(["-h", "127.0.0.1", "-p", &port, "-U", "root", "-d", from, "-v", "ON_ERROR_STOP=1", "-q", "-c"]);
@@ -278,7 +285,7 @@ impl ServiceManager {
 
     /// Load the snapshot `file` into the empty database `name`; PostgreSQL's leaves out what
     /// `without` names.
-    async fn load_snapshot(&self, instance: &Instance, name: &str, file: &Path, without: &[&str]) -> Result<(), String> {
+    pub(super) async fn load_snapshot(&self, instance: &Instance, name: &str, file: &Path, without: &[&str]) -> Result<(), String> {
         let port = self.service_config(instance).port.to_string();
         let mut command = if instance.kind() == "mysql" {
             let mut command = self.mysql_command(instance, "mysql");
@@ -301,6 +308,7 @@ impl ServiceManager {
         std::fs::remove_file(&file).map_err(|error| format!("Vixen couldn't delete the snapshot: {error}"))?;
         // A gone database's folder goes with its last snapshot.
         let _ = std::fs::remove_dir(file.parent().unwrap_or(&file));
+        self.clean_templates_soon(&instance);
         Ok(())
     }
 
@@ -334,7 +342,7 @@ impl ServiceManager {
     }
 
     /// The snapshot's file, refusing names that would reach outside its folder.
-    fn snapshot_file(&self, instance: &Instance, name: &str, snapshot: &str) -> Result<PathBuf, String> {
+    pub(super) fn snapshot_file(&self, instance: &Instance, name: &str, snapshot: &str) -> Result<PathBuf, String> {
         let file = snapshot_folder(&self.snapshot_root(instance), name).join(snapshot);
         let plain = !snapshot.is_empty() && snapshot.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') && !snapshot.starts_with('.');
         if plain && file.is_file() { Ok(file) } else { Err("That snapshot isn't there anymore.".into()) }
@@ -347,6 +355,11 @@ impl ServiceManager {
             None => Stdio::null(),
         };
         let output = command.env("PATH", self.path_env()).stdin(stdin).output().await.map_err(|error| format!("Vixen couldn't run the database tool: {error}"))?;
+        Self::captured(&output)
+    }
+
+    /// What a database tool that ended printed; what it printed as an error becomes the error.
+    pub(super) fn captured(output: &std::process::Output) -> Result<String, String> {
         if output.status.success() {
             return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }

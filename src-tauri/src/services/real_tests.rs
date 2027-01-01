@@ -3,6 +3,7 @@
 //! they're missing and take minutes, so they're ignored unless asked for: `npm run test:services`.
 
 use super::{Created, ServiceEvents, ServiceManager, ServiceView, Status};
+use crate::agents::environment::{Progress, StartSnapshot};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -643,4 +644,209 @@ async fn s3_keeps_a_file(manager: &Arc<ServiceManager>) {
         assert!(curl("wrong", &[&file]).await.ends_with("403"), "only its own key works");
         assert_eq!(reqwest::get(&file).await.unwrap().status(), reqwest::StatusCode::FORBIDDEN, "and no key at all doesn't");
     }
+}
+
+/// Start the service `id` with the database `shop` made by `script`, and take a snapshot of it.
+async fn shop_to_copy(id: &str, name: &str, script: &str) -> (Arc<ServiceManager>, PathBuf, StartSnapshot) {
+    let (manager, dir) = manager(name);
+    if id.contains('@') {
+        manager.add_version(id).unwrap();
+    }
+    running(&manager, id).await;
+    manager.create_database(id, "shop").await.unwrap();
+    let file = dir.join("shop.sql");
+    std::fs::write(&file, script).unwrap();
+    let instance = manager.instance(id).unwrap();
+    let mut client = if instance.kind() == "mysql" {
+        let mut client = manager.mysql_command(&instance, "mysql");
+        client.args(["--default-character-set=utf8mb4", "shop"]);
+        client
+    } else {
+        let mut client = tokio::process::Command::new(manager.binary_path(&instance, "psql"));
+        client.args(["-h", "127.0.0.1", "-p", &port(&manager, id).to_string(), "-U", "root", "-d", "shop", "-v", "ON_ERROR_STOP=1", "-q"]);
+        client
+    };
+    manager.run_captured(&mut client, Some(&file)).await.unwrap();
+    let snapshot = manager.take_snapshot(id, "shop").await.unwrap();
+    let start = StartSnapshot { service: id.into(), database: "shop".into(), snapshot: snapshot.id };
+    manager.keep_templates(vec![start.clone()]);
+    (manager, dir, start)
+}
+
+/// Copy `start` for two tasks at once; gives back how far each was said to be.
+async fn copied_twice(manager: &Arc<ServiceManager>, start: &StartSnapshot) -> Vec<String> {
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let heard = said.clone();
+    let progress: Progress = Arc::new(move |far| heard.lock().unwrap().push(far.to_string()));
+    let port = port(manager, &start.service);
+    let (one, other) =
+        tokio::join!(manager.create_filled_agent_database(port, "shop_one", start, &progress), manager.create_filled_agent_database(port, "shop_other", start, &progress));
+    assert_eq!((one, other), (Ok(Created::Made), Ok(Created::Made)), "{:?}", manager.logs(&start.service));
+    said.lock().unwrap().clone()
+}
+
+async fn names(manager: &ServiceManager, id: &str) -> Vec<String> {
+    manager.databases(id).await.unwrap().into_iter().map(|database| database.name).collect()
+}
+
+async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done().await {
+        assert!(Instant::now() < deadline, "waited too long for {what}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "installs PostgreSQL with Homebrew and runs it; npm run test:services"]
+async fn real_services_postgres_tasks_start_with_a_copy_of_a_snapshot() {
+    let (manager, dir, start) = shop_to_copy(
+        "postgres",
+        "pg-copy",
+        "CREATE ROLE shop LOGIN; ALTER DATABASE shop OWNER TO shop; ALTER DATABASE shop SET app.tenant = 'a b'; SET ROLE shop; \
+         CREATE TABLE orders (id SERIAL PRIMARY KEY, total INT CHECK (total > 0)); INSERT INTO orders (total) SELECT 1 + i % 99 FROM generate_series(1, 50000) i; CREATE INDEX by_total ON orders (total);",
+    )
+    .await;
+    sql(&manager, "postgres", "shop", "DELETE FROM orders WHERE id > 10").await;
+
+    let said = copied_twice(&manager, &start).await;
+    assert!(said.iter().any(|far| far.starts_with("loading it once")) && said.iter().filter(|far| *far == "copying it").count() == 2, "{said:?}");
+
+    let marked = "SELECT COUNT(*) FROM pg_database WHERE datistemplate AND NOT datallowconn AND datname LIKE 'vixen%'";
+    assert_eq!(sql(&manager, "postgres", "postgres", marked).await, "1", "both copied one template");
+    for name in ["shop_one", "shop_other"] {
+        assert_eq!(sql(&manager, "postgres", name, "SELECT COUNT(*) || current_setting('app.tenant') FROM orders").await, "50000a b");
+        // A migration newer than the snapshot, as the role the app signs in as.
+        sql(&manager, "postgres", name, "SET ROLE shop; ALTER TABLE orders ADD COLUMN note TEXT; CREATE TABLE later (id INT); INSERT INTO orders (total) VALUES (5)").await;
+        assert_eq!(sql(&manager, "postgres", name, "SELECT MAX(id) FROM orders").await, "50001", "ids carry on");
+    }
+    assert_eq!(sql(&manager, "postgres", "shop", "SELECT COUNT(*) FROM orders").await, "10", "the user's own is as it was");
+    assert_eq!(names(&manager, "postgres").await, ["shop", "shop_one", "shop_other"], "the template isn't listed");
+
+    manager.drop_agent_database(port(&manager, "postgres"), "shop_one").await.unwrap();
+    manager.keep_templates(Vec::new());
+    until("the template to go", async || sql(&manager, "postgres", "postgres", marked).await == "0").await;
+    assert_eq!(names(&manager, "postgres").await, ["shop", "shop_other"]);
+
+    stopped(&manager, "postgres").await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Tables of every kind that MySQL keeps in its own way, an event that empties one each second,
+/// and a trigger that mustn't run as the rows are copied.
+const EVERY_KIND: &str = "
+ALTER DATABASE shop CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE TABLE customers (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(50));
+INSERT INTO customers (name) VALUES ('Zoë'), ('Ann'), ('Bo');
+CREATE TABLE Orders (id INT PRIMARY KEY AUTO_INCREMENT, customer_id INT, j JSON, v INT GENERATED ALWAYS AS (j->>'$.a') VIRTUAL, b VARBINARY(10), g POINT NOT NULL SRID 0,
+  KEY (v), SPATIAL KEY (g), FOREIGN KEY (customer_id) REFERENCES customers (id));
+INSERT INTO Orders (customer_id, j, b, g) VALUES (1, '{\"a\":5}', x'000AFF', POINT(1, 2));
+CREATE TABLE parts (id INT, y INT, PRIMARY KEY (id, y)) PARTITION BY RANGE (y) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN MAXVALUE);
+INSERT INTO parts VALUES (1, 1), (2, 20);
+CREATE TABLE posts (id INT PRIMARY KEY AUTO_INCREMENT, body TEXT, FULLTEXT KEY (body));
+INSERT INTO posts (body) VALUES ('hello world'), ('line\\nbreak');
+CREATE TABLE log (id INT PRIMARY KEY AUTO_INCREMENT, what TEXT);
+CREATE TABLE old (id INT PRIMARY KEY) ENGINE = MyISAM;
+INSERT INTO old VALUES (3);
+CREATE TABLE `odd-näme t` (id INT PRIMARY KEY);
+INSERT INTO `odd-näme t` VALUES (7);
+CREATE TABLE fleeting (x INT);
+INSERT INTO fleeting VALUES (1), (1);
+CREATE VIEW fives AS SELECT id FROM Orders WHERE v = 5;
+DELIMITER ;;
+CREATE TRIGGER after_post AFTER INSERT ON posts FOR EACH ROW INSERT INTO log (what) VALUES (NEW.body);;
+CREATE PROCEDURE hello()
+BEGIN
+  SELECT 'hi';
+END;;
+CREATE EVENT wipe ON SCHEDULE EVERY 1 SECOND DO DELETE FROM fleeting;;
+DELIMITER ;
+";
+
+async fn mysql_tasks_start_with_a_copy(id: &str, name: &str) {
+    let (manager, dir, start) = shop_to_copy(id, name, EVERY_KIND).await;
+    let file = manager.snapshot_root(&manager.instance(id).unwrap()).join("shop").join(&start.snapshot);
+    let snapshot = std::fs::read(&file).unwrap();
+
+    let said = copied_twice(&manager, &start).await;
+    assert_eq!(said.iter().filter(|far| *far == "keeping it for the next tasks").count(), 1, "loaded once: {said:?}");
+    let log = manager.logs(id).unwrap().join("\n");
+    assert!(!log.contains("row by row"), "the files were kept: {log}");
+
+    for name in ["shop_one", "shop_other"] {
+        let counts = "SELECT (SELECT COUNT(*) FROM customers), (SELECT COUNT(*) FROM Orders), (SELECT COUNT(*) FROM parts), (SELECT COUNT(*) FROM posts), (SELECT COUNT(*) FROM log), (SELECT COUNT(*) FROM fives)";
+        assert_eq!(sql(&manager, id, name, counts).await, "3\t1\t2\t2\t0\t1", "{name}: the trigger didn't run for the copied rows");
+        assert_eq!(
+            sql(
+                &manager,
+                id,
+                name,
+                "SELECT HEX(name) FROM customers WHERE id = 1; SELECT v, HEX(b), ST_X(g) FROM Orders; SELECT COUNT(*) FROM posts WHERE MATCH (body) AGAINST ('hello')"
+            )
+            .await,
+            "5A6FC3AB\n5\t000AFF\t1\n1"
+        );
+        assert_eq!(
+            sql(&manager, id, name, "SELECT id FROM `odd-n\u{e4}me t`; SELECT id FROM old; CALL hello(); SELECT @@collation_database").await,
+            "7\n3\nhi\nutf8mb4_unicode_ci"
+        );
+        assert!(sql(&manager, id, name, "CHECK TABLE customers, Orders, parts, posts").await.lines().all(|line| line.ends_with("OK")));
+        assert_eq!(
+            sql(&manager, id, name, "INSERT INTO posts (body) VALUES ('new'); SELECT COUNT(*) FROM log; INSERT INTO customers (name) VALUES ('Cy'); SELECT MAX(id) FROM customers")
+                .await,
+            "1\n4"
+        );
+        let instance = manager.instance(id).unwrap();
+        let orphan = manager
+            .run_captured(manager.mysql_command(&instance, "mysql").args(["-e", "INSERT INTO Orders (customer_id, g) VALUES (99, POINT(1, 1))", name]), None)
+            .await
+            .unwrap_err();
+        assert!(orphan.contains("foreign key constraint fails"), "{orphan}");
+        // The event is there, and a migration newer than the snapshot runs.
+        until("the event to run", async || sql(&manager, id, name, "SELECT COUNT(*) FROM fleeting").await == "0").await;
+        sql(&manager, id, name, "ALTER TABLE customers ADD COLUMN note TEXT, ADD KEY (name)").await;
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), snapshot, "the snapshot is as it was");
+    assert_eq!(names(&manager, id).await, ["shop", "shop_one", "shop_other"]);
+
+    // A copy that fails at its very end leaves nothing that looks ready, and the next task gets a new template.
+    let folder = std::fs::read_dir(manager.template_root(&manager.instance(id).unwrap())).unwrap().next().unwrap().unwrap().path();
+    std::fs::write(folder.join("rest.sql"), "no SQL;").unwrap();
+    let quiet: Progress = Arc::new(|_| {});
+    let error = manager.create_filled_agent_database(port(&manager, id), "shop_third", &start, &quiet).await.unwrap_err();
+    assert!(error.contains("Take a new snapshot in Services"), "{error}");
+    assert_eq!(names(&manager, id).await, ["shop", "shop_one", "shop_other"]);
+    assert_eq!(manager.create_filled_agent_database(port(&manager, id), "shop_third", &start, &quiet).await, Ok(Created::Made));
+    assert_eq!(sql(&manager, id, "shop_third", "SELECT COUNT(*) FROM customers").await, "3");
+    // Nor is a file cut short, by a power cut say, ever imported: a server may crash on one.
+    std::fs::write(folder.join("tables/customers.ibd"), "cut short").unwrap();
+    assert_eq!(manager.create_filled_agent_database(port(&manager, id), "shop_fourth", &start, &quiet).await, Ok(Created::Made));
+    manager.drop_agent_database(port(&manager, id), "shop_fourth").await.unwrap();
+
+    // What a Vixen that crashed left half-filled goes when the server starts; a copy of it by another name doesn't.
+    for (name, comment) in [("shop_half", "shop_half"), ("shop_mine", "shop_half")] {
+        sql(&manager, id, "shop", &format!("CREATE DATABASE {name}; CREATE TABLE {name}.vixen_unfinished (id INT) COMMENT = '{comment}'")).await;
+    }
+    stopped(&manager, id).await;
+    manager.ensure_running(id).await.unwrap();
+    until("the half-filled one to go", async || !names(&manager, id).await.contains(&"shop_half".to_string())).await;
+    manager.drop_agent_database(port(&manager, id), "shop_one").await.unwrap();
+    manager.delete_snapshot(id, "shop", &start.snapshot).unwrap();
+    until("the template to go", async || !folder.exists()).await;
+    assert_eq!(names(&manager, id).await, ["shop", "shop_mine", "shop_other", "shop_third"]);
+
+    stopped(&manager, id).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "installs MySQL with Homebrew and runs it; npm run test:services"]
+async fn real_services_mysql_tasks_start_with_a_copy_of_a_snapshot() {
+    mysql_tasks_start_with_a_copy("mysql", "my-copy").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "installs an older MySQL with Homebrew and runs it; npm run test:services"]
+async fn real_services_an_older_mysqls_tasks_start_with_a_copy_of_a_snapshot() {
+    mysql_tasks_start_with_a_copy("mysql@8.4", "my84-copy").await;
 }

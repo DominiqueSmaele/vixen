@@ -34,6 +34,7 @@ import type { ScheduleView } from '../rust/ScheduleView.ts';
 import type { TriggerInput } from '../rust/TriggerInput.ts';
 import type { TriggerView } from '../rust/TriggerView.ts';
 import type { ServiceView } from '../rust/ServiceView.ts';
+import type { StartSnapshots } from '../rust/StartSnapshots.ts';
 import type { SettingsView } from '../rust/SettingsView.ts';
 import type { CodingToolView } from '../rust/CodingToolView.ts';
 import type { SetupView } from '../rust/SetupView.ts';
@@ -68,6 +69,8 @@ export type Scenario = {
     /** Why Vixen keeps old archived tasks when it cleans up by itself, by id. */
     keeps?: Record<string, string>;
     transcripts?: Record<string, Entry[]>;
+    /** What a project's tasks can start with; without it the project has no local database. */
+    startSnapshots?: StartSnapshots;
     /** The files marked as viewed before Vixen opened: by task, their fingerprints by path. */
     viewed?: Record<string, Record<string, string>>;
     usage?: Usage | null;
@@ -133,6 +136,8 @@ export type Scenario = {
     noBrowser?: boolean;
     /** Vixen began recording spending this many days ago, with none of it by task; from before any range by default. */
     recordedDays?: number;
+    /** The usage history has as many tasks as Vixen lists, and several projects. */
+    busyHistory?: boolean;
 };
 
 const now = Math.floor(Date.now() / 1000);
@@ -1364,16 +1369,20 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
                 since: all[0]?.day ?? '',
                 days,
                 total_usd: total,
-                projects: [{ id: 'shop', cost_usd: total }],
+                projects: scenario.busyHistory
+                    ? ['shop', 'blog', 'docs', 'api'].map((id, index) => ({ id, cost_usd: total / 2 ** (index + 1) }))
+                    : [{ id: 'shop', cost_usd: total }],
                 providers: [{ id: 'claude_code', cost_usd: total }],
                 models: [
                     { id: 'claude_code/claude-opus-5-5', cost_usd: total - 1 },
                     { id: 'claude_code/', cost_usd: 1 },
                 ],
-                tasks: [
-                    { id: 'ready', title: 'Add a confirmation page', project_id: 'shop', cost_usd: 3, outcome: 'merged' },
-                    { id: 'gone', title: 'Try a new font', project_id: 'shop', cost_usd: 1, outcome: 'discarded' },
-                ],
+                tasks: scenario.busyHistory
+                    ? Array.from({ length: 10 }, (_, index) => ({ id: `task-${index}`, title: `Task ${index + 1}`, project_id: 'shop', cost_usd: 20 - index, outcome: 'merged' }))
+                    : [
+                          { id: 'ready', title: 'Add a confirmation page', project_id: 'shop', cost_usd: 3, outcome: 'merged' },
+                          { id: 'gone', title: 'Try a new font', project_id: 'shop', cost_usd: 1, outcome: 'discarded' },
+                      ],
                 before_tasks_usd: 0,
                 merged: 3,
                 discarded: 1,
@@ -1743,7 +1752,13 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
         }
         case 'project_settings': {
             const project = state.projects.find((candidate) => candidate.id === args.projectId);
-            return { settings: project?.settings, repo_script: false, repo_teardown: false, suggested_check: 'npm test -- --run --maxWorkers=$VIXEN_TEST_PROCESSES' };
+            return {
+                settings: project?.settings,
+                repo_script: false,
+                repo_teardown: false,
+                suggested_check: 'npm test -- --run --maxWorkers=$VIXEN_TEST_PROCESSES',
+                start_snapshots: scenario.startSnapshots ?? null,
+            };
         }
         case 'rename_project': {
             const project = state.projects.find((candidate) => candidate.id === args.id);
