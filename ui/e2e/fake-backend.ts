@@ -24,6 +24,7 @@ import type { PhpSettings } from '../rust/PhpSettings.ts';
 import type { PhpView } from '../rust/PhpView.ts';
 import type { ProjectLanguage } from '../rust/ProjectLanguage.ts';
 import type { Kind } from '../rust/Kind.ts';
+import type { LocalHttpsStatus } from '../rust/LocalHttpsStatus.ts';
 import type { MailDetail } from '../rust/MailDetail.ts';
 import type { MailSummary } from '../rust/MailSummary.ts';
 import type { Preferences } from '../rust/Preferences.ts';
@@ -161,6 +162,7 @@ const ready = agent({
         mail_user: 'agent-add-a-confirmation-page',
         changed: [['APP_URL', 'http://127.0.0.1:8101']],
     },
+    app_url: 'http://127.0.0.1:8101',
     changed_files: ['server.js', 'views/confirm.html'],
 });
 
@@ -362,6 +364,35 @@ const recorded: RequestDetail[] = [
         slow: [],
     },
 ];
+
+/** HTTPS addresses for tasks' apps, off until a test switches them on. */
+let localHttps: LocalHttpsStatus = {
+    on: false,
+    port: 8443,
+    state: 'off',
+    problem: null,
+    trusted: false,
+    test_names: false,
+    test_problem: null,
+    replaces_names: false,
+    names_left: false,
+};
+
+/** Give tasks' apps the addresses that go with `localHttps`, as Rust does. */
+function setLocalHttps(status: LocalHttpsStatus): LocalHttpsStatus {
+    localHttps = status;
+    emit('local-https-changed', status);
+    state.agents = state.agents.map((view) => {
+        if (!view.env.port) return view;
+        const app_url =
+            status.state === 'in_use'
+                ? `https://${view.branch.split('/').at(-1)}${status.test_names ? '.test' : `.localhost:${status.port}`}`
+                : `http://127.0.0.1:${view.env.port}`;
+        return { ...view, app_url, app_needs_restart: view.dev_server && app_url !== view.app_url };
+    });
+    for (const view of state.agents) emit('agent-changed', view);
+    return status;
+}
 
 /** The tunnel, off until a test switches it on. */
 const tunnel = { on: false, settings: { provider: 'cloudflared', ngrok_domain: '', expose_subdomain: '', expose_domain: '' } as WebhookStatus['settings'] };
@@ -844,7 +875,16 @@ function actionPrints(id: string, actionId: string, line: string, ended?: { stat
 
 /** An agent as the archive lists it: what was said in its conversation, and its branch kept. */
 function toArchive(view: AgentView): ArchivedTask {
-    const { pending_permissions: _permissions, running: _running, summarizing: _summarizing, dev_server: _devServer, runtime: _runtime, ...task } = view;
+    const {
+        pending_permissions: _permissions,
+        running: _running,
+        summarizing: _summarizing,
+        dev_server: _devServer,
+        app_url: _appUrl,
+        app_needs_restart: _needsRestart,
+        runtime: _runtime,
+        ...task
+    } = view;
     const text = (state.transcripts[view.id] ?? []).map((entry) => (entry.kind === 'user' || entry.kind === 'assistant' ? entry.text : '')).join('\n');
     return {
         ...task,
@@ -1440,6 +1480,34 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
             state.requests = [];
             emit('requests-changed', null);
             return null;
+        case 'local_https_status':
+            return localHttps;
+        case 'set_local_https': {
+            const port = Number(args.port);
+            if (!args.on) return setLocalHttps({ ...localHttps, on: false, port, state: 'off', problem: null, trusted: false, test_names: false });
+            // As when another program listens there.
+            if (port === 9000)
+                return setLocalHttps({
+                    ...localHttps,
+                    on: true,
+                    port,
+                    state: 'failed',
+                    problem: 'Another program already uses port 9000, so apps keep their plain addresses. Choose another port.',
+                });
+            return setLocalHttps({
+                ...localHttps,
+                on: true,
+                port,
+                state: localHttps.trusted ? 'in_use' : 'needs_trust',
+                problem: null,
+                test_names: Boolean(args.testNames),
+                replaces_names: false,
+            });
+        }
+        case 'remove_test_names':
+            return setLocalHttps({ ...localHttps, names_left: false });
+        case 'trust_local_https':
+            return setLocalHttps({ ...localHttps, state: args.trust ? 'in_use' : 'needs_trust', trusted: Boolean(args.trust) });
         case 'webhook_status':
             return webhookStatus();
         case 'list_webhooks':
@@ -1581,7 +1649,7 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
             return null;
         }
         case 'agent_dev_server':
-            return { running: false, url: null, command: null, logs: [] };
+            return { running: false, url: null, needs_restart: false, command: null, logs: [] };
         case 'action_runs':
             return Object.values(state.runs[id] ?? {}).map((output) => output.run);
         case 'action_output':

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::stream::Entry;
-use super::{ARCHIVED, AgentManager, DEV_LOG_LINES, DEV_START_TIMEOUT, DevServer, DevServerLog, DevServerView, Role, branches, environment, new_token};
+use super::{ARCHIVED, AgentManager, DEV_LOG_LINES, DEV_START_TIMEOUT, DevServer, DevServerLog, DevServerView, Role, app_address, branches, environment, new_token};
 use serde_json::json;
 use tokio::process::Command;
 
@@ -29,6 +29,7 @@ impl AgentManager {
         Ok(DevServerView {
             running: server.is_some(),
             url: env.url(),
+            needs_restart: server.is_some_and(|server| Some(&server.url) != env.url().as_ref()),
             command: environment::dev_command(&own, &worktree),
             logs: server.map_or_else(|| self.dev_logs.lock().unwrap().get(id).cloned().unwrap_or_default(), |server| server.logs.clone()).into(),
         })
@@ -118,7 +119,7 @@ impl AgentManager {
         if base_commit.is_empty() {
             return Err("The agent's worktree isn't ready yet.".into());
         }
-        let url = env.url().ok_or("This agent has no port for its app.")?;
+        let mut url = env.url().ok_or("This agent has no port for its app.")?;
         if self.dev.lock().unwrap().contains_key(id) {
             return Ok(url);
         }
@@ -126,6 +127,10 @@ impl AgentManager {
         let command =
             environment::dev_command(&project.settings.dev_command, &worktree).ok_or("Vixen can't tell how to run this app. Set a dev command in the project's settings.")?;
         let mut variables = self.script_env(id)?;
+        // The address it's told, which may have changed just now: whether it needs a restart is told by it.
+        if let Some((_, told)) = variables.iter().find(|(key, _)| key == "VIXEN_URL") {
+            url.clone_from(told);
+        }
         // Without its reporter the app still starts; its output says why requests aren't recorded.
         let mut logs = VecDeque::from([format!("$ {command}")]);
         match self.runtime_env(id, &variables) {
@@ -136,6 +141,10 @@ impl AgentManager {
                 }
             }
             Err(error) => logs.push_back(format!("[Vixen] Runtime context won't record this app's requests: {error}")),
+        }
+
+        if url.starts_with("https://") {
+            logs.push_back("[Vixen] If its links come out as http, set the app to trust the proxy at 127.0.0.1.".into());
         }
 
         // Looked at again and filled in under one lock, so two starts at once (opening the task
@@ -161,7 +170,7 @@ impl AgentManager {
             .map_err(|e| format!("Couldn't start the app: {e}"))?;
         let pid = child.id().unwrap_or_default();
         let token = new_token();
-        dev.insert(id.to_string(), DevServer { pid, token, logs });
+        dev.insert(id.to_string(), DevServer { pid, token, url: url.clone(), logs });
         drop(dev);
         let mut reading = Vec::new();
         for stream in [
@@ -289,8 +298,10 @@ impl AgentManager {
         if let Some(port) = agent.env.port {
             add("PORT", port.to_string());
             add("VIXEN_PORT", port.to_string());
-            add("VIXEN_VITE_PORT", (port + 1000).to_string());
-            add("VIXEN_URL", format!("http://127.0.0.1:{port}"));
+            add("VIXEN_VITE_PORT", (port + app_address::SECOND_PORT).to_string());
+        }
+        if let Some(url) = agent.env.url() {
+            add("VIXEN_URL", url);
         }
         if let Some(database) = &agent.env.database {
             add("VIXEN_DATABASE", database.name.clone());
@@ -302,6 +313,10 @@ impl AgentManager {
         add("VIXEN_WORKTREE", agent.worktree.display().to_string());
         for (key, value) in self.env_beside_git(id) {
             add(&key, value);
+        }
+        for (key, value) in self.certificate_variables(id, &env) {
+            env.retain(|(known, _)| *known != key);
+            env.push((key, value));
         }
         // What it asks for is in the project's own folder until the worktree is there.
         let folder = if agent.worktree.join(".git").exists() { &agent.worktree } else { &project.path };

@@ -1551,3 +1551,12 @@ export function mergeWording(
     if (!here || agent.role === 'reviewer') return null;
     return { menu: `Commit & Merge into ${agent.base_branch}`, title: `Commit & merge into ${agent.base_branch}`, button, into: 'its base branch', pushes };
 }
+
+/** Where a task's app is, as its row says it: in short, and whole in the tooltip. Null without an app of its own. */
+export function appAddress(agent: Pick<AgentView, 'app_url' | 'app_needs_restart'>): { short: string; title: string } | null {
+    if (!agent.app_url) return null;
+    const host = agent.app_url.replace(/^https?:\/\//, '');
+    // The plain address is the same for every task but for its port.
+    const short = agent.app_url.startsWith('https:') ? host.replace(/:\d+$/, '') : host.replace(/^[^:]*/, '');
+    return agent.app_needs_restart ? { short: 'Needs a restart', title: `Restart the app to use ${agent.app_url}` } : { short, title: agent.app_url };
+}

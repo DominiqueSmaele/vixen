@@ -6,6 +6,7 @@
 mod account_switch;
 pub mod accounts;
 pub mod actions;
+mod app_address;
 mod archive;
 mod attachments;
 pub mod auto_merge;
@@ -503,6 +504,10 @@ pub struct AgentView {
     pub summarizing: bool,
     /// Its app is running for a preview.
     pub dev_server: bool,
+    /// Where its app is reached; None without one of its own.
+    pub app_url: Option<String>,
+    /// Its app runs with another address than `app_url`, until it's started again.
+    pub app_needs_restart: bool,
     /// Interrupted when Vixen closed, and continued with the others: it goes on once there's room.
     pub waits_to_continue: bool,
     /// Where the agent's conversation lives, so the composer only offers models that can
@@ -706,6 +711,8 @@ struct Saved {
 struct DevServer {
     pid: u32,
     token: u64,
+    /// The address it was told when it started.
+    url: String,
     logs: VecDeque<String>,
 }
 
@@ -715,6 +722,8 @@ struct DevServer {
 pub struct DevServerView {
     pub running: bool,
     pub url: Option<String>,
+    /// It runs with the address it had before: it has to start again to use `url`.
+    pub needs_restart: bool,
     /// What runs it; None when Vixen can't tell how to run this project.
     pub command: Option<String>,
     pub logs: Vec<String>,
@@ -875,6 +884,10 @@ pub struct AgentManager {
     dev_ending: Arc<Mutex<HashMap<String, Vec<u32>>>>,
     /// Tasks whose app the user stopped: auto-start leaves them alone until it's started again.
     dev_stopped: Mutex<std::collections::HashSet<String>>,
+    /// What tasks' HTTPS addresses need, while those are in use. Never held while another lock is taken.
+    https: Mutex<Option<crate::local_https::Address>>,
+    /// Held while one task's address changes, in its `.env` and here. Taken before every other lock.
+    settling_addresses: Mutex<()>,
     /// Files that wait for the message they were attached to. Never locked while files are written.
     waiting_files: attachments::WaitingFiles,
     /// Agents' shells in the built-in terminal. Never locked while `agents` is wanted.
@@ -1249,6 +1262,8 @@ impl AgentManager {
             dev_logs: Mutex::default(),
             dev_ending: Arc::default(),
             dev_stopped: Mutex::new(std::collections::HashSet::new()),
+            https: Mutex::default(),
+            settling_addresses: Mutex::default(),
             waiting_files: Mutex::default(),
             terminals: Mutex::new(HashMap::new()),
             actions: Mutex::default(),
@@ -2435,7 +2450,8 @@ impl AgentManager {
         let mut agents: Vec<Agent> = self.agents.lock().unwrap().values().filter(|saved| saved.agent.archived.is_none()).map(|saved| saved.agent.clone()).collect();
         agents.sort_by_key(|agent| agent.created_at);
         for agent in agents {
-            let Some(url) = agent.env.url() else { continue };
+            // On its port: the HTTPS address is for browsers.
+            let Some(url) = agent.env.plain_url() else { continue };
             let project = projects.iter().find(|project| project.id == agent.project_id).map(|project| project.name.clone()).unwrap_or_default();
             targets.push(crate::webhooks::Target {
                 id: format!("agent:{}", agent.id),
@@ -2988,12 +3004,17 @@ impl AgentManager {
     }
 
     fn view(&self, saved: &Saved, live: RunState) -> AgentView {
+        let app_url = saved.agent.env.url();
+        // The address its app was started with, if it runs.
+        let runs_at = self.dev.lock().unwrap().get(&saved.agent.id).map(|server| server.url.clone());
         AgentView {
             agent: saved.agent.clone(),
             pending_permissions: saved.transcript.pending_permissions(),
             running: live.running,
             summarizing: live.summarizing,
-            dev_server: self.dev.lock().unwrap().contains_key(&saved.agent.id),
+            dev_server: runs_at.is_some(),
+            app_needs_restart: runs_at.is_some() && runs_at != app_url,
+            app_url,
             waits_to_continue: continue_all::waits_to_continue(&saved.agent),
             runtime: self.runtime(&saved.agent),
         }
@@ -3269,7 +3290,7 @@ fn set_up_note(worktree: &Path, branch: &str, base: &str, project: &Path, env: &
         worktree.display(),
         worktree.display(),
         project.display(),
-        environment_prompt(env)
+        environment_prompt(env, worktree)
     )
 }
 
@@ -3296,10 +3317,14 @@ fn inside(path: &str, folders: &[&Path]) -> bool {
 }
 
 /// What the agent should know about its app's corner: where it runs, its database, its mail.
-fn environment_prompt(env: &AgentEnv) -> String {
+fn environment_prompt(env: &AgentEnv, worktree: &Path) -> String {
     let mut lines = Vec::new();
     if let Some(url) = env.url() {
-        lines.push(format!("- The app in this worktree runs at {url} (its dev server port is {}). Use that address, not the project's usual one.", env.port.unwrap_or_default()));
+        lines.push(format!(
+            "- The app in this worktree runs at {url} (its dev server port is {}). Use that address, not the project's usual one.{}",
+            env.port.unwrap_or_default(),
+            app_address::prompt(env, worktree)
+        ));
     }
     if let Some(database) = &env.database {
         lines.push(format!(

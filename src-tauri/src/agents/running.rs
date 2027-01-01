@@ -104,7 +104,7 @@ impl AgentManager {
             (false, true) => looking_prompt(&project.path, &worktree, &base, &options.instructions),
             (false, false) => system_prompt(&worktree, &branch, &base, &options.instructions),
         };
-        instructions.push_str(&environment_prompt(&env));
+        instructions.push_str(&environment_prompt(&env, &worktree));
         if role != Role::Reviewer && side.is_none() {
             instructions.push_str(CAREFUL_PROMPT);
         }
@@ -160,6 +160,10 @@ impl AgentManager {
         // Only Claude Code agents choose; the engine always runs Vixen's tools itself.
         let mut env = side::environment(&launch.env, side.is_some());
         for (key, value) in self.env_beside_git(id) {
+            env.retain(|(known, _)| *known != key);
+            env.push((key, value));
+        }
+        for (key, value) in self.certificate_variables(id, &env) {
             env.retain(|(known, _)| *known != key);
             env.push((key, value));
         }

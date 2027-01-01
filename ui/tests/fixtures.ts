@@ -22,6 +22,8 @@ export function agent(fields: Partial<AgentView> = {}): AgentView {
         running: false,
         summarizing: false,
         dev_server: false,
+        app_url: null,
+        app_needs_restart: false,
         waits_to_continue: false,
         runtime: null,
         id: 'agent',
@@ -91,6 +93,8 @@ export function archivedTask(fields: Partial<ArchivedTask> = {}): ArchivedTask {
         running: _running,
         summarizing: _summarizing,
         dev_server: _devServer,
+        app_url: _appUrl,
+        app_needs_restart: _appNeedsRestart,
         waits_to_continue: _waits,
         runtime: _runtime,
         ...task

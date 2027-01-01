@@ -142,7 +142,7 @@ impl AgentManager {
         self.release(id).await;
         let (env, problems) = self.give_environment(id, &worktree, &project.settings).await;
         let mut made = env.clone();
-        let index = self.update(id, |saved| {
+        let saved = self.update(id, |saved| {
             // The agent reports resolved paths (/private/var, not /var); match them in summaries.
             if let Ok(resolved) = std::fs::canonicalize(&saved.agent.worktree) {
                 saved.agent.worktree = resolved;
@@ -151,7 +151,16 @@ impl AgentManager {
             if !on_its_branch || saved.agent.base_commit.is_empty() {
                 saved.agent.base_commit = commit;
             }
-            saved.agent.env = env.clone();
+            saved.agent.env = env;
+        });
+        // Discarded while its database was made: the discard couldn't see it yet.
+        if saved.is_err() {
+            return Err(self.undo_discarded_setup(&project.path, &worktree, own_branch.as_deref(), made.take_databases()).await);
+        }
+        // Before the setup scripts, which may build the address into the app.
+        self.settle_address(id);
+        let index = self.update(id, |saved| {
+            let env = &saved.agent.env;
             let copied = if copied.is_empty() { String::new() } else { format!(" Copied {} from the project.", copied.join(", ")) };
             let mut given = Vec::new();
             if let Some(url) = env.url() {
@@ -163,11 +172,7 @@ impl AgentManager {
             }
             let given = if given.is_empty() { String::new() } else { format!(" It gets {}.", given.join(" and ")) };
             saved.transcript.push(Entry::Notice { text: format!("Working on branch {} in its own worktree.{copied}{given}", saved.agent.branch), is_error: false })
-        });
-        // Discarded while its database was made: the discard couldn't see it yet.
-        let Ok(index) = index else {
-            return Err(self.undo_discarded_setup(&project.path, &worktree, own_branch.as_deref(), made.take_databases()).await);
-        };
+        })?;
         self.emit_entry(id, index);
         for problem in problems {
             let index = self.update(id, |saved| saved.transcript.push(Entry::Notice { text: problem, is_error: true }))?;
@@ -210,7 +215,7 @@ impl AgentManager {
         let slug = self.with_agent(id, |saved| branches::own_name(&saved.agent)).unwrap_or_default();
         // Chosen and held on the agent under one lock, before anything waits: agents set up at
         // the same time would otherwise all find the same port and Redis database free.
-        let (port, redis_db) = {
+        let (port, redis_db, name) = {
             let mut agents = self.agents.lock().unwrap();
             let others = || agents.iter().filter(|(other, _)| other.as_str() != id).map(|(_, saved)| &saved.agent.env);
             let taken: Vec<u16> = others().filter_map(|env| env.port).collect();
@@ -218,13 +223,16 @@ impl AgentManager {
             let port = environment::free_port(&taken);
             // Redis has databases 0 to 15; 0 stays the main checkout's.
             let redis_db = (1..=15).find(|number| !redis_taken.contains(number));
+            // The name of its HTTPS address is kept when its environment is made again.
+            let mut name = None;
             if let Some(saved) = agents.get_mut(id) {
                 saved.agent.env.port = port;
                 saved.agent.env.redis_db = redis_db;
+                name.clone_from(&saved.agent.env.name);
             }
-            (port, redis_db)
+            (port, redis_db, name)
         };
-        let mut env = AgentEnv { port, ..AgentEnv::default() };
+        let mut env = AgentEnv { port, name, ..AgentEnv::default() };
         let mut problems = Vec::new();
         let env_file = worktree.join(".env");
         let Ok(text) = std::fs::read_to_string(&env_file) else { return (env, problems) };

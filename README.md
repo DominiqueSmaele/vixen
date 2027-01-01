@@ -40,6 +40,7 @@
 - **Pick your agent:** Claude Code, or Vixen's own engine on Anthropic, OpenAI, Google Gemini, Mistral, xAI, DeepSeek, Moonshot, Groq, OpenRouter, Ollama or any compatible API.
 - **Each task gets its own worktree and branch,** set up the first time the agent changes something, so a quick question costs nothing.
 - **Each task gets its own app, too:** a database, a port with a preview, and an inbox for the mail it sends.
+- **HTTPS addresses** (off until you switch them on in Settings → Agents): each task's app also gets an address such as `https://fix-login.localhost:8443`, with subdomains. Secure cookies work, and tasks no longer share cookies. Vixen makes the certificate on your Mac, for `.localhost` and `.test` names only, and macOS asks you before trusting it. Without Herd or Valet you can also choose addresses such as `https://fix-login.test`, without a port: macOS asks for your password once, as Vixen then adds `/etc/resolver/test`, and removes it when you turn them off. Names under `.localhost` need macOS 26 or later; on older versions only Chrome and Firefox find them, so apps keep their plain addresses. Sign-in services may want each address registered, and some refuse local names.
 - **Teams:** a lead agent splits work between workers, and a reviewer checks it before it's merged. Vixen warns you, and the agents, when their changes conflict, and tasks can wait in a queue to start after another one merges.
 - **Safe by default:** commands on Vixen's tools run in a sandbox that keeps writes inside the worktree (Codex uses its own). You set per-project allow and never rules, every turn is a checkpoint you can restore, and each agent has a spending limit.
 - **Correct it once:** say “we never edit generated files” and Vixen offers to save that as an instruction of the project, which later tasks follow. Nothing is saved until you click, and you can start one from any message of yours.
@@ -98,7 +99,7 @@ It keeps Claude Code, Codex and Gemini up to date too, once a day, each the way 
 
 ## Privacy
 
-Your code, prompts and keys stay on your Mac. Keys live in the macOS Keychain, and Vixen's servers only listen on 127.0.0.1.
+Your code, prompts and keys stay on your Mac. Keys live in the macOS Keychain, and Vixen's servers can only be reached from this Mac.
 
 When you dictate a message, macOS turns your speech into text on your Mac. The sound is never saved or sent anywhere.
 

@@ -1119,6 +1119,7 @@ function panelMenuItems(menu: string | undefined, agent: AgentView): MenuEntry[]
             return [
                 { label: 'Preview Beside Chat', icon: agentIcons.panel, disabled: !agent.base_commit, run: () => showBrowser(agent, true) },
                 { label: 'Preview in Your Browser', icon: agentIcons.globe, disabled: !agent.base_commit, run: run('preview') },
+                { label: 'Restart in Your Browser', icon: agentIcons.globe, hidden: !agent.app_needs_restart, run: run('dev-restart') },
                 { label: 'Show Logs', icon: agentIcons.logs, disabled: !agent.base_commit, run: run('dev-logs') },
                 { label: 'Stop App', icon: agentIcons.stopSquare, hidden: !agent.dev_server, run: run('dev-stop') },
             ];
@@ -1260,18 +1261,18 @@ function askToUpdate(agent: AgentView): void {
 function appSectionHtml(agent: AgentView, ready: boolean): string {
     const env = agent.env;
     if (!env.port && !env.database && !env.mail_user) return '';
-    const url = env.port ? `http://127.0.0.1:${env.port}` : null;
+    const address = Agents.appAddress(agent);
     const running = agent.dev_server;
     return `
         <div class="panel-section">
             ${
-                url
+                address
                     ? menuRowHtml(
                           'app',
                           agentIcons.globe,
                           'App',
                           !ready,
-                          `<span class="panel-value mono" title="${escapeHtml(url)}">${running ? '<span class="live-dot"></span>' : ''}:${env.port}</span>`,
+                          `<span class="panel-value mono" title="${escapeHtml(address.title)}">${running ? '<span class="live-dot"></span>' : ''}${escapeHtml(address.short)}</span>`,
                       )
                     : ''
             }
@@ -4458,6 +4459,12 @@ function handleAction(action: string, agent: AgentView | null): void {
         case 'dev-stop':
             if (agent) void call('stop_agent_dev_server', { id: agent.id });
             break;
+        case 'dev-restart':
+            if (agent)
+                void call('stop_agent_dev_server', { id: agent.id })
+                    .then(() => previewAgent(agent))
+                    .catch(() => {});
+            break;
         case 'project-settings':
             editProjectSettings(agent?.project_id ?? newTaskProject()?.id).catch(() => {});
             break;
@@ -5212,6 +5219,8 @@ async function listenToAgents(): Promise<void> {
             previous.running !== payload.running ||
             previous.base_commit !== payload.base_commit ||
             previous.dev_server !== payload.dev_server ||
+            previous.app_url !== payload.app_url ||
+            previous.app_needs_restart !== payload.app_needs_restart ||
             previous.pull_request !== payload.pull_request ||
             previous.pull_request_watch?.state !== payload.pull_request_watch?.state
         ) {
