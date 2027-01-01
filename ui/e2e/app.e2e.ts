@@ -2238,6 +2238,26 @@ test('a trigger for Dependabot alerts starts at the severity picked, and opens o
     await page.waitFor(`document.querySelector('#trg-severity')?.value === 'medium'`, 'the dialog to open on it');
 });
 
+test('a trigger for failed webhooks can narrow them to a path, and keeps it when edited', async () => {
+    const page = await open({}, { width: 1100, height: 900 });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="schedules"]');
+    await page.click('[data-trigger-new]');
+    await page.waitFor(`!!document.querySelector('#trg-name')`, 'the trigger dialog');
+    expect([await page.visible('#trg-path-field'), await page.text('#trg-note')]).toEqual([false, 'What’s there already starts nothing. Vixen looks every two minutes.']);
+    await page.eval(`document.querySelector('#trg-name').value = 'Broken webhooks'`);
+    await page.pick('trg-when', 'failed_webhook');
+    expect([await page.visible('#trg-path-field'), await page.visible('#trg-severity-field'), await page.visible('#trg-label-field')]).toEqual([true, false, false]);
+    expect(await page.text('#trg-note')).toBe('Counts answers of 500 and up, and no answer.');
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.eval(`document.querySelector('#trg-path').value = ' /webhooks/<b>stripe</b> '`);
+    await page.clickText('#dialog button', 'Add Trigger');
+    await page.waitFor(`document.querySelector('#settings-triggers')?.innerText.includes('Failed webhooks to /webhooks/<b>stripe</b> · shop')`, 'the trigger to show, as text');
+    expect((await page.calls('save_trigger'))[0].trigger).toMatchObject({ when: 'failed_webhook', webhook_path: '/webhooks/<b>stripe</b>', plan_first: true });
+    await page.click('[data-trigger-edit="trigger-1"]');
+    await page.waitFor(`document.querySelector('#trg-path')?.value === '/webhooks/<b>stripe</b>'`, 'the dialog to open on it');
+});
+
 test('a schedule whose project was removed is only saved once another project is picked', async () => {
     const orphan = {
         id: 'schedule-1',
@@ -7033,6 +7053,7 @@ const fullSettings = (phone: 'ntfy' | 'pushover', update: Scenario['update'] = {
             label: 'zqx',
             sentry_project: '',
             severity: 'high',
+            webhook_path: 'zqx',
             outsiders: false,
             plan_first: true,
             daily_limit: 5,

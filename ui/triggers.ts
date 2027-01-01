@@ -1,6 +1,6 @@
 /**
- * Triggers on the Settings page: tasks that start when something happens on GitHub, in Linear or
- * in Sentry, with a dialog to make and change them.
+ * Triggers on the Settings page: tasks that start when something happens on GitHub, in Linear, in
+ * Sentry or to a webhook, with a dialog to make and change them.
  */
 
 import { $, call, escapeHtml, showDialog, toast } from './app.ts';
@@ -12,7 +12,7 @@ import type { When } from './rust/When.ts';
 import { projectChoices } from './schedules-logic.ts';
 import { numberFieldHtml } from './number-field.ts';
 import { selectMenuHtml } from './select-menu.ts';
-import { MAX_DAILY, SEVERITIES, WHENS, fieldsOf, switchKind, triggerProblem, triggerSummary } from './triggers-logic.ts';
+import { MAX_DAILY, SEVERITIES, WHENS, fieldsOf, noteOf, switchKind, triggerProblem, triggerSummary } from './triggers-logic.ts';
 
 /** The Settings rows: each trigger with its switch and button, then one to add another. */
 export function triggersHtml(triggers: TriggerView[], projects: Project[]): string {
@@ -32,7 +32,7 @@ export function triggersHtml(triggers: TriggerView[], projects: Project[]): stri
             </div>`,
     );
     const add = `
-        <div class="settings-row" data-row="new-trigger" data-words="event automatic github issue label review linear sentry error ci workflow actions failed dependabot security alert">
+        <div class="settings-row" data-row="new-trigger" data-words="event automatic github issue label review linear sentry error ci workflow actions failed dependabot security alert webhook">
             <div class="settings-text">
                 <div class="settings-label">${triggers.length ? 'Another trigger' : 'Triggers'}</div>
                 <div class="settings-help">${projects.length ? 'Start a task for a new issue, review request or failure.' : 'Add a project first, to start tasks in it.'}</div>
@@ -44,8 +44,8 @@ export function triggersHtml(triggers: TriggerView[], projects: Project[]): stri
 
 /** The fields a trigger is saved with, from a trigger shown on the page. */
 export function triggerInputOf(trigger: TriggerView): TriggerInput {
-    const { id, name, project_id, prompt, when, label, sentry_project, severity, outsiders, plan_first, daily_limit, on } = trigger;
-    return { id, name, project_id, prompt, when, label, sentry_project, severity, outsiders, plan_first, daily_limit, on };
+    const { id, name, project_id, prompt, when, label, sentry_project, severity, webhook_path, outsiders, plan_first, daily_limit, on } = trigger;
+    return { id, name, project_id, prompt, when, label, sentry_project, severity, webhook_path, outsiders, plan_first, daily_limit, on };
 }
 
 /** Make, change or remove a trigger in a dialog. The triggers as saved, or null when the user cancelled. */
@@ -82,6 +82,10 @@ export async function editTrigger(input: TriggerInput, projects: Project[]): Pro
                         <span class="field-label">Lowest severity</span>
                         ${selectMenuHtml({ id: 'trg-severity', name: 'Lowest severity', value: input.severity, options: SEVERITIES })}
                     </div>
+                    <label class="field" id="trg-path-field" ${shown.path ? '' : 'hidden'}>
+                        <span class="field-label">Path contains</span>
+                        <input class="input" id="trg-path" value="${escapeHtml(input.webhook_path)}" placeholder="any path" autocapitalize="off" autocorrect="off" spellcheck="false">
+                    </label>
                 </div>
                 <label class="field">
                     <span class="field-label">Prompt</span>
@@ -103,7 +107,7 @@ export async function editTrigger(input: TriggerInput, projects: Project[]): Pro
                     <input type="checkbox" role="switch" id="trg-outsiders" ${input.outsiders ? 'checked' : ''}>
                 </label>
                 </div>
-                <span class="field-help">What’s there already starts nothing. Vixen looks every two minutes.</span>
+                <span class="field-help" id="trg-note">${noteOf(input.when)}</span>
             </div>`,
         actions: [
             ...(input.id ? [{ label: 'Remove', value: 'remove', className: 'button-danger' }] : []),
@@ -124,6 +128,7 @@ export async function editTrigger(input: TriggerInput, projects: Project[]): Pro
         label: value('#trg-label').trim(),
         sentry_project: value('#trg-sentry').trim(),
         severity: value('#trg-severity') as Severity,
+        webhook_path: value('#trg-path').trim(),
         outsiders: checked('#trg-outsiders'),
         plan_first: checked('#trg-plan'),
         daily_limit: Number(value('#trg-limit')),
@@ -150,11 +155,14 @@ export function bindTriggerDialog(): void {
             ['#trg-label-field', fields.label],
             ['#trg-sentry-field', fields.sentry],
             ['#trg-severity-field', fields.severity],
+            ['#trg-path-field', fields.path],
             ['#trg-outsiders-field', fields.outsiders],
         ] as const) {
             const field = $(selector);
             if (field) field.hidden = !shown;
         }
+        const note = $('#trg-note');
+        if (note) note.textContent = noteOf(when);
         const prompt = $<HTMLTextAreaElement>('#trg-prompt');
         const plan = $<HTMLInputElement>('#trg-plan');
         if (!prompt || !plan) return;

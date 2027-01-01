@@ -24,6 +24,10 @@ sentry_project: string,
  */
 severity: Severity, 
 /**
+ * Only webhooks whose path contains this; empty for all, and unused for the others.
+ */
+webhook_path: string, 
+/**
  * Also start for what people outside the GitHub project wrote.
  */
 outsiders: boolean, 

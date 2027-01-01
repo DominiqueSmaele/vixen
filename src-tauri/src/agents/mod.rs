@@ -30,6 +30,7 @@ pub mod edit_file;
 pub mod environment;
 pub mod events;
 pub mod existing_branch;
+mod failed_webhooks;
 pub mod files;
 pub mod finish;
 mod fork;
@@ -135,6 +136,10 @@ pub trait Host: Send + Sync + 'static {
     }
     /// The public address webhooks reach the agent's app at, while Vixen's tunnel is on.
     fn webhook_url(&self, _agent_id: &str) -> Option<String> {
+        None
+    }
+    /// The webhooks Vixen caught, for triggers on those an app failed on.
+    fn caught_webhooks(&self) -> Option<Arc<crate::webhooks::WebhookStore>> {
         None
     }
 }

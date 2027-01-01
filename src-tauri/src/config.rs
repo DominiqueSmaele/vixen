@@ -1610,7 +1610,8 @@ mod tests {
         std::fs::write(&path, format!(r#"{{"triggers": [{known}, {newer}]}}"#)).unwrap();
         let config = Config::load(&path);
         assert_eq!(config.triggers.iter().map(|trigger| (trigger.picked.id.as_str(), trigger.round)).collect::<Vec<_>>(), [("a", 3)]);
-        assert_eq!(config.triggers[0].picked.severity, crate::triggers::Severity::High, "from before there were Dependabot alerts");
+        let picked = &config.triggers[0].picked;
+        assert_eq!((picked.severity, picked.webhook_path.as_str()), (crate::triggers::Severity::High, ""), "from before there were alerts and webhooks");
         config.try_save().unwrap();
         let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!((&saved["triggers"][0]["seen"][0], &saved["triggers"][1]["when"]), (&"12".into(), &"full_moon".into()));
