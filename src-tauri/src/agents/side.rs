@@ -213,6 +213,7 @@ impl AgentManager {
             background: None,
             held_back: super::total_limit::HeldBack::default(),
             viewed: std::collections::BTreeMap::new(),
+            subagents: Vec::new(),
         };
         // Looked at and added under one lock: two questions at once open one conversation, and
         // a task leaving meanwhile either refuses this or finds it when it lets go of its sides.

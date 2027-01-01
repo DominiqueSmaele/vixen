@@ -451,7 +451,7 @@ async fn a_test_suite_gets_a_mail_that_isnt_utf8_byte_for_byte() {
 async fn cancelling_a_call_stops_that_sessions_call_not_one_with_the_same_id_from_a_research_session() {
     let (hub, port, client) = started("cancel-by-session").await;
     let main = hub.token_for("agent-1");
-    let research = hub.research_token("agent-1");
+    let research = hub.research_token("agent-1", "Look");
     let wait = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "mail_wait", "arguments": {"timeout_seconds": 60}}});
     let waiting = tokio::spawn({
         let (client, main) = (client.clone(), main.clone());
@@ -510,7 +510,7 @@ async fn a_research_token_stops_working_when_its_task_is_cancelled_midway() {
     let task = tokio::spawn({
         let hub = hub.clone();
         async move {
-            let token = hub.research_token("agent-1");
+            let token = hub.research_token("agent-1", "Look");
             let _ = handed.send(token.to_string());
             // A research session that runs until the Task is cancelled.
             std::future::pending::<()>().await;
@@ -529,7 +529,7 @@ async fn a_research_token_stops_working_when_its_task_is_cancelled_midway() {
 async fn a_deleted_agents_tokens_stop_working() {
     let (hub, port, client) = started("agent-deleted").await;
     let main = hub.token_for("agent-1");
-    let research = hub.research_token("agent-1");
+    let research = hub.research_token("agent-1", "Look");
     let other = hub.token_for("agent-2");
 
     HubTools(hub.clone()).removed("agent-1");

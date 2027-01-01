@@ -347,6 +347,7 @@ impl AgentManager {
             background: None,
             held_back: super::total_limit::HeldBack::default(),
             viewed: std::collections::BTreeMap::new(),
+            subagents: Vec::new(),
         };
         let created = self.view(&saved, RunState::default());
         {
