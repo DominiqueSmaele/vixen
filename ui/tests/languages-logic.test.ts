@@ -1,4 +1,5 @@
 import { expect, test } from 'vitest';
+import type { PhpView } from '../rust/PhpView.ts';
 import type { ProjectLanguage } from '../rust/ProjectLanguage.ts';
 import * as Logic from '../languages-logic.ts';
 import { language, languageVersion } from './fixtures.ts';
@@ -74,4 +75,29 @@ test('a project’s picks change one language at a time, and follow the project 
     expect(Logic.withPick({ php: 'herd:8.3', rust: 'later' }, 'node', 'nvm:22.14.0')).toEqual({ php: 'herd:8.3', rust: 'later', node: 'nvm:22.14.0' });
     expect(Logic.withPick({ php: 'herd:8.3', node: 'shell' }, 'node', Logic.FOLLOW)).toEqual({ php: 'herd:8.3' });
     expect(Logic.pickOptions(node({ options: [{ id: 'nvm:22.14.0', label: '22.14.0 from nvm' }] })).map((option) => option.value)).toEqual(['', 'shell', 'nvm:22.14.0']);
+});
+
+const php = (state: 'missing' | 'added' | 'own', xdebug: boolean | null = null): PhpView => ({
+    version: '8.4.5',
+    settings: { limits: {}, xdebug },
+    own: { memory_limit: '128M' },
+    extensions: [{ id: 'xdebug', name: 'Xdebug', state, job: null }],
+    loaded: [],
+});
+
+test('an empty PHP setting shows PHP’s own value, and is left to PHP when saved', () => {
+    expect(Logic.PHP_LIMITS.map((limit) => Logic.phpPlaceholder(php('missing'), limit))).toEqual(['128M, PHP’s own', 'Such as 64M', 'Such as 64M', 'Such as 60']);
+    expect(Logic.phpSettings({ memory_limit: ' 1G ', post_max_size: ' ' }, null, php('missing', false))).toEqual({ limits: { memory_limit: '1G' }, xdebug: false });
+});
+
+test('Xdebug has a switch only where there is one, on unless it was switched off', () => {
+    expect(Logic.xdebugOn(php('missing', true))).toBeNull();
+    expect(Logic.xdebugOn(php('own'))).toBe(true);
+    expect(Logic.xdebugOn(php('added', false))).toBe(false);
+});
+
+test('saving leaves Xdebug as PHP’s own files have it unless its switch was used', () => {
+    expect(Logic.phpSettings({}, true, php('own')).xdebug).toBeNull();
+    expect(Logic.phpSettings({}, false, php('own')).xdebug).toBe(false);
+    expect(Logic.phpSettings({}, true, php('added', false)).xdebug).toBe(true);
 });

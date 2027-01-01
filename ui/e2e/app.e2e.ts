@@ -1242,6 +1242,24 @@ test('a project’s settings show what each language runs on, install what’s m
     expect((await page.calls('save_project_settings'))[0]).toMatchObject({ settings: { languages: { php: 'homebrew:8.4' } } });
 });
 
+test('a PHP’s limits are saved, and Xdebug is installed and switched off without losing what was typed', async () => {
+    const page = await open({}, { width: 1000, height: 700 });
+    await openLanguages(page);
+    await page.click('[data-version="homebrew:8.4"] [data-language-menu]');
+    await page.clickText('.context-menu button', 'PHP Settings…');
+    await page.waitFor(`document.querySelector('#php-extensions')`, 'the settings');
+    await page.click('[data-php-limit="memory_limit"]');
+    await page.type('1G');
+    await page.click('[data-php-add="xdebug"]');
+    await page.waitFor(`document.querySelector('[data-php-extension="xdebug"]').innerText.includes('Installing… Building')`, 'how far it is');
+    await page.waitFor(`document.querySelector('#php-xdebug')?.checked`, 'Xdebug to be on');
+    expect(await page.clipped('#dialog')).toEqual([]);
+    await page.click('#php-xdebug');
+    await page.clickText('#dialog-actions button', 'Save');
+    await page.waitFor(`window.vixenFake.callsOf('save_php_settings').length === 1`, 'the settings to be saved');
+    expect(await page.calls('save_php_settings')).toEqual([{ id: 'homebrew:8.4', settings: { limits: { memory_limit: '1G' }, xdebug: false } }]);
+});
+
 test('each button in the sidebar footer shows its view', async () => {
     const page = await open();
     for (const view of ['mail', 'webhooks', 'requests', 'services', 'settings']) {

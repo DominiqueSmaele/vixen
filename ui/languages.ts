@@ -3,6 +3,8 @@
 // showDialog and toast from app.ts.
 import type { LanguagesView } from './rust/LanguagesView.ts';
 import type { LanguageView } from './rust/LanguageView.ts';
+import type { PhpSettings } from './rust/PhpSettings.ts';
+import type { PhpView } from './rust/PhpView.ts';
 import type { ProjectLanguage } from './rust/ProjectLanguage.ts';
 import type { VersionView } from './rust/VersionView.ts';
 import { $, call, closest, copyText, escapeHtml, listen, need, showDialog, toast } from './app.ts';
@@ -28,8 +30,8 @@ const languageColors: Record<string, string> = {
     go: 'linear-gradient(135deg, #35c5e0, #007d9c)',
 };
 
-/** What to call after the versions on this Mac changed, while a project's settings are open. */
-let projectSettingsShown: (() => void) | null = null;
+/** What to call after the versions on this Mac changed, while a dialog shows them. */
+let dialogShown: (() => void) | null = null;
 
 // ---- Services view ------------------------------------------------------------
 
@@ -201,9 +203,108 @@ async function removeVersion(language: LanguageView, version: VersionView): Prom
 function showVersionMenu(button: HTMLElement, language: LanguageView, version: VersionView): void {
     ContextMenu.openUnder(button.getBoundingClientRect(), [
         { label: Logic.updateLabel(version), hidden: !version.update, run: () => updateVersion(language, version) },
+        { label: 'PHP Settings…', hidden: language.id !== 'php' || !version.managed, run: () => editPhp(version) },
         { label: 'Copy Path', run: () => copyText(version.path) },
         { label: 'Remove…', danger: true, hidden: !version.managed, run: () => removeVersion(language, version) },
     ]);
+}
+
+// ---- A PHP version's settings ---------------------------------------------------
+
+/** A PHP's limits, Xdebug and extensions. What can't be saved opens again as typed, as `retry`. */
+async function editPhp(version: VersionView, retry?: PhpSettings): Promise<void> {
+    const { id } = version;
+    const view = await call<PhpView>('php_settings', { id });
+    const settings = retry ?? view.settings;
+    const dialog = showDialog({
+        title: `PHP ${view.version} settings`,
+        wide: true,
+        body: `
+            <div class="form-stack">
+                <span class="field-help">For projects Vixen runs on this PHP. Your other tools keep theirs.</span>
+                <div class="php-limits">${Logic.PHP_LIMITS.map(
+                    (limit) => `
+                    <label class="field">
+                        <span class="field-label">${limit.label}</span>
+                        <input class="input mono" data-php-limit="${limit.key}" autocomplete="off" spellcheck="false" value="${escapeHtml(settings.limits[limit.key] ?? '')}" placeholder="${escapeHtml(Logic.phpPlaceholder(view, limit))}">
+                        <span class="field-help">${limit.help}</span>
+                    </label>`,
+                ).join('')}</div>
+                <div class="form-stack" id="php-extensions">${phpExtensionsHtml({ ...view, settings })}</div>
+            </div>`,
+        actions: [
+            { label: 'Cancel', value: null },
+            { label: 'Save', value: 'save', className: 'button-primary' },
+        ],
+    });
+    const extensions = need('#php-extensions');
+    let latest = view;
+    let asked = 0;
+    // Only what Homebrew and builds change is drawn again: what's typed stays.
+    const reload = async () => {
+        const turn = ++asked;
+        const now = await call<PhpView>('php_settings', { id });
+        if (turn !== asked || !extensions.isConnected) return;
+        latest = now;
+        const on = $<HTMLInputElement>('#php-xdebug')?.checked;
+        extensions.innerHTML = phpExtensionsHtml(on === undefined ? now : { ...now, settings: { ...now.settings, xdebug: on } });
+    };
+    const look = () => void reload().catch(() => {});
+    extensions.onclick = (event) => {
+        const button = closest<HTMLButtonElement>(event, '[data-php-add], [data-php-remove]');
+        if (!button) return;
+        button.disabled = true;
+        const { phpAdd, phpRemove } = button.dataset;
+        const change = phpAdd ? call('add_php_extension', { id, extension: phpAdd }) : call('remove_php_extension', { id, extension: phpRemove });
+        change.catch(() => {}).finally(look);
+    };
+    dialogShown = look;
+    const result = await dialog;
+    dialogShown = null;
+    if (!result) return;
+    const typed = Object.fromEntries([...document.querySelectorAll<HTMLInputElement>('[data-php-limit]')].map((input) => [input.dataset.phpLimit ?? '', input.value]));
+    const changed = Logic.phpSettings(typed, $<HTMLInputElement>('#php-xdebug')?.checked ?? null, latest);
+    try {
+        await call('save_php_settings', { id, settings: changed });
+    } catch {
+        // The toast says why; what was typed isn't lost.
+        await editPhp(version, changed);
+        return;
+    }
+    toast('Saved. Restart an app that runs to use it.');
+}
+
+function phpExtensionsHtml(view: PhpView): string {
+    const xdebug = Logic.xdebugOn(view);
+    const rows = view.extensions.map((extension) => {
+        const busy = Logic.isBusy(extension.job);
+        const id = escapeHtml(extension.id);
+        const button = {
+            missing: `<button type="button" class="button" data-php-add="${id}">Install</button>`,
+            added: `<button type="button" class="button" data-php-remove="${id}">Remove</button>`,
+            own: '',
+        }[extension.state];
+        const help = busy
+            ? Logic.jobText(extension.job)
+            : { missing: extension.id === 'imagick' ? 'Brings ImageMagick from Homebrew along' : '', added: 'Installed by Vixen', own: 'Loaded by PHP itself' }[extension.state];
+        return `
+            <div class="field-inline" data-php-extension="${id}">
+                <span class="field-text"><span class="field-label">${escapeHtml(extension.name)}</span>${help ? `<span class="field-help">${escapeHtml(help)}</span>` : ''}</span>
+                ${busy ? '<span class="spinner"></span>' : button}
+            </div>
+            ${failureHtml(extension.job)}`;
+    });
+    return `
+        ${
+            xdebug === null
+                ? ''
+                : `<label class="field-inline">
+            <span class="field-text"><span class="field-label">Use Xdebug</span><span class="field-help">PHP runs slower with it on.</span></span>
+            <input type="checkbox" role="switch" id="php-xdebug" ${xdebug ? 'checked' : ''}>
+        </label>`
+        }
+        ${rows.join('')}
+        <details class="php-loaded"><summary>${view.loaded.length} extensions load</summary><span class="field-help">${escapeHtml(view.loaded.join(', '))}</span></details>`;
 }
 
 // ---- Project settings -----------------------------------------------------------
@@ -241,11 +342,11 @@ function editProjectLanguages(element: HTMLElement, projectId: string, saved: Re
             .catch(() => {})
             .finally(reload);
     };
-    projectSettingsShown = () => {
+    dialogShown = () => {
         if (!element.querySelector('[data-project-install]:disabled')) reload();
     };
     reload();
-    return { picks: () => picks, close: () => (projectSettingsShown = null) };
+    return { picks: () => picks, close: () => (dialogShown = null) };
 }
 
 function projectLanguageHtml(language: ProjectLanguage): string {
@@ -296,7 +397,7 @@ async function initLanguages(): Promise<void> {
     });
     await listen('languages-changed', () => {
         if ($('#view-services.active')) void loadLanguages().catch(() => {});
-        projectSettingsShown?.();
+        dialogShown?.();
     });
 }
 

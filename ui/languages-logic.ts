@@ -2,6 +2,8 @@
 // no Tauri, so they can be tested without a browser.
 import type { LanguageJob } from './rust/LanguageJob.ts';
 import type { LanguageView } from './rust/LanguageView.ts';
+import type { PhpSettings } from './rust/PhpSettings.ts';
+import type { PhpView } from './rust/PhpView.ts';
 import type { ProjectLanguage } from './rust/ProjectLanguage.ts';
 import type { VersionView } from './rust/VersionView.ts';
 
@@ -64,6 +66,36 @@ function inUseWarning(version: VersionView): string | null {
     return version.used_by.length ? `${listed(version.used_by)} ${version.used_by.length === 1 ? 'runs' : 'run'} on it.` : null;
 }
 
+/** The PHP settings that can be changed, with a value to show as an example. */
+const PHP_LIMITS = [
+    { key: 'memory_limit', label: 'Memory limit', help: 'For each script. -1 is no limit.', example: '512M' },
+    { key: 'upload_max_filesize', label: 'Largest upload', help: 'For each file.', example: '64M' },
+    { key: 'post_max_size', label: 'Largest request', help: 'Needs room for the uploads in it.', example: '64M' },
+    { key: 'max_execution_time', label: 'Time limit', help: 'In seconds. PHP’s own web server and command line have none.', example: '60' },
+];
+
+/** What a PHP setting's empty field shows: PHP's own value, or else an example. */
+function phpPlaceholder(view: PhpView, limit: (typeof PHP_LIMITS)[number]): string {
+    const own = view.own[limit.key];
+    return own ? `${own}, PHP’s own` : `Such as ${limit.example}`;
+}
+
+/** The PHP settings to save: what was typed, and Xdebug as it is unless its switch was used. */
+function phpSettings(typed: Record<string, string>, xdebug: boolean | null, view: PhpView): PhpSettings {
+    const limits = Object.fromEntries(
+        Object.entries(typed)
+            .map(([key, value]) => [key, value.trim()])
+            .filter(([, value]) => value),
+    );
+    return { limits, xdebug: xdebug === xdebugOn(view) ? view.settings.xdebug : xdebug };
+}
+
+/** Xdebug's switch: null when there's no Xdebug to switch. */
+function xdebugOn(view: PhpView): boolean | null {
+    const xdebug = view.extensions.find((extension) => extension.id === 'xdebug');
+    return !xdebug || xdebug.state === 'missing' ? null : view.settings.xdebug !== false;
+}
+
 /** What a project can run a language with: what it asks for, the login shell's, or a version. */
 function pickOptions(language: ProjectLanguage): { value: string; label: string }[] {
     const versions = language.options.map(({ id, label }) => ({ value: id, label }));
@@ -95,4 +127,22 @@ function withPick(picks: Record<string, string | undefined>, language: string, v
     return Object.fromEntries(value === FOLLOW ? kept : [...kept, [language, value]]);
 }
 
-export { AS_SHELL, dropsText, FOLLOW, inUseWarning, isBusy, isMissing, jobText, pickOptions, projectLanguageText, updateLabel, versionNotes, versionsToShow, withPick };
+export {
+    AS_SHELL,
+    dropsText,
+    FOLLOW,
+    inUseWarning,
+    isBusy,
+    isMissing,
+    jobText,
+    PHP_LIMITS,
+    phpPlaceholder,
+    phpSettings,
+    pickOptions,
+    projectLanguageText,
+    updateLabel,
+    versionNotes,
+    versionsToShow,
+    withPick,
+    xdebugOn,
+};

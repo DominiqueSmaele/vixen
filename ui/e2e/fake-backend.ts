@@ -20,6 +20,8 @@ import type { FileDiff } from '../rust/FileDiff.ts';
 import type { FoundProject } from '../rust/FoundProject.ts';
 import type { LanguagesView } from '../rust/LanguagesView.ts';
 import type { LanguageJob } from '../rust/LanguageJob.ts';
+import type { PhpSettings } from '../rust/PhpSettings.ts';
+import type { PhpView } from '../rust/PhpView.ts';
 import type { ProjectLanguage } from '../rust/ProjectLanguage.ts';
 import type { Kind } from '../rust/Kind.ts';
 import type { MailDetail } from '../rust/MailDetail.ts';
@@ -526,6 +528,27 @@ function installLanguage(id: unknown, line: unknown): Promise<null> {
             done(null);
         }, 400);
     });
+}
+
+/** PHP 8.4's settings and extensions. */
+let php: PhpView = {
+    version: '8.4.12',
+    settings: { limits: {}, xdebug: null },
+    own: { memory_limit: '128M', upload_max_filesize: '2M', post_max_size: '8M' },
+    extensions: [
+        { id: 'redis', name: 'Redis', state: 'own', job: null },
+        { id: 'xdebug', name: 'Xdebug', state: 'missing', job: null },
+        { id: 'imagick', name: 'Imagick', state: 'missing', job: null },
+        { id: 'pcov', name: 'PCOV', state: 'missing', job: null },
+    ],
+    loaded: ['Core', 'curl', 'intl', 'redis'],
+};
+
+/** Change one of PHP's extensions and tell the page, as Rust does. */
+function changeExtension(id: unknown, change: Partial<PhpView['extensions'][number]>): null {
+    php = { ...php, extensions: php.extensions.map((one) => (one.id === id ? { ...one, ...change } : one)) };
+    emit('languages-changed', null);
+    return null;
 }
 
 /** What shop runs with: it asks for PHP 8.3, which Herd has, and for Node 22, which isn't here until it's installed. */
@@ -1194,6 +1217,16 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
             return languages;
         case 'project_languages':
             return projectLanguages(args.picks as Record<string, string>);
+        case 'php_settings':
+            return php;
+        case 'save_php_settings':
+            php = { ...php, settings: args.settings as PhpSettings };
+            return null;
+        case 'add_php_extension':
+            changeExtension(args.extension, { job: { state: 'installing', message: 'Building' } });
+            return new Promise((done) => setTimeout(() => done(changeExtension(args.extension, { state: 'added', job: null })), 400));
+        case 'remove_php_extension':
+            return changeExtension(args.extension, { state: 'missing' });
         case 'refresh_languages':
             languages = { ...languages, listed: true };
             return null;

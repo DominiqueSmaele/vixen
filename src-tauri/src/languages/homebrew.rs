@@ -75,19 +75,19 @@ pub struct Homebrew {
 }
 
 /// A job under way: gone once this is dropped, unless it failed.
-struct Claim<'a> {
+pub(super) struct Claim<'a> {
     homebrew: &'a Homebrew,
     key: String,
 }
 
 impl Claim<'_> {
-    fn is(&self, job: LanguageJob) {
+    pub(super) fn is(&self, job: LanguageJob) {
         self.homebrew.jobs.lock().unwrap().insert(self.key.clone(), job);
         self.homebrew.tell();
     }
 
     /// Keep why it failed on the screen, and give it back.
-    fn failed(self, reason: String) -> String {
+    pub(super) fn failed(self, reason: String) -> String {
         self.is(LanguageJob::Failed(reason.clone()));
         reason
     }
@@ -117,12 +117,20 @@ impl Homebrew {
 
     /// What's being done with a version, or went wrong with it last.
     pub fn job(&self, language: Language, line: &str) -> Option<LanguageJob> {
-        self.jobs.lock().unwrap().get(&job_key(language, line)).cloned()
+        self.job_named(&job_key(language, line))
+    }
+
+    /// The same for a job with a name of its own, such as an extension's.
+    pub(super) fn job_named(&self, key: &str) -> Option<LanguageJob> {
+        self.jobs.lock().unwrap().get(key).cloned()
     }
 
     /// Take a version for a job; None when one is under way with it.
     fn claim(&self, language: Language, line: &str) -> Option<Claim<'_>> {
-        let key = job_key(language, line);
+        self.claim_named(job_key(language, line))
+    }
+
+    pub(super) fn claim_named(&self, key: String) -> Option<Claim<'_>> {
         {
             let mut jobs = self.jobs.lock().unwrap();
             if !matches!(jobs.get(&key), None | Some(LanguageJob::Failed(_))) {
@@ -206,51 +214,13 @@ impl Languages {
     }
 
     /// Run Homebrew to its end, telling `step` each of its steps; the error is why it failed.
-    async fn run(&self, arguments: &[&str], step: &(dyn Fn(String) + Sync)) -> Result<(), String> {
-        let mut child = self.brew_command(arguments)?.process_group(0).spawn().map_err(|e| format!("Vixen couldn't run Homebrew: {e}"))?;
-        let kept = Arc::new(Mutex::new(VecDeque::new()));
-        let keep = |line: &str| {
-            let mut kept = kept.lock().unwrap();
-            kept.push_back(line.to_string());
-            if kept.len() > KEPT_LINES {
-                kept.pop_front();
-            }
-        };
-        let hear = |line: String| {
-            keep(&line);
+    pub(super) async fn run(&self, arguments: &[&str], step: &(dyn Fn(String) + Sync)) -> Result<(), String> {
+        let hear = |line: &str| {
             if let Some(headline) = line.strip_prefix("==> ") {
                 step(headline.to_string());
             }
-            true
         };
-        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-        let reading = async {
-            tokio::join!(
-                async {
-                    if let Some(stdout) = stdout {
-                        crate::lines::each_line(stdout, hear).await;
-                    }
-                },
-                async {
-                    if let Some(stderr) = stderr {
-                        crate::lines::each_line(stderr, hear).await;
-                    }
-                }
-            );
-        };
-        let mut reading = std::pin::pin!(reading);
-        let mut read = false;
-        let status = loop {
-            tokio::select! {
-                () = &mut reading, if !read => read = true,
-                status = child.wait() => break status.map_err(|e| format!("Homebrew stopped: {e}"))?,
-            }
-        };
-        if !read {
-            // Something it left running may hold its output open.
-            let _ = tokio::time::timeout(LAST_OUTPUT, reading).await;
-        }
-        if status.success() { Ok(()) } else { Err(reason(kept.lock().unwrap().iter())) }
+        to_the_end(self.brew_command(arguments)?, &hear).await?.map_err(|lines| reason(lines.iter()))
     }
 
     /// Homebrew's installed version of this line.
@@ -297,7 +267,7 @@ impl Languages {
     }
 
     /// The Homebrew version a pick names, or why Vixen doesn't touch it.
-    fn of_homebrew(&self, language: &str, id: &str) -> Result<(Language, Found), String> {
+    pub(super) fn of_homebrew(&self, language: &str, id: &str) -> Result<(Language, Found), String> {
         let language = Language::from_id(language).ok_or("Vixen doesn't know that language.")?;
         let (source, version) = id.split_once(':').unwrap_or_default();
         match Source::from_id(source) {
@@ -359,6 +329,55 @@ impl Languages {
         }
         Err(claim.failed(format!("{name} {line} wasn't removed. {}", result.err().unwrap_or_else(|| "Homebrew said it was, but it's still there. Try again.".into()))))
     }
+}
+
+/// Run a command to its end, telling `heard` each line it prints. The inner error holds the last
+/// lines of one that failed.
+pub(super) async fn to_the_end(mut command: Command, heard: &(dyn Fn(&str) + Sync)) -> Result<Result<(), Vec<String>>, String> {
+    let program = command.as_std().get_program().display().to_string();
+    let mut child = command.process_group(0).spawn().map_err(|e| format!("Vixen couldn't run {program}: {e}"))?;
+    let kept = Arc::new(Mutex::new(VecDeque::new()));
+    let keep = |line: &str| {
+        let mut kept = kept.lock().unwrap();
+        kept.push_back(line.to_string());
+        if kept.len() > KEPT_LINES {
+            kept.pop_front();
+        }
+    };
+    let hear = |line: String| {
+        keep(&line);
+        heard(&line);
+        true
+    };
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let reading = async {
+        tokio::join!(
+            async {
+                if let Some(stdout) = stdout {
+                    crate::lines::each_line(stdout, hear).await;
+                }
+            },
+            async {
+                if let Some(stderr) = stderr {
+                    crate::lines::each_line(stderr, hear).await;
+                }
+            }
+        );
+    };
+    let mut reading = std::pin::pin!(reading);
+    let mut read = false;
+    let status = loop {
+        tokio::select! {
+            () = &mut reading, if !read => read = true,
+            status = child.wait() => break status.map_err(|e| format!("{program} stopped: {e}"))?,
+        }
+    };
+    if !read {
+        // Something it left running may hold its output open.
+        let _ = tokio::time::timeout(LAST_OUTPUT, reading).await;
+    }
+    let lines = kept.lock().unwrap().iter().cloned().collect();
+    Ok(if status.success() { Ok(()) } else { Err(lines) })
 }
 
 /// `Shop`, `Shop and Blog`, or `Shop, Blog and Docs`.

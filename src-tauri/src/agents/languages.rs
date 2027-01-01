@@ -3,7 +3,7 @@
 //! place can forget the versions; `crate::languages` decides which they are.
 
 use super::{AgentManager, Entry, Project};
-use crate::languages::{self, Choice, Language, Languages, LanguagesView, ProjectLanguage, Users, view::note_users};
+use crate::languages::{self, Choice, Language, Languages, LanguagesView, PhpSettings, PhpView, ProjectLanguage, Users, view::note_users};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -125,6 +125,23 @@ impl AgentManager {
         languages::check_picks(picks)?;
         let project = self.project(id)?;
         Ok(self.known_languages()?.project_view(picks, &project.path, &self.login_env()).await)
+    }
+
+    /// A Homebrew PHP's settings and extensions.
+    pub async fn php_view(&self, id: &str) -> Result<PhpView, String> {
+        self.known_languages()?.php_view(id, &self.login_env()).await
+    }
+
+    pub fn save_php(&self, id: &str, settings: PhpSettings) -> Result<(), String> {
+        self.known_languages()?.save_php(id, settings)
+    }
+
+    pub async fn add_php_extension(&self, id: &str, name: &str) -> Result<(), String> {
+        self.known_languages()?.add_php_extension(id, name, &self.login_env()).await
+    }
+
+    pub fn remove_php_extension(&self, id: &str, name: &str) -> Result<(), String> {
+        self.known_languages()?.remove_php_extension(id, name)
     }
 
     /// The arguments for the terminal's `shell`, so the versions in `env` stay first in it, and

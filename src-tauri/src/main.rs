@@ -866,6 +866,30 @@ async fn remove_language(manager: State<'_, Arc<AgentManager>>, language: String
     manager.remove_language(&language, &id, even_in_use).await
 }
 
+/// A Homebrew PHP's settings and extensions.
+#[tauri::command]
+async fn php_settings(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<languages::PhpView, String> {
+    manager.php_view(&id).await
+}
+
+/// Save a Homebrew PHP's settings, in a file of Vixen's own.
+#[tauri::command]
+fn save_php_settings(manager: State<Arc<AgentManager>>, id: String, settings: languages::PhpSettings) -> Result<(), String> {
+    manager.save_php(&id, settings)
+}
+
+/// Build an extension for a Homebrew PHP and load it in what Vixen runs.
+#[tauri::command]
+async fn add_php_extension(manager: State<'_, Arc<AgentManager>>, id: String, extension: String) -> Result<(), String> {
+    manager.add_php_extension(&id, &extension).await
+}
+
+/// Remove an extension Vixen added.
+#[tauri::command]
+fn remove_php_extension(manager: State<Arc<AgentManager>>, id: String, extension: String) -> Result<(), String> {
+    manager.remove_php_extension(&id, &extension)
+}
+
 /// What a project runs with of each language, with the picks on the screen.
 #[tauri::command]
 async fn project_languages(manager: State<'_, Arc<AgentManager>>, project_id: String, picks: languages::Picks) -> Result<Vec<languages::ProjectLanguage>, String> {
@@ -2680,6 +2704,10 @@ fn main() {
             install_language,
             update_language,
             remove_language,
+            php_settings,
+            save_php_settings,
+            add_php_extension,
+            remove_php_extension,
             project_languages,
             project_env,
             save_project_env,

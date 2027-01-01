@@ -1967,6 +1967,21 @@ h1 {
     margin-left: 0;
 }
 
+.php-limits {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px 16px;
+}
+
+#php-extensions .service-error {
+    margin-left: 0;
+}
+
+.php-loaded summary {
+    color: var(--muted);
+    font-size: calc(12px * var(--text-scale));
+}
+
 .project-language {
     display: flex;
     flex-direction: column;

@@ -14,6 +14,7 @@
 mod asked;
 mod found;
 pub mod homebrew;
+pub mod php;
 #[cfg(test)]
 mod real_tests;
 pub mod shell;
@@ -22,6 +23,7 @@ pub mod view;
 
 pub use asked::Ask;
 pub use found::{Found, Places, Source};
+pub use php::{PhpSettings, PhpView};
 pub use view::{LanguagesView, ProjectLanguage, Users};
 
 use crate::agents::shell_env;
@@ -219,11 +221,13 @@ pub struct Languages {
     dir: PathBuf,
     said: Mutex<Said>,
     homebrew: homebrew::Homebrew,
+    /// Where PHP's extensions come from.
+    pecl: String,
 }
 
 impl Languages {
     pub fn new(places: Places, dir: PathBuf) -> Self {
-        Self { places, dir, said: Mutex::default(), homebrew: homebrew::Homebrew::default() }
+        Self { places, dir, said: Mutex::default(), homebrew: homebrew::Homebrew::default(), pecl: php::PECL.into() }
     }
 
     /// The languages of this Mac, with Homebrew where it is.
@@ -317,6 +321,9 @@ impl Languages {
         let mut folders = Vec::new();
         let mut languages = Vec::new();
         for choice in &choices {
+            if let Outcome::Found(found) | Outcome::ShellFits(_, Some(found)) = &choice.outcome {
+                self.add_php_settings(found, &mut env)?;
+            }
             if let Outcome::Found(found) = &choice.outcome {
                 folders.extend(self.folders_of(found)?);
                 languages.push(choice.language);
