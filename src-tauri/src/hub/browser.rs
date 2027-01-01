@@ -10,6 +10,7 @@ use crate::browser::size::Size;
 use crate::engine::Attachment;
 use crate::engine::tools::{Outcome, Spec, fail};
 use serde_json::{Value, json};
+use std::path::Path;
 
 pub const DEFS: &[Def] = &[
     Def {
@@ -84,6 +85,18 @@ pub const DEFS: &[Def] = &[
         read_only: false,
     },
     Def {
+        name: "browser_upload",
+        description: "Fill a file field with files from the folder you work in, by its ref or that of the button that asks for them. They replace what it held. Returns the new outline.",
+        schema: || {
+            json!({"type": "object", "properties": {
+                "ref": {"type": "string", "description": "Such as e12."},
+                "element": {"type": "string", "description": "What it is in a few words, for the user following along."},
+                "files": {"type": "array", "items": {"type": "string"}, "description": "Their paths."}
+            }, "required": ["ref", "files"]})
+        },
+        read_only: false,
+    },
+    Def {
         name: "browser_press",
         description: "Press a key on whatever has focus: Enter, Tab, Escape, Backspace, Delete, Space, the arrow keys, Home, End, PageUp or PageDown. Returns the new outline.",
         schema: || json!({"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}),
@@ -116,7 +129,7 @@ pub const DEFS: &[Def] = &[
 ];
 
 /// For the agent's system prompt.
-pub const INSTRUCTIONS: &str = "\n- browser_open opens a page in a headless browser of your own; browser_click, browser_hover, browser_type, browser_select and browser_press act on elements by the refs its outline shows, and browser_console shows what the page logged. browser_size shows pages as a tablet or phone does; check a change to a page's layout there too. Use them to try a change end to end the way a person would: start the app with dev_server, open it, go through the flow, and follow mail it sends with mail_wait.\
+pub const INSTRUCTIONS: &str = "\n- browser_open opens a page in a headless browser of your own; browser_click, browser_hover, browser_type, browser_select, browser_upload and browser_press act on elements by the refs its outline shows, and browser_console shows what the page logged. browser_size shows pages as a tablet or phone does; check a change to a page's layout there too. Use them to try a change end to end the way a person would: start the app with dev_server, open it, go through the flow, and follow mail it sends with mail_wait.\
     \n- When you change how a page looks, let the user compare. Before your first edit, start the app with dev_server, open the page and call browser_screenshot with before set to a short name for it, such as “Checkout”. Once you're done, open it again and call browser_screenshot with after set to the same name, with the page in the same state, at the same size and with the same full_page. Do this for each page the change shows on, up to about five. Skip it when your model can't see images, the app can't run or nothing visible changes.";
 
 pub fn offered(hub: &Hub) -> bool {
@@ -204,11 +217,22 @@ pub async fn screenshot_for(hub: &Hub, owner: &str, input: &Value, with_agent: b
 
 pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Result<String, String> {
     let app = hub.agents().and_then(|agents| agents.agent(agent).ok()).and_then(|found| found.env.url());
-    call_for(hub, agent, app.as_deref(), name, input).await
+    // Its worktree, or the project's own folder while it only looks.
+    let folder = hub.agents().and_then(|agents| agents.rules_for(agent)).map(|(_, folder)| folder);
+    call_for(hub, agent, Workplace { app: app.as_deref(), folder: folder.as_deref() }, name, input).await
 }
 
-/// A browser tool on `owner`'s tab, where a path opens on `app`.
-pub async fn call_for(hub: &Hub, owner: &str, app: Option<&str>, name: &str, input: &Value) -> Result<String, String> {
+/// Where whoever uses the browser works.
+#[derive(Clone, Copy)]
+pub struct Workplace<'a> {
+    /// The address of its app, on which a path opens.
+    pub app: Option<&'a str>,
+    /// The folder uploads come from, and never from outside.
+    pub folder: Option<&'a Path>,
+}
+
+/// A browser tool on `owner`'s tab.
+pub async fn call_for(hub: &Hub, owner: &str, workplace: Workplace<'_>, name: &str, input: &Value) -> Result<String, String> {
     let browser = hub.browser().ok_or("The browser isn't available in this Vixen.")?;
     let text = |key: &str| input[key].as_str().map(str::trim).unwrap_or_default().to_string();
     let reference = || {
@@ -218,7 +242,7 @@ pub async fn call_for(hub: &Hub, owner: &str, app: Option<&str>, name: &str, inp
     let open_tab = || browser.open_tab(owner).ok_or("No page is open. Open one with browser_open first.".to_string());
     match name {
         "browser_open" => {
-            let url = address(&text("url"), app)?;
+            let url = address(&text("url"), workplace.app)?;
             browser.tab(owner).await?.open(&url).await
         }
         "browser_size" => {
@@ -233,6 +257,11 @@ pub async fn call_for(hub: &Hub, owner: &str, app: Option<&str>, name: &str, inp
         "browser_hover" => open_tab()?.hover(&reference()?).await,
         "browser_type" => open_tab()?.type_text(&reference()?, input["text"].as_str().unwrap_or_default(), input["submit"].as_bool().unwrap_or(false)).await,
         "browser_select" => open_tab()?.select(&reference()?, &text("option")).await,
+        "browser_upload" => {
+            let (tab, reference) = (open_tab()?, reference()?);
+            let folder = workplace.folder.ok_or("Vixen doesn't know which project's files to take. Pass project.")?;
+            tab.upload(&reference, browser.copies(folder, files(input)?).await?).await
+        }
         "browser_press" => open_tab()?.press(&text("key")).await,
         "browser_console" => Ok(open_tab()?.console()),
         "browser_close" => Ok(if browser.close_tab(owner).await { "Closed the tab; its cookies are gone." } else { "No tab was open." }.to_string()),
@@ -240,9 +269,25 @@ pub async fn call_for(hub: &Hub, owner: &str, app: Option<&str>, name: &str, inp
     }
 }
 
+/// The paths a `browser_upload` call names.
+fn files(input: &Value) -> Result<Vec<String>, String> {
+    let paths: Option<Vec<String>> = input["files"].as_array().map(|paths| paths.iter().filter_map(Value::as_str).map(str::to_string).collect());
+    paths
+        .filter(|paths| !paths.is_empty() && paths.len() == input["files"].as_array().map_or(0, Vec::len) && paths.iter().all(|path| !path.trim().is_empty()))
+        .ok_or_else(|| "files is required: a list of paths in the folder you work in, such as [\"tests/photo.png\"].".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_upload_names_its_files_in_a_list() {
+        assert_eq!(files(&json!({"files": ["a.png", "b/c.png"]})).unwrap(), ["a.png", "b/c.png"]);
+        for wrong in [json!({}), json!({"files": "a.png"}), json!({"files": []}), json!({"files": ["a.png", 1]}), json!({"files": [" "]})] {
+            assert!(files(&wrong).unwrap_err().contains("a list of paths"), "{wrong}");
+        }
+    }
 
     #[test]
     fn addresses_are_completed_the_way_people_type_them() {

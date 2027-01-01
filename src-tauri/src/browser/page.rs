@@ -6,6 +6,7 @@ use super::cdp::{Connection, Event};
 use super::pane::{Pane, SHARPNESS, close_opened};
 use super::size::{Device, FINGERS, Size};
 use super::snapshot;
+use super::uploads::Copies;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -25,12 +26,19 @@ const TAP_REACTION: Duration = Duration::from_millis(450);
 /// How long a request may stay unanswered before Vixen stops waiting for it: a long poll or
 /// a hung request would otherwise hold up every later open and click for the whole timeout.
 const STUCK: Duration = Duration::from_secs(5);
+/// How long a page may take to ask for files once its upload button is clicked.
+const CHOOSER_TIMEOUT: Duration = Duration::from_secs(3);
 /// The same for hovering: a tooltip commonly waits up to 700 milliseconds before it shows.
 const HOVER_REACTION: Duration = Duration::from_millis(850);
 /// JPEG quality of screenshots: sharp enough to read text, small enough for a model.
 const SCREENSHOT_QUALITY: u8 = 80;
 /// The most log lines kept between reads.
 const MAX_LOG: usize = 200;
+/// The file fields a page doesn't show, each with what it's called: pages commonly put a button or
+/// label of their own in its place, and the accessibility tree leaves them out.
+const HIDDEN_FILE_FIELDS: &str = "[...document.querySelectorAll('input[type=file]:not(:disabled)')].map((field) => [field, (field.labels?.[0]?.innerText || field.getAttribute('aria-label') || field.name || field.id || '').trim().replace(/\\s+/g, ' ').slice(0, 80)]).filter(([field]) => !field.checkVisibility({ visibilityProperty: true }) || field.closest('[aria-hidden=true]'))";
+/// The most of them the outline names.
+const MAX_HIDDEN_FIELDS: usize = 5;
 /// The keys `press` knows: name, DOM code, Windows key code, and the text it types.
 const KEYS: &[(&str, &str, i64, &str)] = &[
     ("Enter", "Enter", 13, "\r"),
@@ -65,6 +73,16 @@ struct Activity {
     quiet_since: Instant,
     /// The address of the window the page opened last, since the last action started.
     opened: Option<String>,
+    /// What the page asked files for last, since the last upload started.
+    chooser: Option<Chooser>,
+}
+
+/// A page asking for files.
+#[derive(Clone, Copy)]
+struct Chooser {
+    /// The file field they're for; None when the page asked without one.
+    field: Option<i64>,
+    multiple: bool,
 }
 
 /// A request the page is waiting on.
@@ -113,6 +131,9 @@ pub struct Page {
     /// size it says. False while a change is halfway: one that failed or was given up leaves it
     /// so, and whoever takes it next puts `size` back in full first (see `in_size`).
     sizing: tokio::sync::Mutex<bool>,
+    /// What its file fields hold, kept for as long as the page may read it. Held while a page is
+    /// asked what it wants files for, so two uploads can't answer each other's question.
+    uploads: tokio::sync::Mutex<Vec<Copies>>,
 }
 
 impl Page {
@@ -147,6 +168,7 @@ impl Page {
                 requests: HashMap::new(),
                 quiet_since: Instant::now(),
                 opened: None,
+                chooser: None,
             })),
             changed: Arc::new(Notify::new()),
             last_used: Mutex::new(Instant::now()),
@@ -154,6 +176,7 @@ impl Page {
             user_agent: user_agent.to_string(),
             size: Mutex::new(Size::default()),
             sizing: tokio::sync::Mutex::new(false),
+            uploads: tokio::sync::Mutex::new(Vec::new()),
         });
         page.watch(connection.listen(&session));
         if let Err(error) = page.set_up().await {
@@ -334,6 +357,7 @@ impl Page {
             // Under the page's address, above what's on it.
             outline = outline.replacen("\n\n", &format!("\nSize: {size}\n\n"), 1);
         }
+        outline.push_str(&self.hidden_file_fields().await);
         let errors = self.activity.lock().unwrap().unread_errors;
         if errors > 0 {
             outline.push_str(&format!(
@@ -343,6 +367,22 @@ impl Page {
             ));
         }
         Ok(outline)
+    }
+
+    /// The line of the outline with refs for the page's hidden file fields; empty when it has none.
+    async fn hidden_file_fields(&self) -> String {
+        let evaluate =
+            async |expression: String, by_value: bool| self.call("Runtime.evaluate", json!({ "expression": expression, "returnByValue": by_value })).await.unwrap_or_default();
+        let names = evaluate(format!("({HIDDEN_FILE_FIELDS}).map(([, name]) => name)"), true).await;
+        let mut fields = Vec::new();
+        for (index, name) in names["result"]["value"].as_array().into_iter().flatten().take(MAX_HIDDEN_FIELDS).enumerate() {
+            let field = evaluate(format!("({HIDDEN_FILE_FIELDS})[{index}]?.[0]"), false).await;
+            let described = self.call("DOM.describeNode", json!({ "objectId": field["result"]["objectId"] })).await.unwrap_or_default();
+            if let Some(id) = described["node"]["backendNodeId"].as_u64() {
+                fields.push(format!("{} [ref=e{id}]", name.as_str().filter(|name| !name.is_empty()).map_or_else(|| "(no name)".into(), |name| format!("\"{name}\""))));
+            }
+        }
+        if fields.is_empty() { String::new() } else { format!("\n\nHidden file fields, for browser_upload: {}", fields.join(", ")) }
     }
 
     /// Click the middle of the element, as a person would; on a touch screen that's a tap.
@@ -427,6 +467,51 @@ impl Page {
             "" => self.after_action(before).await,
             "not a select" => Err(format!("{reference} isn't a select box. Click it, then click the option instead.")),
             other => Err(format!("{reference} has no option “{option}”. Its options: {}.", other.trim_start_matches("no option: "))),
+        }
+    }
+
+    /// Put files in a file field, or in the one that clicking the element asks files for: most
+    /// pages hide the field itself behind a button or label of their own.
+    pub async fn upload(&self, reference: &str, copies: Copies) -> Result<String, String> {
+        self.touch();
+        let node = node_id(reference)?;
+        let described = self.call("DOM.describeNode", json!({ "backendNodeId": node })).await.map_err(|error| stale_or(reference, error))?;
+        let mut uploads = self.uploads.lock().await;
+        let before = self.start_action();
+        let chooser = match file_field(&described["node"]) {
+            Some((_, true)) => return Err(format!("{reference} is disabled, so it takes no files yet.")),
+            Some((multiple, false)) => Chooser { field: Some(node), multiple },
+            None => self.ask_for_files(reference).await?,
+        };
+        if copies.files.len() > 1 && !chooser.multiple {
+            return Err(format!("{reference} takes one file. Upload the one it's for."));
+        }
+        let field = chooser.field.ok_or_else(|| format!("{reference} asks for files in a way Vixen can't answer: without a file field."))?;
+        let files = json!(copies.files);
+        // Kept before Chrome hears of them: given up halfway, the page may hold them all the same.
+        uploads.push(copies);
+        self.call("DOM.setFileInputFiles", json!({ "files": files, "backendNodeId": field })).await.map_err(|error| stale_or(reference, error))?;
+        drop(uploads);
+        self.after_action(before).await
+    }
+
+    /// Click the element and wait for the page to ask for files.
+    async fn ask_for_files(&self, reference: &str) -> Result<Chooser, String> {
+        // Left on from here: without it, Chrome only drops the question.
+        self.call("Page.setInterceptFileChooserDialog", json!({ "enabled": true })).await?;
+        let (x, y) = self.place(reference, "clicked").await?;
+        self.activity.lock().unwrap().chooser = None;
+        self.click_at(x, y).await?;
+        let started = Instant::now();
+        loop {
+            let notified = self.changed.notified();
+            if let Some(chooser) = self.activity.lock().unwrap().chooser.take() {
+                return Ok(chooser);
+            }
+            if started.elapsed() >= CHOOSER_TIMEOUT {
+                return Err(format!("{reference} was clicked, but the page asked for no file. Take a new snapshot, and use the ref of its file field or upload button."));
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(100), notified).await;
         }
     }
 
@@ -537,6 +622,7 @@ fn record(activity: &mut Activity, main_frame: &str, event: &Event) {
         }
         "Page.loadEventFired" => activity.loads += 1,
         "Page.windowOpen" => activity.opened = Some(text(&params["url"])),
+        "Page.fileChooserOpened" => activity.chooser = Some(Chooser { field: params["backendNodeId"].as_i64(), multiple: params["mode"] == "selectMultiple" }),
         "Network.requestWillBeSent" => {
             // These stay open on purpose; waiting for them would never end.
             if !matches!(params["type"].as_str(), Some("EventSource" | "WebSocket" | "Ping")) {
@@ -610,6 +696,15 @@ fn stale_or(reference: &str, error: String) -> String {
     } else {
         error
     }
+}
+
+/// For a file field, as `DOM.describeNode` tells of it: whether it takes several files, and
+/// whether it's disabled. None for any other element.
+fn file_field(node: &Value) -> Option<(bool, bool)> {
+    let attributes: Vec<&str> = node["attributes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let value = |name: &str| attributes.chunks(2).find(|pair| pair[0].eq_ignore_ascii_case(name)).map(|pair| pair.get(1).copied().unwrap_or_default());
+    let is_field = node["nodeName"] == "INPUT" && value("type").is_some_and(|kind| kind.eq_ignore_ascii_case("file"));
+    is_field.then(|| (value("multiple").is_some(), value("disabled").is_some()))
 }
 
 /// What `Emulation.setTouchEmulationEnabled` takes for `device`.
@@ -812,6 +907,7 @@ pub(super) mod tests {
             requests: HashMap::new(),
             quiet_since: Instant::now(),
             opened: None,
+            chooser: None,
         }
     }
 
@@ -893,6 +989,15 @@ pub(super) mod tests {
         let long_ago = Instant::now().checked_sub(STUCK + Duration::from_secs(1)).expect("the clock has run longer than that");
         seen.requests.get_mut("hung").expect("it was sent").started = long_ago;
         assert!(!seen.waiting(), "a request unanswered for longer than STUCK isn't waited for");
+    }
+
+    #[test]
+    fn a_file_field_is_told_from_other_elements() {
+        let input = |attributes: Value| json!({ "nodeName": "INPUT", "attributes": attributes });
+        assert_eq!(file_field(&input(json!(["type", "file", "multiple", ""]))), Some((true, false)));
+        assert_eq!(file_field(&input(json!(["name", "multiple", "type", "FILE", "disabled", ""]))), Some((false, true)), "a name isn't an attribute");
+        assert_eq!(file_field(&input(json!(["type", "text"]))), None);
+        assert_eq!(file_field(&json!({ "nodeName": "BUTTON" })), None);
     }
 
     #[test]

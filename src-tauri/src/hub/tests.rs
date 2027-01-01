@@ -280,6 +280,7 @@ async fn the_browser_tools_are_offered_once_vixen_has_a_browser_and_looking_neve
         "browser_snapshot",
         "browser_click",
         "browser_hover",
+        "browser_upload",
         "browser_type",
         "browser_select",
         "browser_press",
@@ -299,6 +300,7 @@ async fn the_browser_tools_are_offered_once_vixen_has_a_browser_and_looking_neve
     let shot = tools::call(&hub, "agent-1", "browser_screenshot", &json!({})).await;
     assert!(shot.is_error && shot.image.is_none(), "{}", shot.output);
     assert_eq!(tools::decide("default", "browser_click", &json!({"ref": "e1"})), Decision::Ask);
+    assert_eq!(tools::decide("default", "browser_upload", &json!({"ref": "e1", "files": ["a.png"]})), Decision::Ask);
     assert_eq!(tools::decide("auto", "browser_open", &json!({"url": "/"})), Decision::Allow);
 
     // Looking at a page that was never opened doesn't start the browser.

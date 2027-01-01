@@ -801,6 +801,10 @@ pub fn tool_summary(name: &str, input: &Value, worktree: &str) -> String {
             if input["submit"].as_bool().unwrap_or(false) { format!("{typed}, then Enter") } else { typed }
         }
         "browser_select" => format!("{} in {}", field("option"), element(input)),
+        "browser_upload" => {
+            let files: Vec<String> = input["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|path| relative_path(path, worktree)).collect();
+            format!("{} into {}", files.join(", "), element(input))
+        }
         "browser_press" => field("key"),
         "browser_size" => match (input["width"].as_u64(), input["height"].as_u64()) {
             (None, None) => field("size"),
@@ -1232,6 +1236,10 @@ mod tests {
         assert_eq!(tool_summary("browser_select", &json!({"ref": "e5", "option": "Pro"}), "/w"), "Pro in e5");
         assert_eq!(tool_summary("browser_screenshot", &json!({"full_page": true}), "/w"), "Whole page");
         assert_eq!(tool_summary("browser_screenshot", &json!({"before": "Checkout", "full_page": true}), "/w"), "Checkout, before");
+        assert_eq!(
+            tool_summary("browser_upload", &json!({"ref": "e7", "element": "photo field", "files": ["/w/tests/cat.png", "dog.png"]}), "/w"),
+            "tests/cat.png, dog.png into photo field"
+        );
         assert_eq!(tool_summary("browser_size", &json!({"size": "phone"}), "/w"), "phone");
         assert_eq!(tool_summary("browser_size", &json!({"size": "phone", "width": 320}), "/w"), "phone, 320 wide");
         assert_eq!(tool_summary("browser_snapshot", &json!({}), "/w"), "browser_snapshot");

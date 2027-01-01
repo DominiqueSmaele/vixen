@@ -7897,6 +7897,40 @@ async fn real_browser_screenshots_reach_the_model_and_claude_code() {
 
 #[tokio::test]
 #[ignore = "starts a real browser: npm run test:browser"]
+async fn real_browser_uploads_only_files_from_the_agents_own_worktree() {
+    let site = crate::browser::tests::site().await;
+    let fixture = Fixture::new("browser-upload");
+    let (hub, port) = with_hub(&fixture, false).await;
+    hub.set_browser(crate::browser::tests::real_browser());
+    let mut settings = fixture.manager.project(&fixture.project.id).unwrap().settings;
+    settings.rules.deny = vec!["Read(.env)".into()];
+    fixture.manager.save_project_settings(&fixture.project.id, settings).unwrap();
+    let id = fixture.manager.create(&fixture.project.id, "Try the upload").unwrap().agent.id;
+    let worktree = fixture.wait_for(&id, AgentStatus::Idle).await.agent.worktree;
+    std::fs::write(worktree.join("cat.txt"), "a cat").unwrap();
+    std::fs::write(worktree.join(".env"), "KEY=1").unwrap();
+    std::os::unix::fs::symlink(&fixture.project.path, worktree.join("checkout")).unwrap();
+    let token = hub.token_for(&id);
+    let call = async |name: &str, arguments: Value| {
+        let answer = mcp(port, &token, "tools/call", json!({ "name": name, "arguments": arguments })).await;
+        (answer["result"]["isError"] == true, answer["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string())
+    };
+    let (_, page) = call("browser_open", json!({ "url": format!("{site}/upload") })).await;
+    let field = page.split("\"Add pictures\" [ref=").nth(1).and_then(|rest| rest.split(']').next()).unwrap().to_string();
+    let first = std::fs::read_dir(&fixture.project.path).unwrap().flatten().find(|entry| entry.path().is_file()).unwrap().file_name();
+    let through_link = format!("checkout/{}", first.to_string_lossy());
+    for (files, problem) in [(json!([through_link]), "outside the project"), (json!(["cat.txt", "/etc/hosts"]), "outside the project"), (json!(["cat.txt", ".env"]), "Read(.env)")]
+    {
+        let (failed, said) = call("browser_upload", json!({ "ref": field, "files": files })).await;
+        assert!(failed && said.contains(problem), "{files}: {said}");
+    }
+    let (failed, said) = call("browser_upload", json!({ "ref": field, "files": ["cat.txt"] })).await;
+    assert!(!failed && said.contains("Holds cat.txt (a cat)"), "{said}");
+    hub.browser().unwrap().stop().await;
+}
+
+#[tokio::test]
+#[ignore = "starts a real browser: npm run test:browser"]
 async fn real_browser_before_and_after_pictures_are_kept_to_compare() {
     let site = crate::browser::tests::site().await;
     let api = MockApi::start(vec![

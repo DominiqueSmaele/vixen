@@ -281,6 +281,7 @@ for (const name of [
     'browser_hover',
     'browser_type',
     'browser_select',
+    'browser_upload',
     'browser_press',
     'browser_screenshot',
     'browser_console',

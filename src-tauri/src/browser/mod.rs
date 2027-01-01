@@ -10,6 +10,7 @@ pub mod page;
 pub mod pane;
 pub mod size;
 mod snapshot;
+pub mod uploads;
 
 use page::Page;
 use serde::Serialize;
@@ -288,6 +289,13 @@ impl Browser {
         Ok(tab)
     }
 
+    /// Copies of the files at `paths` inside `root`, for a page's file field.
+    pub async fn copies(&self, root: &std::path::Path, paths: Vec<String>) -> Result<uploads::Copies, String> {
+        let (dir, root) = (self.dir.clone(), root.to_path_buf());
+        // Not on the runtime: a video takes a while.
+        tokio::task::spawn_blocking(move || uploads::copy(&dir, &root, &paths)).await.map_err(|e| format!("Vixen couldn't copy the files for the browser: {e}"))?
+    }
+
     /// Forget the size `owner` picked: it's gone for good.
     pub fn forget_size(&self, owner: &str) {
         self.sizes.lock().unwrap().remove(owner);
@@ -308,6 +316,7 @@ impl Browser {
 
     async fn launch(&self, program: &std::path::Path) -> Result<Running, String> {
         let generation = PROFILES.fetch_add(1, Ordering::Relaxed);
+        uploads::clear_leftovers(&self.dir);
         let profile = std::env::temp_dir().join(format!("vixen-browser-{}-{generation}", std::process::id()));
         let _ = std::fs::remove_dir_all(&profile);
         let pipe_error = |e: std::io::Error| format!("Couldn't start the browser: {e}");

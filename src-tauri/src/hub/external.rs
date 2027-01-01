@@ -6,7 +6,8 @@
 //! - Which project a call is about comes from its `project` argument (a folder or a name), or
 //!   else the folder the coding agent says it works in. A task's worktree is never one.
 //! - Mail and webhooks: only what no task's app got. Services and databases: Vixen's own.
-//! - The code map and the browser work on the project's checkout and the address its `.env` gives.
+//! - The code map and the browser work on the project's checkout and the address its `.env` gives;
+//!   files to upload come from that checkout only.
 //! - A dev server or a database of its own needs a task: those calls say so.
 //!
 //! None of these take an agent id, so the token can never act as one of Vixen's agents.
@@ -205,7 +206,8 @@ pub(super) async fn call(hub: &Hub, directory: Option<&str>, name: &str, input: 
         },
         _ if browser::is_browser_tool(name) && browser::offered(hub) => {
             let app = project.as_ref().ok().and_then(app_url);
-            browser::call_for(hub, &tab_owner(project.as_ref().ok()), app.as_deref(), name, input).await
+            let folder = project.as_ref().ok().map(|project| project.path.as_path());
+            browser::call_for(hub, &tab_owner(project.as_ref().ok()), browser::Workplace { app: app.as_deref(), folder }, name, input).await
         }
         _ => Err(format!("There is no Vixen tool called {name}.")),
     };

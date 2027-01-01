@@ -71,6 +71,16 @@ pub(crate) async fn site() -> String {
                  <button id=\"help\">Help</button><p id=\"tip\"></p>
                  <script>document.getElementById('help').addEventListener('pointerenter', () => setTimeout(() => { document.getElementById('tip').textContent = 'Call us any time'; }, 700));</script>",
             ),
+            "/upload" => html(
+                "<title>Upload</title><label>Photo <input type=\"file\"></label>
+                 <label for=\"many\" style=\"display:block\">Add pictures</label><input id=\"many\" type=\"file\" multiple hidden>
+                 <button onclick=\"document.getElementById('cv').click()\">Attach your CV</button><input id=\"cv\" type=\"file\" style=\"display:none\">
+                 <button>Save</button><input type=\"file\" aria-label=\"Later\" disabled><p id=\"held\"></p>
+                 <script>document.addEventListener('change', async (event) => {
+                   const held = []; for (const file of event.target.files) held.push(file.name + ' (' + await file.text() + ')');
+                   document.getElementById('held').textContent = 'Holds ' + held.join(' and ');
+                 });</script>",
+            ),
             // A server that hangs, or a long poll: it never answers while the test runs.
             "/never" => {
                 tokio::time::sleep(Duration::from_secs(600)).await;
@@ -297,6 +307,64 @@ async fn real_browser_hovers_to_open_a_menu_or_tooltip_and_the_menu_can_then_be_
     let menu = tab.hover(&reference(&tip, "button \"Products\"")).await.unwrap();
     assert!(tab.click(&reference(&menu, "link \"Shoes\"")).await.unwrap().contains("Signed out"));
     browser.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "starts a real browser: npm run test:browser"]
+async fn real_browser_puts_files_in_a_field_also_when_a_button_or_label_hides_it() {
+    let (browser, base) = (real_browser(), site().await);
+    let root = std::env::temp_dir().join(format!("vixen-real-upload-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    for (name, holds) in [("cat.txt", "a cat"), ("dog.txt", "a dog")] {
+        std::fs::write(root.join(name), holds).unwrap();
+    }
+    let copies = |names: &[&str]| browser.copies(&root, names.iter().map(ToString::to_string).collect());
+    let tab = browser.tab("agent-1").await.unwrap();
+    let outline = tab.open(&format!("{base}/upload")).await.unwrap();
+    let find = |text: &str| reference(&outline, text);
+    // Neither the field nor its label is in the accessibility tree.
+    let hidden = outline.lines().last().unwrap();
+    assert!(hidden.starts_with("Hidden file fields, for browser_upload: \"Add pictures\" [ref=e") && hidden.contains(", \"cv\" [ref=e"), "{outline}");
+    let label = reference(hidden, "Add pictures");
+
+    // On a phone the button is tapped rather than clicked.
+    for size in [Size::default(), Size::of(Device::Phone)] {
+        tab.set_size(size).await.unwrap();
+        for (field, names, held) in [
+            (find("button \"Photo"), vec!["cat.txt"], "Holds cat.txt (a cat)"),
+            (label.clone(), vec!["cat.txt", "dog.txt"], "Holds cat.txt (a cat) and dog.txt (a dog)"),
+            (find("button \"Attach your CV\""), vec!["dog.txt"], "Holds dog.txt (a dog)"),
+        ] {
+            let after = tab.upload(&field, copies(&names).await.unwrap()).await.unwrap();
+            assert!(after.contains(held), "no “{held}” in:\n{after}");
+        }
+    }
+    for (field, names, problem) in [
+        (find("button \"Photo"), vec!["cat.txt", "dog.txt"], "takes one file"),
+        (find("button \"Attach your CV\""), vec!["cat.txt", "dog.txt"], "takes one file"),
+        (find("button \"Save\""), vec!["cat.txt"], "asked for no file"),
+        (find("button \"Later\""), vec!["cat.txt"], "is disabled"),
+    ] {
+        let error = tab.upload(&field, copies(&names).await.unwrap()).await.unwrap_err();
+        assert!(error.contains(problem), "{error}");
+    }
+
+    // Two at once: neither gets the other's.
+    let (first, second) = (copies(&["cat.txt"]).await.unwrap(), copies(&["dog.txt"]).await.unwrap());
+    let (cv, pictures) = (find("button \"Attach your CV\""), label.clone());
+    let (first, second) = tokio::join!(tab.upload(&cv, first), tab.upload(&pictures, second));
+    first.and(second).unwrap();
+    let names = "['cv', 'many'].map((id) => document.getElementById(id).files[0].name).join()";
+    let held = tab.call("Runtime.evaluate", serde_json::json!({ "expression": names, "returnByValue": true })).await.unwrap();
+    assert_eq!(held["result"]["value"], "cat.txt,dog.txt");
+
+    let folder = browser.dir.join(format!(".uploads-{}", std::process::id()));
+    assert!(std::fs::read_dir(&folder).unwrap().count() > 0, "kept while the page may read them");
+    drop(tab);
+    browser.stop().await;
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0, "gone with the tab");
+    let _ = std::fs::remove_dir_all(&folder);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// The width in pixels of a screenshot of `tab`, and the size it says it's of.
