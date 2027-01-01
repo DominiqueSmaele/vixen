@@ -6,6 +6,7 @@ use super::Hub;
 use super::team::Def;
 use crate::agents::comparison::Compared;
 use crate::agents::stream::SCREENSHOT_SAVED;
+use crate::browser::size::Size;
 use crate::engine::Attachment;
 use crate::engine::tools::{Outcome, Spec, fail};
 use serde_json::{Value, json};
@@ -16,6 +17,18 @@ pub const DEFS: &[Def] = &[
         description: "Open a page in your own headless browser (it keeps cookies between calls) and wait for it to load. Returns the page as an outline: elements you can act on carry a ref such as [ref=e12]. A path such as /login opens on this worktree's app; start the app with dev_server first.",
         schema: || json!({"type": "object", "properties": {"url": {"type": "string", "description": "A full URL, or a path on this worktree's app."}}, "required": ["url"]}),
         read_only: false,
+    },
+    Def {
+        name: "browser_size",
+        description: "Show pages in your tab at another size from now on: desktop (1280×800), tablet (820×1180) or phone (390×844). Tablet and phone have a touch screen and a mobile browser. Returns the new outline.",
+        schema: || {
+            json!({"type": "object", "properties": {
+                "size": {"type": "string", "enum": ["desktop", "tablet", "phone"]},
+                "width": {"type": "integer", "description": "Instead of the size's own, 200 to 4000."},
+                "height": {"type": "integer", "description": "Instead of the size's own, 200 to 4000."}
+            }, "required": ["size"]})
+        },
+        read_only: true,
     },
     Def {
         name: "browser_snapshot",
@@ -92,8 +105,8 @@ pub const DEFS: &[Def] = &[
 ];
 
 /// For the agent's system prompt.
-pub const INSTRUCTIONS: &str = "\n- browser_open opens a page in a headless browser of your own; browser_click, browser_type, browser_select and browser_press act on elements by the refs its outline shows, and browser_console shows what the page logged. Use them to try a change end to end the way a person would: start the app with dev_server, open it, go through the flow, and follow mail it sends with mail_wait.\
-    \n- When you change how a page looks, let the user compare. Before your first edit, start the app with dev_server, open the page and call browser_screenshot with before set to a short name for it, such as “Checkout”. Once you're done, open it again and call browser_screenshot with after set to the same name, with the page in the same state and the same full_page. Do this for each page the change shows on, up to about five. Skip it when your model can't see images, the app can't run or nothing visible changes.";
+pub const INSTRUCTIONS: &str = "\n- browser_open opens a page in a headless browser of your own; browser_click, browser_type, browser_select and browser_press act on elements by the refs its outline shows, and browser_console shows what the page logged. browser_size shows pages as a tablet or phone does; check a change to a page's layout there too. Use them to try a change end to end the way a person would: start the app with dev_server, open it, go through the flow, and follow mail it sends with mail_wait.\
+    \n- When you change how a page looks, let the user compare. Before your first edit, start the app with dev_server, open the page and call browser_screenshot with before set to a short name for it, such as “Checkout”. Once you're done, open it again and call browser_screenshot with after set to the same name, with the page in the same state, at the same size and with the same full_page. Do this for each page the change shows on, up to about five. Skip it when your model can't see images, the app can't run or nothing visible changes.";
 
 pub fn offered(hub: &Hub) -> bool {
     hub.browser().is_some()
@@ -145,22 +158,22 @@ pub async fn screenshot_for(hub: &Hub, owner: &str, input: &Value, with_agent: b
         Ok(compared) => compared.filter(|_| with_agent),
         Err(error) => return fail(error),
     };
-    let taken = async {
+    let taken: Result<(Attachment, Size), String> = async {
         let tab = hub.browser().and_then(|browser| browser.open_tab(owner)).ok_or("No page is open. Open one with browser_open first.")?;
-        let jpeg = tab.screenshot(input["full_page"].as_bool().unwrap_or(false)).await?;
+        let (jpeg, size) = tab.screenshot(input["full_page"].as_bool().unwrap_or(false)).await?;
         if with_agent && let Some(agents) = hub.agents() {
-            return agents.store_screenshot(owner, &jpeg);
+            return Ok((agents.store_screenshot(owner, &jpeg)?, size));
         }
         let name: String = owner.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect();
         let path = std::env::temp_dir().join(format!("vixen-screenshot-{name}-{}-{}.jpg", std::process::id(), super::random_token()));
         std::fs::write(&path, &jpeg).map_err(|e| format!("Vixen couldn't save the screenshot: {e}"))?;
-        Ok(Attachment { media_type: "image/jpeg".into(), path })
+        Ok((Attachment { media_type: "image/jpeg".into(), path }, size))
     }
     .await;
     match taken {
-        Ok(image) => {
+        Ok((image, size)) => {
             let mut output = format!("{SCREENSHOT_SAVED}{}\n", image.path.display());
-            if let Some(compared) = compared {
+            if let Some(compared) = compared.map(|compared| compared.at(size)) {
                 output.push_str(&compared.note());
                 output.push('\n');
                 let entries = hub.agents().and_then(|agents| agents.transcript(owner).ok()).unwrap_or_default();
@@ -168,6 +181,8 @@ pub async fn screenshot_for(hub: &Hub, owner: &str, input: &Value, with_agent: b
                     output.push_str(&unmatched);
                     output.push('\n');
                 }
+            } else {
+                output.push_str(&format!("Size: {size}.\n"));
             }
             output.push_str("The picture follows.");
             Outcome { output, is_error: false, image: Some(image) }
@@ -194,6 +209,13 @@ pub async fn call_for(hub: &Hub, owner: &str, app: Option<&str>, name: &str, inp
         "browser_open" => {
             let url = address(&text("url"), app)?;
             browser.tab(owner).await?.open(&url).await
+        }
+        "browser_size" => {
+            let size = Size::asked(input)?;
+            match browser.set_size(owner, size).await? {
+                Some(tab) => Ok(format!("Your tab is now {size}. A page that picks its layout while it loads needs opening again.\n\n{}", tab.snapshot().await?)),
+                None => Ok(format!("The next page you open shows at {size}.")),
+            }
         }
         "browser_snapshot" => open_tab()?.snapshot().await,
         "browser_click" => open_tab()?.click(&reference()?).await,

@@ -513,6 +513,7 @@ const TOOL_VERBS: Record<string, string> = {
     Agent: 'Delegating',
     TodoWrite: 'Updating the task list',
     browser_open: 'Browsing',
+    browser_size: 'Resizing the page to',
     browser_snapshot: 'Reading the page',
     browser_click: 'Clicking',
     browser_type: 'Typing',
@@ -790,6 +791,7 @@ function besideSources(families: Family[]): Family[] {
 /** What the browser tools are called in the conversation. */
 const TOOL_LABELS: Record<string, string> = {
     browser_open: 'Open page',
+    browser_size: 'Page size',
     browser_snapshot: 'Read page',
     browser_click: 'Click',
     browser_type: 'Type',

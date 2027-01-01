@@ -41,6 +41,7 @@ mod webhooks;
 use agents::existing_branch::WorkOn;
 use agents::{AgentManager, AgentView, Launch, ModelChoice, Picks, Project};
 use browser::pane::{BrowserStep, BrowserView, PageInput, PickedElement};
+use browser::size::Device;
 use config::{Config, Preferences};
 use mail::{MailDetail, MailStore, MailSummary};
 use providers::Provider;
@@ -855,8 +856,8 @@ fn browser_status(browser: State<Arc<browser::Browser>>) -> browser::BrowserStat
 
 /// Open a task's browser pane at an address, or on its app.
 #[tauri::command]
-async fn open_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String, url: Option<String>, width: u32, height: u32) -> Result<(), String> {
-    hub.open_pane(&id, url.as_deref(), width, height).await
+async fn open_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String, url: Option<String>, width: u32, height: u32, device: Device) -> Result<(), String> {
+    hub.open_pane(&id, url.as_deref(), width, height, device).await
 }
 
 /// What a task's browser pane shows, once it's newer than what the window has.
@@ -865,9 +866,10 @@ async fn look_at_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String, seen: u
     hub.pane(&id)?.look(seen, frame).await
 }
 
+/// Lay the page in a task's browser pane out for its size, as a desktop, tablet or phone shows it.
 #[tauri::command]
-async fn resize_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String, width: u32, height: u32) -> Result<(), String> {
-    hub.pane(&id)?.resize(width, height).await
+async fn resize_browser_pane(hub: State<'_, Arc<hub::Hub>>, id: String, width: u32, height: u32, device: Device) -> Result<(), String> {
+    hub.pane(&id)?.resize(width, height, device).await
 }
 
 /// Go back, forward, reload or stop in a task's browser pane.

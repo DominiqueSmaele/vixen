@@ -2,6 +2,7 @@
 //! the browser once (about 100 MB) into `~/Library/Caches/Vixen/test-browser`, so they're
 //! ignored by `npm run check` and run with `npm run test:browser`.
 
+use super::size::{Device, Size};
 use super::*;
 use crate::hub::http::{self, Request, Response};
 
@@ -54,6 +55,16 @@ pub(crate) async fn site() -> String {
                  <button onclick=\"fetch('/never')\">Ask the server</button>
                  <button onclick=\"const p = document.getElementById('count'); p.textContent = 'Clicked ' + (parseInt(p.textContent.split(' ')[1]) + 1) + ' times'\">Count</button>",
             ),
+            // What the page is shown on, as its server and its scripts see it, and what a press does.
+            "/screen" | "/zoomed" => html(&format!(
+                "{}<title>Screen</title><body style=\"margin:0;height:3000px\"><p>Server saw {}</p><p id=\"is\"></p><p id=\"did\">Nothing yet</p>
+                 <button style=\"position:absolute;left:250px;top:300px;width:100px;height:50px\">Press</button>
+                 <script>const is = (query) => matchMedia(query).matches;
+                 document.getElementById('is').textContent = [innerWidth, devicePixelRatio, is('(hover: hover)') ? 'pointer' : 'finger', navigator.userAgentData?.mobile, navigator.platform].join(' ');
+                 const did = []; for (const kind of ['touchstart', 'click']) document.querySelector('button').addEventListener(kind, () => {{ did.push(kind); document.getElementById('did').textContent = 'Did ' + did.join(' '); }});</script>",
+                if request.path == "/screen" { "<!doctype html><meta name=\"viewport\" content=\"width=device-width\">" } else { "<!doctype html>" },
+                if request.header("user-agent").is_some_and(|agent| agent.contains("Android")) { "a mobile browser" } else { "a desktop browser" },
+            )),
             // A server that hangs, or a long poll: it never answers while the test runs.
             "/never" => {
                 tokio::time::sleep(Duration::from_secs(600)).await;
@@ -189,7 +200,7 @@ async fn real_browser_shows_the_user_a_page_they_can_click_type_in_and_pick_from
     let (browser, base) = (real_browser(), site().await);
     let tab = browser.tab(&pane::owner("agent-1")).await.unwrap();
     tab.show();
-    tab.resize(500, 600).await.unwrap();
+    tab.resize(500, 600, Device::Desktop).await.unwrap();
     tab.go_to(&format!("{base}/")).await.unwrap();
     let view = look_until(&tab, "a sharp picture", |view| view.image.as_deref().is_some_and(|image| pixels_wide(image) == 1000)).await;
     assert_eq!((view.width.round(), view.height.round()), (500.0, 600.0));
@@ -234,7 +245,7 @@ async fn real_browser_lets_the_user_answer_a_pages_dialogs_and_opens_new_windows
     let (browser, base) = (real_browser(), site().await);
     let tab = browser.tab(&pane::owner("agent-1")).await.unwrap();
     tab.show();
-    tab.resize(500, 600).await.unwrap();
+    tab.resize(500, 600, Device::Desktop).await.unwrap();
     tab.go_to(&format!("{base}/confirm")).await.unwrap();
     look_until(&tab, "the page", |view| view.frame > 0 && !view.loading).await;
     let clicking = tokio::spawn({
@@ -259,6 +270,111 @@ async fn real_browser_lets_the_user_answer_a_pages_dialogs_and_opens_new_windows
     assert!(outline.contains("opened a new window") && outline.contains("Signed out"), "{outline}");
     assert!(agents.open(&format!("{base}/alert")).await.unwrap().contains("After the alert"));
     assert!(tab.look(0, 0).await.unwrap().url.ends_with("/account"));
+    browser.stop().await;
+}
+
+/// The width in pixels of a screenshot of `tab`, and the size it says it's of.
+async fn shot(tab: &Page, full_page: bool) -> (u16, String) {
+    use base64::Engine as _;
+    let (jpeg, size) = tab.screenshot(full_page).await.unwrap();
+    (pixels_wide(&base64::engine::general_purpose::STANDARD.encode(jpeg)), size.to_string())
+}
+
+#[tokio::test]
+#[ignore = "starts a real browser: npm run test:browser"]
+async fn real_browser_shows_pages_as_a_phone_and_a_tablet_do_until_told_otherwise() {
+    let (browser, base) = (real_browser(), site().await);
+    let screen = format!("{base}/screen");
+    browser.set_size("agent-1", Size::of(Device::Phone)).await.unwrap();
+    let tab = browser.tab("agent-1").await.unwrap();
+    let outline = tab.open(&screen).await.unwrap();
+    for part in ["Size: phone 390×844", "Server saw a mobile browser", "390 3 finger true Linux armv81"] {
+        assert!(outline.contains(part), "no {part} in:\n{outline}");
+    }
+    let pressed = tab.click(&reference(&outline, "button \"Press\"")).await.unwrap();
+    assert!(pressed.contains("Did touchstart click"), "{pressed}");
+    assert_eq!(shot(&tab, false).await, (780, "phone 390×844".into()));
+    assert_eq!(shot(&tab, true).await, (390, "phone 390×844".into()));
+
+    // A page that isn't made for phones is zoomed out to fit, and is still pressed where it should be.
+    let outline = tab.open(&format!("{base}/zoomed")).await.unwrap();
+    assert!(outline.contains("980 3 finger"), "{outline}");
+    let pressed = tab.click(&reference(&outline, "button \"Press\"")).await.unwrap();
+    assert!(pressed.contains("Did touchstart click"), "{pressed}");
+    assert_eq!(shot(&tab, false).await.0, 780);
+    assert_eq!(shot(&tab, true).await.0, 390);
+
+    // Closed for being idle, the tab comes back as it was.
+    browser.tabs.lock().unwrap().clear();
+    tab.close().await;
+    let tab = browser.tab("agent-1").await.unwrap();
+    assert!(tab.open(&screen).await.unwrap().contains("390 3 finger"));
+
+    browser.set_size("agent-1", Size::of(Device::Tablet)).await.unwrap();
+    let outline = tab.open(&screen).await.unwrap();
+    assert!(outline.contains("820 2 finger false Linux armv81") && outline.contains("a mobile browser"), "{outline}");
+    assert_eq!(shot(&tab, false).await, (820, "tablet 820×1180".into()));
+
+    browser.set_size("agent-1", Size::default()).await.unwrap();
+    let outline = tab.open(&screen).await.unwrap();
+    assert!(outline.contains("1280 1 pointer") && outline.contains("MacIntel") && outline.contains("a desktop browser") && !outline.contains("Size:"), "{outline}");
+    let pressed = tab.click(&reference(&outline, "button \"Press\"")).await.unwrap();
+    assert!(pressed.contains("Did click"), "{pressed}");
+    assert_eq!(shot(&tab, false).await, (1280, "desktop 1280×800".into()));
+
+    // Closed on purpose, it starts over.
+    browser.set_size("agent-1", Size::of(Device::Phone)).await.unwrap();
+    browser.close_tab("agent-1").await;
+    assert_eq!(browser.tab("agent-1").await.unwrap().size(), Size::default());
+    browser.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "starts a real browser: npm run test:browser"]
+async fn real_browser_lets_the_user_tap_and_drag_a_page_shown_as_on_a_phone() {
+    let (browser, base) = (real_browser(), site().await);
+    let tab = browser.tab(&pane::owner("agent-1")).await.unwrap();
+    tab.show();
+    tab.resize(390, 700, Device::Phone).await.unwrap();
+    tab.go_to(&format!("{base}/zoomed")).await.unwrap();
+    let view = look_until(&tab, "the page zoomed out", |view| view.zoom < 0.5 && view.image.as_deref().is_some_and(|image| pixels_wide(image) == 1170)).await;
+    assert_eq!(view.width.round(), 390.0);
+
+    // Places are in the page's own points, as the picture's zoom tells them.
+    let button = tab.inspect(300.0, 325.0).await.unwrap().unwrap();
+    assert_eq!((button.text.as_str(), button.x), ("Press", 250.0));
+    tab.play(&click_at(300.0, 325.0)).await.unwrap();
+    let script = |expression: &'static str| {
+        let tab = tab.clone();
+        async move { tab.call("Runtime.evaluate", serde_json::json!({ "expression": expression, "returnByValue": true })).await.unwrap()["result"]["value"].clone() }
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while script("document.getElementById('did').textContent").await != "Did touchstart click" {
+        assert!(std::time::Instant::now() < deadline, "the tap never reached the button");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let finger = |action, y, buttons| pane::PageInput::Mouse { action, x: 200.0, y, button: "left".into(), buttons, clicks: 1, modifiers: 0 };
+    tab.play(&[finger(pane::MouseAction::Down, 1200.0, 1)]).await.unwrap();
+    for step in 1..12 {
+        tab.play(&[finger(pane::MouseAction::Move, 1200.0 - 40.0 * f64::from(step), 1)]).await.unwrap();
+    }
+    tab.play(&[finger(pane::MouseAction::Up, 760.0, 0)]).await.unwrap();
+    while script("scrollY > 100").await != true {
+        assert!(std::time::Instant::now() < deadline, "dragging never scrolled the page");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    tab.go_to(&format!("{base}/confirm")).await.unwrap();
+    look_until(&tab, "the page", |view| view.url.ends_with("/confirm") && !view.loading).await;
+    let tapping = tokio::spawn({
+        let tab = tab.clone();
+        async move { tab.play(&click_at(20.0, 20.0)).await }
+    });
+    look_until(&tab, "the dialog a tap opened", |view| view.dialog.is_some()).await;
+    tab.answer_dialog(true, "").await.unwrap();
+    tapping.await.unwrap().unwrap();
+    look_until(&tab, "the answer to reach the page", |view| view.dialog.is_none() && view.url.ends_with("#true")).await;
     browser.stop().await;
 }
 

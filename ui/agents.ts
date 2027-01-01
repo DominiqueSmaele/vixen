@@ -275,6 +275,7 @@ toolIcons.Glob = toolIcons.Grep;
 const browserIcon = '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18M6.5 6.5h.01M9 6.5h.01"/></svg>';
 for (const name of [
     'browser_open',
+    'browser_size',
     'browser_snapshot',
     'browser_click',
     'browser_type',

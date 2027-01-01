@@ -7904,6 +7904,8 @@ async fn real_browser_before_and_after_pictures_are_kept_to_compare() {
         (200, tool_reply("", "browser_screenshot", json!({"before": "Sign up"}))),
         (200, tool_reply("", "browser_screenshot", json!({"after": "Sign-up form"}))),
         (200, tool_reply("", "browser_screenshot", json!({"after": "sign up"}))),
+        (200, tool_reply("", "browser_size", json!({"size": "phone"}))),
+        (200, tool_reply("", "browser_screenshot", json!({"after": "Sign up"}))),
         (200, text_reply("The button is green now.")),
     ])
     .await;
@@ -7912,23 +7914,34 @@ async fn real_browser_before_and_after_pictures_are_kept_to_compare() {
     hub.set_browser(crate::browser::tests::real_browser());
     fixture.manager.set_options(api.options());
     let id = fixture.manager.create_with(&fixture.project.id, "Make the button green", Some(on_test("gpt-test")), None).unwrap().agent.id;
-    fixture.wait_until(|| api.count() >= 5).await;
+    fixture.wait_until(|| api.count() >= 7).await;
     fixture.wait_for(&id, AgentStatus::Idle).await;
 
-    let kept: Vec<(comparison::Side, String, bool)> = fixture
+    let kept: Vec<(comparison::Side, String, String, bool)> = fixture
         .manager
         .transcript(&id)
         .unwrap()
         .into_iter()
         .filter_map(|entry| match entry {
-            Entry::Tool { image: Some(image), compared: Some(compared), .. } => Some((compared.side, compared.page, image.is_file())),
+            Entry::Tool { image: Some(image), compared: Some(compared), .. } => Some((compared.side, compared.page, compared.size.unwrap_or_default(), image.is_file())),
             _ => None,
         })
         .collect();
-    let picture = |side, page: &str| (side, page.to_string(), true);
-    assert_eq!(kept, [picture(comparison::Side::Before, "Sign up"), picture(comparison::Side::After, "Sign-up form"), picture(comparison::Side::After, "sign up")]);
+    let picture = |side, page: &str, size: &str| (side, page.to_string(), size.to_string(), true);
+    let desktop = "desktop 1280×800";
+    assert_eq!(
+        kept,
+        [
+            picture(comparison::Side::Before, "Sign up", desktop),
+            picture(comparison::Side::After, "Sign-up form", desktop),
+            picture(comparison::Side::After, "sign up", desktop),
+            picture(comparison::Side::After, "Sign up", "phone 390×844"),
+        ]
+    );
     assert!(api.request(3).to_string().contains("Before pictures so far: “Sign up”"), "it hears that the names differ: {}", api.request(3));
     assert_eq!(api.request(4).to_string().matches("There is no before picture").count(), 1, "and nothing once they match");
+    assert!(api.request(5).to_string().contains("Your tab is now phone 390×844"), "{}", api.request(5));
+    assert!(api.request(6).to_string().contains("is desktop 1280×800, and this one is phone 390×844"), "it hears that the sizes differ: {}", api.request(6));
     hub.browser().unwrap().stop().await;
 }
 

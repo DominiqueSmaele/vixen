@@ -432,6 +432,7 @@ test('a tool call without a result says what it is doing with its summary', () =
     expect(doing('WebSearch', 'tauri events')).toBe('Searching the web for tauri events…');
     expect(doing('browser_open', 'http://127.0.0.1:8001/register')).toBe('Browsing http://127.0.0.1:8001/register…');
     expect(doing('browser_click', 'Sign up button')).toBe('Clicking Sign up button…');
+    expect(doing('browser_size', 'phone')).toBe('Resizing the page to phone…');
     expect(doing('browser_snapshot', 'browser_snapshot')).toBe('Reading the page…');
     expect(doing('TodoWrite', 'Updated the task list')).toBe('Updating the task list…');
     expect(doing('mail_wait', 'mail_wait')).toBe('Using mail_wait…');

@@ -683,7 +683,7 @@ function toArchive(view: AgentView): ArchivedTask {
 
 /** The page in the browser pane, as Rust tells of it. */
 const pane = {
-    view: { version: 0, frame: 0, image: null, width: 0, height: 0, url: '', loading: false, dialog: null } as BrowserView,
+    view: { version: 0, frame: 0, image: null, width: 0, height: 0, zoom: 1, url: '', loading: false, dialog: null } as BrowserView,
     image: '',
     /** Looks that wait for something newer. */
     looks: [] as (() => void)[],
@@ -1591,6 +1591,8 @@ if (!page.__TAURI__) {
             held.set(command, held.get(command) ?? []);
         },
         /** Make the next `times` calls of `command` fail with `message`, as Rust refusing them; all of them until called again with null by default. */
+        /** Chrome draws the page in the browser pane this much smaller than its own points. */
+        zoomPage: (zoom: number) => changePage({ zoom }),
         refuse: (command: string, message: string | null, times = Infinity) => {
             if (message) refused.set(command, { message, left: times });
             else refused.delete(command);

@@ -21,12 +21,14 @@ function pictureHtml(path: string, page: string, side: Side): string {
 
 function comparisonHtml(comparison: Comparison): string {
     const { key, page, before, after } = comparison;
+    const [size, width] = [Comparisons.sizeLabel(comparison), Comparisons.widthOf(comparison)];
     const pictures = (before ? pictureHtml(before, page, 'before') : '') + (after ? pictureHtml(after, page, 'after') : '');
     return `
-        <section class="compare" data-page="${escapeHtml(key)}">
+        <section class="compare" data-page="${escapeHtml(key)}"${width ? ` style="--shown-width: ${width}px"` : ''}>
             <header class="compare-head">
                 <h3 class="compare-page" title="${escapeHtml(page)}">${escapeHtml(page)}</h3>
-                <span class="compare-note">${Comparisons.missingNote(comparison) ?? ''}</span>
+                ${size ? `<span class="compare-note">${escapeHtml(size)}</span>` : ''}
+                <span class="compare-note">${escapeHtml(Comparisons.missingNote(comparison) ?? '')}</span>
             </header>
             ${
                 before && after
@@ -35,7 +37,7 @@ function comparisonHtml(comparison: Comparison): string {
                 ${pictures}
                 <div class="compare-line" aria-hidden="true"></div>
                 <div class="compare-rail" aria-hidden="true"><span class="compare-handle"><svg viewBox="0 0 24 24"><path d="m9 7-5 5 5 5M15 7l5 5-5 5"/></svg></span></div>
-                <input class="compare-range" type="range" min="0" max="100" step="0.5" value="${Comparisons.START}" aria-label="${escapeHtml(`${page}: how much of the after picture shows`)}" />
+                <input class="compare-range" type="range" min="0" max="100" step="0.5" value="${Comparisons.START}" aria-label="${escapeHtml(`${page}${size ? `, ${size}` : ''}: how much of the after picture shows`)}" />
             </div>`
                     : `<div class="compare-single">${pictures}</div>`
             }

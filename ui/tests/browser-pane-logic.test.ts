@@ -44,6 +44,9 @@ const element = (fields: Partial<PickedElement> = {}): PickedElement => ({
 const comment = (text: string, fields: Partial<PickedElement> = {}, picture: PageComment['picture'] = null): PageComment => ({ element: element(fields), text, picture });
 
 test('a page wider than the pane is drawn smaller, and fills the pane’s height', () => {
+    expect(logic.WIDTHS.map(({ width }) => logic.deviceAt(width))).toEqual(['desktop', 'phone', 'tablet', 'desktop']);
+    expect(logic.pointScale(0.5, { zoom: 0.4 }), 'a page zoomed out to fit a phone').toBeCloseTo(0.2);
+    expect(logic.pointScale(0.5, null)).toBe(0.5);
     expect(logic.layout(null, { width: 500, height: 700 })).toStrictEqual({ width: 500, height: 700, scale: 1 });
     expect(logic.layout(1280, { width: 640, height: 700 })).toStrictEqual({ width: 1280, height: 1400, scale: 0.5 });
     expect(logic.layout(390, { width: 640, height: 700 }), 'a phone isn’t blown up').toStrictEqual({ width: 390, height: 700, scale: 1 });

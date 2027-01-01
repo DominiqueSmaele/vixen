@@ -8,10 +8,12 @@ mod cdp;
 pub mod install;
 pub mod page;
 pub mod pane;
+pub mod size;
 mod snapshot;
 
 use page::Page;
 use serde::Serialize;
+use size::Size;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,6 +69,9 @@ pub struct Browser {
     running: tokio::sync::Mutex<Option<Running>>,
     /// Each agent's tab, by agent id.
     tabs: Mutex<HashMap<String, Arc<Page>>>,
+    /// The size each agent picked, by agent id: it outlives a tab that closed for being idle,
+    /// so the next page opens at the same one.
+    sizes: Mutex<HashMap<String, Size>>,
     /// The browser launched last, which `stop_now` reaches even while an opening tab holds
     /// `running`, and whose version a download leaves in place.
     launched: Mutex<Option<Launched>>,
@@ -142,6 +147,7 @@ impl Browser {
             installing: tokio::sync::Mutex::new(()),
             running: tokio::sync::Mutex::new(None),
             tabs: Mutex::new(HashMap::new()),
+            sizes: Mutex::new(HashMap::new()),
             launched: Mutex::new(None),
         })
     }
@@ -254,6 +260,13 @@ impl Browser {
         }
         let Some(browser) = running.as_ref() else { return Err(cdp::STOPPED.into()) };
         let tab = Page::create(browser.connection.clone(), &browser.user_agent).await?;
+        let picked = self.sizes.lock().unwrap().get(owner).copied();
+        if let Some(size) = picked
+            && let Err(error) = tab.set_size(size).await
+        {
+            tab.close().await;
+            return Err(error);
+        }
         self.tabs.lock().unwrap().insert(owner.to_string(), tab.clone());
         Ok(tab)
     }
@@ -263,8 +276,26 @@ impl Browser {
         self.tabs.lock().unwrap().get(owner).filter(|tab| !tab.is_closed()).cloned()
     }
 
-    /// Close `owner`'s tab, forgetting its cookies.
+    /// Show `owner`'s pages at `size` from now on, in the tab it has and the ones it opens later.
+    pub async fn set_size(&self, owner: &str, size: Size) -> Result<Option<Arc<Page>>, String> {
+        // Tabs open under it too, so one opening meanwhile can't miss the new size.
+        let _no_tab_opens = self.running.lock().await;
+        let tab = self.open_tab(owner);
+        if let Some(tab) = &tab {
+            tab.set_size(size).await?;
+        }
+        self.sizes.lock().unwrap().insert(owner.to_string(), size);
+        Ok(tab)
+    }
+
+    /// Forget the size `owner` picked: it's gone for good.
+    pub fn forget_size(&self, owner: &str) {
+        self.sizes.lock().unwrap().remove(owner);
+    }
+
+    /// Close `owner`'s tab, forgetting its cookies and size.
     pub async fn close_tab(&self, owner: &str) -> bool {
+        self.forget_size(owner);
         let tab = self.tabs.lock().unwrap().remove(owner);
         match tab {
             Some(tab) => {

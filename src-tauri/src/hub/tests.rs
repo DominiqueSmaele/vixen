@@ -274,7 +274,18 @@ async fn the_browser_tools_are_offered_once_vixen_has_a_browser_and_looking_neve
     let dir = std::env::temp_dir().join(format!("vixen-hub-browser-{}", std::process::id()));
     hub.set_browser(crate::browser::Browser::new(dir, Arc::new(|_: &crate::browser::BrowserStatus| {})));
     let offered = names(&hub);
-    for tool in ["browser_open", "browser_snapshot", "browser_click", "browser_type", "browser_select", "browser_press", "browser_screenshot", "browser_console", "browser_close"] {
+    for tool in [
+        "browser_open",
+        "browser_size",
+        "browser_snapshot",
+        "browser_click",
+        "browser_type",
+        "browser_select",
+        "browser_press",
+        "browser_screenshot",
+        "browser_console",
+        "browser_close",
+    ] {
         assert!(offered.iter().any(|name| name == tool), "{tool} in {offered:?}");
         assert!(tools::is_ours(&hub, "agent-1", tool));
     }
@@ -282,6 +293,7 @@ async fn the_browser_tools_are_offered_once_vixen_has_a_browser_and_looking_neve
     assert_eq!(tools::decide("default", "browser_snapshot", &json!({})), Decision::Allow);
     assert_eq!(tools::decide("default", "browser_console", &json!({})), Decision::Allow);
     assert_eq!(tools::decide("default", "browser_screenshot", &json!({})), Decision::Allow);
+    assert_eq!(tools::decide("default", "browser_size", &json!({"size": "phone"})), Decision::Allow);
     let shot = tools::call(&hub, "agent-1", "browser_screenshot", &json!({})).await;
     assert!(shot.is_error && shot.image.is_none(), "{}", shot.output);
     assert_eq!(tools::decide("default", "browser_click", &json!({"ref": "e1"})), Decision::Ask);
@@ -290,6 +302,8 @@ async fn the_browser_tools_are_offered_once_vixen_has_a_browser_and_looking_neve
     // Looking at a page that was never opened doesn't start the browser.
     let snapshot = tools::call(&hub, "agent-1", "browser_snapshot", &json!({})).await;
     assert!(snapshot.is_error && snapshot.output.contains("Open one with browser_open first"), "{}", snapshot.output);
+    let size = tools::call(&hub, "agent-1", "browser_size", &json!({"size": "phone"})).await;
+    assert_eq!(size.output, "The next page you open shows at phone 390×844.");
     let closed = tools::call(&hub, "agent-1", "browser_close", &json!({})).await;
     assert_eq!(closed.output, "No tab was open.");
 }
