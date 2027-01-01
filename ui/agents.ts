@@ -4875,6 +4875,7 @@ function bindAgentEvents(): void {
             case 'mail':
             case 'services':
             case 'webhooks':
+            case 'requests':
             case 'settings':
                 setView(action);
                 break;
@@ -4907,7 +4908,7 @@ function bindAgentEvents(): void {
                     focusSettingsSearch();
                     break;
                 }
-                // Mail and Webhooks have their own search on the same keys.
+                // Mail, Webhooks and Requests have their own search on the same keys.
                 if (state.view !== 'agents') return;
                 need<HTMLInputElement>('#task-search').select();
                 break;

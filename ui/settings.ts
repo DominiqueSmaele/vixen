@@ -632,7 +632,7 @@ function agentsSectionHtml(view: SettingsView): string {
         sectionHtml(
             'While tasks work',
             rowHtml('Code map', 'Agents look up your code instead of reading whole files.', toggleHtml('code_map', preferences.code_map ?? true), { words: 'index codebase' }) +
-                rowHtml('Runtime context', 'Agents see each request’s queries, logs, jobs and HTTP calls.', toggleHtml('runtime_context', preferences.runtime_context ?? false)) +
+                rowHtml('Runtime context', 'You and your agents see what apps do on each request.', toggleHtml('runtime_context', preferences.runtime_context ?? false)) +
                 rowHtml('Tell agents about conflicts', 'When another task changes the same lines.', toggleHtml('tell_conflicts', preferences.tell_conflicts ?? true), {
                     words: 'merge conflict overlap',
                 }) +
@@ -2584,4 +2584,4 @@ ContextMenu.register('.provider-card[data-provider]', (card) => {
     ];
 });
 
-export { initSettings, keptRowHtml, openSettingsSection, renderSettingsMail, saveShortcuts, sending, showRowOf, takeProviders, takeTemplates, wholeSectionHtml };
+export { initSettings, keptRowHtml, openSettingsSection, renderSettingsMail, savePreference, saveShortcuts, sending, showRowOf, takeProviders, takeTemplates, wholeSectionHtml };

@@ -5,6 +5,7 @@
 use super::Hub;
 use super::team::Def;
 use crate::runtime_context::Report;
+use crate::runtime_context::findings::SLOW_FROM_MS;
 use serde_json::{Value, json};
 
 /// How many requests a list shows unless asked for more.
@@ -55,14 +56,6 @@ pub fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Result<String,
     }
 }
 
-/// Whether something in the request went wrong.
-fn failed(report: &Report) -> bool {
-    report.status.is_some_and(|status| status >= 400)
-        || report.logs.iter().any(|log| matches!(log.level.to_ascii_lowercase().as_str(), "error" | "critical" | "fatal" | "alert" | "emergency"))
-        || report.jobs.iter().any(|job| job.status == "failed")
-        || report.http.iter().any(|call| !call.error.is_empty() || call.status.is_some_and(|status| status >= 500))
-}
-
 /// `3 queries` or `1 query`.
 fn count(number: usize, one: &str, many: &str) -> String {
     format!("{number} {}", if number == 1 { one } else { many })
@@ -90,6 +83,12 @@ fn line(report: &Report) -> String {
             made.push(count(number, one, many));
         }
     }
+    if let Some(most) = report.findings.repeated.first() {
+        made.push(format!("one query {} times", most.queries.len()));
+    }
+    if !report.findings.slow.is_empty() {
+        made.push(count(report.findings.slow.len(), "slow query", "slow queries"));
+    }
     format!("{}  {}  {}  ({})", report.id, time(report), headline(report), made.join(", "))
 }
 
@@ -98,7 +97,7 @@ fn list(hub: &Hub, agent: &str, input: &Value) -> String {
     let path = input["path"].as_str().filter(|path| !path.is_empty());
     let errors = input["errors"].as_bool().unwrap_or(false);
     let all = hub.runtime.list(agent);
-    let found: Vec<&Report> = all.iter().filter(|report| path.is_none_or(|path| report.url.contains(path)) && (!errors || failed(report))).take(limit).collect();
+    let found: Vec<&Report> = all.iter().filter(|report| path.is_none_or(|path| report.url.contains(path)) && (!errors || report.failed())).take(limit).collect();
     if found.is_empty() {
         return if all.is_empty() {
             "Vixen has recorded no requests from this worktree's app yet. Start it with dev_server and open a page. If it was already running when runtime context was switched on, stop and start it again. PHP, Node, Python and Ruby apps report by themselves; an app on another stack reports by posting to the address in VIXEN_RUNTIME_URL.".into()
@@ -116,9 +115,24 @@ fn read(hub: &Hub, agent: &str, id: Option<&str>) -> Result<String, String> {
         Some(id) => hub.runtime.read(agent, id).ok_or_else(|| format!("This worktree's app has no recorded request {id}. request_list shows those it has."))?,
         None => hub.runtime.list(agent).into_iter().next().ok_or("Vixen has recorded no requests from this worktree's app yet.")?,
     };
-    let mut out = format!("{}\nId: {}\nReceived: {}\n", headline(&report), report.id, report.received_at);
+    Ok(describe(&report))
+}
+
+/// All a report says, for the agent.
+fn describe(report: &Report) -> String {
+    let mut out = format!("{}\nId: {}\nReceived: {}\n", headline(report), report.id, report.received_at);
     if !report.route.is_empty() {
         out.push_str(&format!("Route: {}\n", report.route));
+    }
+    if !report.findings.repeated.is_empty() {
+        out.push_str("\nRepeated queries (the same but for their values; one query for all may do):\n");
+        for group in &report.findings.repeated {
+            out.push_str(&format!("- {} times, {} in all: {}\n", group.queries.len(), milliseconds(Some(group.duration_ms)), group.sql));
+        }
+    }
+    if !report.findings.slow.is_empty() {
+        let places: Vec<String> = report.findings.slow.iter().map(|place| (place + 1).to_string()).collect();
+        out.push_str(&format!("\nSlow queries ({} or more): {}\n", milliseconds(Some(SLOW_FROM_MS)), places.join(", ")));
     }
     if !report.queries.is_empty() {
         let total: f64 = report.queries.iter().filter_map(|query| query.duration_ms).sum();
@@ -169,7 +183,7 @@ fn read(hub: &Hub, agent: &str, id: Option<&str>) -> Result<String, String> {
     if report.left_out > 0 {
         out.push_str(&format!("\n{} left out to keep the report small.\n", count(report.left_out, "entry was", "entries were")));
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
@@ -194,12 +208,24 @@ mod tests {
             dumps: Vec::new(),
             http: vec![HttpCall { method: "POST".into(), url: "https://api.example.com".into(), status: None, duration_ms: None, error: "timed out".into() }],
             left_out: 2,
+            ..Report::default()
         };
-        assert!(failed(&report));
+        assert!(report.failed());
         assert_eq!(line(&report), "r3  2026-12-21 12:00:01  POST /checkout → 500 in 87 ms  (1 query, 1 log line, 1 job, 1 HTTP call)");
-        assert!(!failed(&Report { status: Some(200), ..Report::default() }));
+        assert!(!Report { status: Some(200), ..Report::default() }.failed());
         // Ruby's name for the worst.
         let logged = |level: &str| Report { status: Some(200), logs: vec![LogLine { level: level.into(), ..LogLine::default() }], ..Report::default() };
-        assert!(failed(&logged("fatal")) && !failed(&logged("warn")));
+        assert!(logged("fatal").failed() && !logged("warn").failed());
+    }
+
+    #[test]
+    fn repeated_and_slow_queries_are_pointed_out() {
+        let queries: Vec<Query> =
+            (1..=3).map(|id| Query { sql: format!("select * from users where id = {id}"), duration_ms: Some(50.0 * f64::from(id)), connection: String::new() }).collect();
+        let report = Report { id: "r1".into(), method: "GET".into(), url: "/".into(), findings: crate::runtime_context::findings::find(&queries), queries, ..Report::default() };
+        assert!(line(&report).ends_with("(3 queries, 0 log lines, one query 3 times, 2 slow queries)"), "{}", line(&report));
+        let text = describe(&report);
+        assert!(text.contains("- 3 times, 300 ms in all: select * from users where id = ?\n"), "{text}");
+        assert!(text.contains("Slow queries (100 ms or more): 2, 3\n"), "{text}");
     }
 }

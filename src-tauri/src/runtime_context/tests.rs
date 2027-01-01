@@ -26,6 +26,57 @@ fn a_task_reads_only_its_own_apps_reports() {
 }
 
 #[test]
+fn the_user_sees_every_tasks_requests_newest_first_and_can_clear_them() {
+    let context = RuntimeContext::default();
+    let users: Vec<_> = (1..=4).map(|id| json!({"sql": format!("select * from users where id = {id}"), "duration_ms": 40 * id})).collect();
+    let first = take(&context, "agent-1", &body(&json!({"method": "GET", "url": "/orders", "status": 200, "route": "orders", "queries": users}))).unwrap();
+    for number in 0..10 {
+        take(&context, "agent-2", &body(&json!({"method": "POST", "url": format!("/login/{number}"), "status": 500}))).unwrap();
+    }
+
+    let listed = context.summaries();
+    assert_eq!(listed.len(), 11);
+    assert_eq!((listed[0].url.as_str(), listed[0].agent_id.as_str(), listed[0].failed), ("/login/9", "agent-2", true), "the newest, by number and not as text");
+    let orders = &listed[10];
+    assert_eq!((orders.agent_id.as_str(), orders.failed, orders.queries, orders.most_repeated, orders.slow_queries), ("agent-1", false, 4, 4, 2));
+
+    let detail = context.detail(&first).unwrap();
+    assert_eq!(&detail.summary, orders);
+    assert_eq!((detail.route.as_str(), detail.repeated[0].queries.len(), detail.slow.as_slice()), ("orders", 4, [2, 3].as_slice()));
+
+    context.clear();
+    assert!(context.summaries().is_empty());
+    assert!(context.detail(&first).unwrap_err().contains("is gone"));
+    assert!(take(&context, "agent-1", &body(&json!({"url": "/again"}))).is_ok(), "the app goes on reporting");
+}
+
+#[test]
+fn a_reporter_cannot_send_findings_of_its_own() {
+    let context = RuntimeContext::default();
+    let id = take(&context, "agent-1", &body(&json!({"url": "/", "findings": {"repeated": [], "slow": [7]}}))).unwrap();
+    assert_eq!(context.read("agent-1", &id).unwrap().findings, Findings::default());
+}
+
+#[test]
+fn the_view_hears_when_reports_come_or_go_and_may_read_them_right_then() {
+    let context = std::sync::Arc::new(RuntimeContext::default());
+    let heard = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let (reading, writing) = (std::sync::Arc::downgrade(&context), heard.clone());
+    context.on_change(move || {
+        // Reading from in here would hang if a lock were still held.
+        let count = reading.upgrade().map_or(0, |context| context.summaries().len());
+        writing.lock().unwrap().push(count);
+    });
+    take(&context, "agent-1", &body(&json!({"url": "/"}))).unwrap();
+    take(&context, "agent-2", &body(&json!({"url": "/"}))).unwrap();
+    assert!(context.take("stranger", b"{}").is_err());
+    context.forget("agent-1");
+    context.clear();
+    context.forget_all();
+    assert_eq!(*heard.lock().unwrap(), [1, 2, 1, 0, 0], "a refused report changes nothing");
+}
+
+#[test]
 fn each_task_keeps_its_newest_reports_and_drops_the_oldest() {
     let context = RuntimeContext::default();
     for number in 0..MAX_REPORTS + 5 {
