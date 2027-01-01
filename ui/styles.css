@@ -3480,13 +3480,13 @@ body:has(#view-agents.active #agent-composer) .toasts {
     min-width: 150px;
 }
 
-/* It scrolls in a short window, so the range and Close stay in reach. */
+/* It scrolls past a modest height, or in a short window, so the range and Close stay in reach. */
 .usage-history {
     display: flex;
     flex-direction: column;
     gap: 10px;
     min-height: min(260px, calc(100vh - 170px));
-    max-height: calc(100vh - 170px);
+    max-height: min(560px, calc(100vh - 170px));
     margin-top: 14px;
     overflow-y: auto;
 }
@@ -3577,6 +3577,25 @@ body:has(#view-agents.active #agent-composer) .toasts {
 }
 
 .usage-history .spending-row {
+    color: var(--text);
+}
+
+/* The costliest tasks past the first few, spaced as the rows before them. */
+.usage-rest {
+    display: contents;
+}
+
+.usage-rest[hidden] {
+    display: none;
+}
+
+.usage-history .usage-show-rest {
+    align-self: flex-start;
+    color: var(--muted);
+    font-size: calc(12px * var(--text-scale));
+}
+
+.usage-history .usage-show-rest:hover {
     color: var(--text);
 }
 

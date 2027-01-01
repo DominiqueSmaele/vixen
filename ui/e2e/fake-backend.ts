@@ -126,6 +126,8 @@ export type Scenario = {
     noBrowser?: boolean;
     /** Vixen began recording spending this many days ago, with none of it by task; from before any range by default. */
     recordedDays?: number;
+    /** The usage history has as many tasks as Vixen lists, and several projects. */
+    busyHistory?: boolean;
 };
 
 const now = Math.floor(Date.now() / 1000);
@@ -1238,16 +1240,20 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
                 since: all[0]?.day ?? '',
                 days,
                 total_usd: total,
-                projects: [{ id: 'shop', cost_usd: total }],
+                projects: scenario.busyHistory
+                    ? ['shop', 'blog', 'docs', 'api'].map((id, index) => ({ id, cost_usd: total / 2 ** (index + 1) }))
+                    : [{ id: 'shop', cost_usd: total }],
                 providers: [{ id: 'claude_code', cost_usd: total }],
                 models: [
                     { id: 'claude_code/claude-opus-5-5', cost_usd: total - 1 },
                     { id: 'claude_code/', cost_usd: 1 },
                 ],
-                tasks: [
-                    { id: 'ready', title: 'Add a confirmation page', project_id: 'shop', cost_usd: 3, outcome: 'merged' },
-                    { id: 'gone', title: 'Try a new font', project_id: 'shop', cost_usd: 1, outcome: 'discarded' },
-                ],
+                tasks: scenario.busyHistory
+                    ? Array.from({ length: 10 }, (_, index) => ({ id: `task-${index}`, title: `Task ${index + 1}`, project_id: 'shop', cost_usd: 20 - index, outcome: 'merged' }))
+                    : [
+                          { id: 'ready', title: 'Add a confirmation page', project_id: 'shop', cost_usd: 3, outcome: 'merged' },
+                          { id: 'gone', title: 'Try a new font', project_id: 'shop', cost_usd: 1, outcome: 'discarded' },
+                      ],
                 before_tasks_usd: 0,
                 merged: 3,
                 discarded: 1,
