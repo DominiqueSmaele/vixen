@@ -29,6 +29,14 @@ summarizing: boolean,
  */
 dev_server: boolean, 
 /**
+ * Where its app is reached; None without one of its own.
+ */
+app_url: string | null, 
+/**
+ * Its app runs with another address than `app_url`, until it's started again.
+ */
+app_needs_restart: boolean, 
+/**
  * Interrupted when Vixen closed, and continued with the others: it goes on once there's room.
  */
 waits_to_continue: boolean, 

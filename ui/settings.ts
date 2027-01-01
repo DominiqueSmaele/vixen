@@ -66,6 +66,7 @@ import * as Limits from './spending-limit-logic.ts';
 import { checkResult } from './updates-logic.ts';
 import { refreshUpdateStatus, restartToUpdate, updateState } from './updates.ts';
 import { claudeAccountsHtml, refreshSignIns } from './claude-accounts.ts';
+import { localHttpsSectionHtml, refreshLocalHttps } from './local-https.ts';
 import { takeWebhooksKept, webhooksSectionHtml } from './webhooks.ts';
 
 type SettingsState = {
@@ -651,6 +652,7 @@ function agentsSectionHtml(view: SettingsView): string {
                     { words: 'sleep caffeinate' },
                 ),
         ) +
+        localHttpsSectionHtml() +
         sectionHtml(
             'Limits',
             rowHtml('Agents at once', escapeHtml(Settings.maxAgentsHelp(preferences.max_agents)), dropdownHtml('max_agents', preferences.max_agents ?? '', Settings.maxAgents), {
@@ -1840,6 +1842,7 @@ function showSection(id: string, provider = ''): void {
     renderSettings();
     $('#view-settings .page-body')?.scrollTo({ top: 0 });
     if (settingsState.section === 'storage') refreshStorage();
+    if (settingsState.section === 'agents') void refreshLocalHttps().catch(() => {});
 }
 
 /** Tell the other views that the models they can offer, or the shortcuts, may have changed. */
@@ -2592,4 +2595,18 @@ ContextMenu.register('.provider-card[data-provider]', (card) => {
     ];
 });
 
-export { initSettings, keptRowHtml, openSettingsSection, renderSettingsMail, savePreference, saveShortcuts, sending, showRowOf, takeProviders, takeTemplates, wholeSectionHtml };
+export {
+    initSettings,
+    keptRowHtml,
+    openSettingsSection,
+    renderSettingsMail,
+    rowHtml,
+    savePreference,
+    saveShortcuts,
+    sectionHtml,
+    sending,
+    showRowOf,
+    takeProviders,
+    takeTemplates,
+    wholeSectionHtml,
+};

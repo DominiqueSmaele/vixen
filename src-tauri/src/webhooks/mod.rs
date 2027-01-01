@@ -553,13 +553,12 @@ impl Webhooks {
     pub fn write_env_files(&self) {
         for target in self.host.targets() {
             let (Some(file), Some(url)) = (&target.env_file, self.url_for(&target.id)) else { continue };
-            let Ok(text) = std::fs::read_to_string(file) else { continue };
-            let vars = crate::agents::environment::parse(&text);
-            let current = vars.iter().find(|(key, _)| key == ENV_KEY).map(|(_, value)| value.as_str());
-            if current == Some(url.as_str()) || (current.is_none() && !target.add_key) {
-                continue;
-            }
-            let _ = std::fs::write(file, crate::agents::environment::apply(&text, &[(ENV_KEY.to_string(), url)]));
+            let _ = crate::agents::environment::change_file(file, |text| {
+                let vars = crate::agents::environment::parse(text);
+                let current = vars.iter().find(|(key, _)| key == ENV_KEY).map(|(_, value)| value.as_str());
+                let stays = current == Some(url.as_str()) || (current.is_none() && !target.add_key);
+                (!stays).then(|| crate::agents::environment::apply(text, &[(ENV_KEY.to_string(), url)]))
+            });
         }
     }
 
@@ -569,11 +568,10 @@ impl Webhooks {
     fn blank_env_files(&self) {
         for target in self.host.targets().into_iter().filter(|target| target.add_key) {
             let Some(file) = &target.env_file else { continue };
-            let Ok(text) = std::fs::read_to_string(file) else { continue };
-            let vars = crate::agents::environment::parse(&text);
-            if vars.iter().any(|(key, value)| key == ENV_KEY && !value.is_empty()) {
-                let _ = std::fs::write(file, crate::agents::environment::apply(&text, &[(ENV_KEY.to_string(), String::new())]));
-            }
+            let _ = crate::agents::environment::change_file(file, |text| {
+                let has_one = crate::agents::environment::parse(text).iter().any(|(key, value)| key == ENV_KEY && !value.is_empty());
+                has_one.then(|| crate::agents::environment::apply(text, &[(ENV_KEY.to_string(), String::new())]))
+            });
         }
     }
 

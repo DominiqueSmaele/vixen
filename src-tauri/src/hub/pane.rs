@@ -16,7 +16,8 @@ impl Hub {
     pub async fn open_pane(&self, id: &str, url: Option<&str>, width: u32, height: u32) -> Result<(), String> {
         let browser = self.browser().ok_or("The browser isn't available in this Vixen.")?;
         let agents = self.agents().ok_or("Vixen is still starting. Try again in a moment.")?;
-        let app = agents.agent(id)?.env.url();
+        let env = agents.agent(id)?.env;
+        let app = env.url();
         if agents.is_archived(id) {
             return Err("This task is archived. Restore it to open its app.".into());
         }
@@ -30,7 +31,7 @@ impl Hub {
             Some(url) => address(url, app.as_deref())?,
             None => format!("{}/", app.as_deref().ok_or("This task's app has no address. Type one above.")?),
         };
-        if app.is_some_and(|app| is_on(&url, &app)) {
+        if env.path_on(&url).is_some() {
             agents.preview(id).await?;
         }
         let tab = browser.tab(&owner(id)).await?;
@@ -52,8 +53,8 @@ impl Hub {
     /// The element at a place in the pane, with the request that made its page.
     pub async fn inspect_pane(&self, id: &str, x: f64, y: f64) -> Result<Option<PickedElement>, String> {
         let Some(mut element) = self.pane(id)?.inspect(x, y).await? else { return Ok(None) };
-        let app = self.agents().and_then(|agents| agents.agent(id).ok()).and_then(|agent| agent.env.url());
-        element.request = app.filter(|app| is_on(&element.url, app)).and_then(|app| request_for(&self.runtime.list(id), &element.url[app.len()..]));
+        let agent = self.agents().and_then(|agents| agents.agent(id).ok());
+        element.request = agent.and_then(|agent| request_for(&self.runtime.list(id), agent.env.path_on(&element.url)?));
         Ok(Some(element))
     }
 
@@ -63,11 +64,6 @@ impl Hub {
             browser.close_tab(&owner(id)).await;
         }
     }
-}
-
-/// Whether `url` is a page of the app at `app`, not one that only starts alike, as port 80010 does.
-fn is_on(url: &str, app: &str) -> bool {
-    url.strip_prefix(app).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
 }
 
 /// The newest of `reports`, which are newest first, that answered the page at `path`.
@@ -80,13 +76,6 @@ fn request_for(reports: &[Report], path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_pages_of_the_app_itself_start_it() {
-        let app = "http://127.0.0.1:8001";
-        assert!(is_on("http://127.0.0.1:8001", app) && is_on("http://127.0.0.1:8001/cart", app) && is_on("http://127.0.0.1:8001?a=1", app));
-        assert!(!is_on("http://127.0.0.1:80010/", app) && !is_on("https://example.com/", app));
-    }
 
     #[test]
     fn a_page_is_matched_with_the_newest_request_that_made_it() {

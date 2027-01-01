@@ -39,6 +39,13 @@ pub struct AgentEnv {
     /// give them their own: the agent is told so.
     #[ts(skip)]
     pub shared_test_database: Option<String>,
+    /// What its HTTPS address starts with, picked once and kept for the task's life. None until
+    /// HTTPS addresses are switched on, as for tasks from before there were any.
+    #[ts(skip)]
+    pub name: Option<String>,
+    /// Its HTTPS address while those are in use, such as <https://fix-login.localhost:8443>.
+    #[ts(skip)]
+    pub https_url: Option<String>,
 }
 
 impl AgentEnv {
@@ -47,8 +54,37 @@ impl AgentEnv {
         self.database.take().into_iter().chain(self.test_database.take()).collect()
     }
 
+    /// Where its app is reached: the one address everything in Vixen gives.
     pub fn url(&self) -> Option<String> {
+        self.https_url.clone().or_else(|| self.plain_url())
+    }
+
+    /// The app on its port, which works also while it has an HTTPS address.
+    pub fn plain_url(&self) -> Option<String> {
         self.port.map(|port| format!("http://127.0.0.1:{port}"))
+    }
+
+    /// What follows the app's address in `url`, when that's a page of this app: at its plain
+    /// address, or at its HTTPS name or one under it. Not one that only starts alike, as port 80010 does.
+    pub fn path_on<'u>(&self, url: &'u str) -> Option<&'u str> {
+        let (scheme, rest) = url.split_once("://")?;
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (host, path) = rest.split_at(end);
+        let is_plain = || scheme == "http" && self.port.is_some_and(|port| host == format!("127.0.0.1:{port}"));
+        let is_named = || {
+            let Some(name) = &self.name else { return false };
+            let own = match host.rsplit_once(':') {
+                Some((_, port)) if port.parse::<u16>().is_ok() => format!("{name}{}:{port}", crate::local_https::LOCALHOST),
+                Some(_) => return false,
+                // Only while that's its address: otherwise it may be a site of Herd's.
+                None => match self.https_url.as_deref().and_then(|url| url.strip_prefix("https://")) {
+                    Some(own) => own.to_string(),
+                    None => return false,
+                },
+            };
+            scheme == "https" && (host == own || host.strip_suffix(&own).is_some_and(|before| before.ends_with('.')))
+        };
+        (is_plain() || is_named()).then_some(path)
     }
 }
 
@@ -362,6 +398,19 @@ fn read_value(written: &str) -> &str {
     written[..comment.unwrap_or(written.len())].trim()
 }
 
+/// Change a `.env` to what `change` makes of it, or leave it with None. A file that isn't there
+/// has nothing to change. One at a time, so a change made meanwhile isn't lost.
+pub fn change_file(path: &Path, change: impl FnOnce(&str) -> Option<String>) -> std::io::Result<()> {
+    static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = CHANGING.lock().unwrap();
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    change(&text).map_or(Ok(()), |text| std::fs::write(path, text))
+}
+
 /// The `.env` with `changes` made: lines already there change in place, others go at the end.
 pub fn apply(text: &str, changes: &[(String, String)]) -> String {
     let mut done = vec![false; changes.len()];
@@ -663,6 +712,54 @@ mod tests {
         assert!(dev_command("", &dir).unwrap().starts_with("php artisan serve"));
         assert_eq!(dev_command(" composer run dev ", &dir).as_deref(), Some("composer run dev"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_page_of_the_app_is_known_at_each_of_its_addresses_and_no_other() {
+        let env = AgentEnv { port: Some(8001), name: Some("cart".into()), ..AgentEnv::default() };
+        for (url, path) in [
+            ("http://127.0.0.1:8001", ""),
+            ("http://127.0.0.1:8001/cart", "/cart"),
+            ("http://127.0.0.1:8001?a=1", "?a=1"),
+            ("https://cart.localhost:8443/x#y", "/x#y"),
+            ("https://tenant.cart.localhost:8443", ""),
+        ] {
+            assert_eq!(env.path_on(url), Some(path), "{url}");
+        }
+        for url in [
+            "http://127.0.0.1:80010/",
+            "https://example.com/",
+            "https://gocart.localhost:8443/",
+            "https://cart.localhost.evil.example:8443/",
+            "http://cart.localhost:8443/",
+            "https://evil.example/https://cart.localhost:8443",
+            "https://cart.localhost:8443@evil.example/",
+            "8001",
+            "",
+        ] {
+            assert_eq!(env.path_on(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_name_without_a_port_is_the_apps_only_while_that_is_its_address() {
+        let env = AgentEnv { port: Some(8001), name: Some("cart".into()), https_url: Some("https://cart.test".into()), ..AgentEnv::default() };
+        assert_eq!((env.path_on("https://cart.test/x"), env.path_on("https://tenant.cart.test")), (Some("/x"), Some("")));
+        for url in ["https://gocart.test/", "http://cart.test/", "https://cart.test.evil.example/", "https://cart.localhost/"] {
+            assert_eq!(env.path_on(url), None, "{url}");
+        }
+        for https_url in [None, Some("https://cart.localhost:8443".to_string())] {
+            assert_eq!(AgentEnv { https_url, ..env.clone() }.path_on("https://cart.test/"), None, "it may be another program's site");
+        }
+    }
+
+    #[test]
+    fn a_task_saved_before_https_addresses_keeps_its_plain_one() {
+        let saved: AgentEnv = serde_json::from_str(
+            r#"{"port": 8101, "database": null, "redis_db": 2, "mail_user": "agent-x", "changed": [["APP_URL", "http://127.0.0.1:8101"]], "env_in_git": false}"#,
+        )
+        .unwrap();
+        assert_eq!((saved.name.as_deref(), saved.url().as_deref()), (None, Some("http://127.0.0.1:8101")));
     }
 
     #[test]

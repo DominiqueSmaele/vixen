@@ -12,6 +12,7 @@ mod instance;
 mod json;
 mod kept;
 mod lines;
+mod local_https;
 mod mail;
 mod mail_check;
 mod mail_relay;
@@ -331,6 +332,71 @@ async fn set_smtp_port(app: AppHandle, state: State<'_, AppState>, port: u16) ->
     }
     start_mail_server(&app, port).await;
     Ok(app.state::<MailServer>().status.lock().unwrap().clone())
+}
+
+// ---- HTTPS addresses for tasks' apps ------------------------------------------
+
+/// Bridges the HTTPS addresses to the settings, the agents, their browser and the window.
+struct TauriLocalHttps {
+    app: AppHandle,
+}
+
+impl local_https::Host for TauriLocalHttps {
+    fn app(&self, name: &str) -> Option<local_https::App> {
+        self.app.try_state::<Arc<AgentManager>>()?.app_named(name)
+    }
+
+    fn is_an_apps(&self, port: u16) -> bool {
+        self.app.try_state::<Arc<AgentManager>>().is_some_and(|agents| agents.is_an_apps_port(port))
+    }
+
+    fn use_addresses(&self, address: Option<&local_https::Address>) {
+        if let Some(agents) = self.app.try_state::<Arc<AgentManager>>() {
+            agents.use_https(address);
+        }
+    }
+
+    fn accept_key(&self, pin: Option<String>) -> engine::tools::BoxFuture<'static, ()> {
+        let browser = self.app.state::<Arc<browser::Browser>>().inner().clone();
+        Box::pin(async move { browser.accept_key(pin).await })
+    }
+
+    fn save(&self, settings: &local_https::LocalHttpsSettings) -> Result<(), String> {
+        self.app.state::<AppState>().config.lock().unwrap().change_and_save(|config| {
+            config.local_https = settings.clone();
+            Ok(())
+        })
+    }
+
+    fn changed(&self, status: &local_https::LocalHttpsStatus) {
+        let _ = self.app.emit("local-https-changed", status);
+    }
+}
+
+/// How tasks' HTTPS addresses are. Looks again whether they work, which "local-https-changed" tells.
+#[tauri::command]
+fn local_https_status(https: State<Arc<local_https::LocalHttps>>) -> local_https::LocalHttpsStatus {
+    let looking = https.inner().clone();
+    tauri::async_runtime::spawn(async move { looking.look_again().await });
+    https.status()
+}
+
+/// Switch tasks' HTTPS addresses on or off, on a port or with names under `.test`.
+#[tauri::command]
+async fn set_local_https(https: State<'_, Arc<local_https::LocalHttps>>, on: bool, port: u16, test_names: bool, replace: bool) -> Result<local_https::LocalHttpsStatus, String> {
+    https.switch(local_https::LocalHttpsSettings { on, port, test_names }, replace).await
+}
+
+/// Have macOS stop sending `.test` names to Vixen, which asks for the user's password.
+#[tauri::command]
+async fn remove_test_names(https: State<'_, Arc<local_https::LocalHttps>>) -> Result<local_https::LocalHttpsStatus, String> {
+    https.remove_names().await
+}
+
+/// Have macOS trust Vixen's certificate, which asks the user, or take that trust away again.
+#[tauri::command]
+async fn trust_local_https(https: State<'_, Arc<local_https::LocalHttps>>, trust: bool) -> Result<local_https::LocalHttpsStatus, String> {
+    if trust { https.trust().await } else { https.remove_trust().await }
 }
 
 // ---- Webhooks ---------------------------------------------------------------
@@ -2465,6 +2531,16 @@ fn main() {
             app.manage(hub);
             app.manage(agents);
 
+            // A copy of the data names the same worktrees as the Vixen in use, which says what
+            // address is in their `.env`: there it's off until it's switched on by hand.
+            let chosen = if custom_data_dir.is_none() { config.lock().unwrap().local_https.clone() } else { local_https::LocalHttpsSettings::default() };
+            let https =
+                local_https::LocalHttps::new(data_dir.join("https"), Arc::new(local_https::authority::ThisMac), Arc::new(TauriLocalHttps { app: app.handle().clone() }), chosen);
+            app.manage(https.clone());
+            if custom_data_dir.is_none() {
+                tauri::async_runtime::spawn(async move { https.start().await });
+            }
+
             missing_page::explain_if_missing(app.handle());
             build_tray(app.handle())?;
             update_badge(app.handle());
@@ -2520,6 +2596,10 @@ fn main() {
             save_attachment,
             mail_server_status,
             set_smtp_port,
+            local_https_status,
+            set_local_https,
+            remove_test_names,
+            trust_local_https,
             webhook_status,
             switch_webhooks,
             save_webhook_settings,
@@ -2724,6 +2804,7 @@ fn main() {
             stop_listening(app);
             app.state::<Arc<AgentManager>>().stop_all();
             app.state::<Arc<browser::Browser>>().stop_now();
+            app.state::<Arc<local_https::LocalHttps>>().stop_now();
             app.state::<Arc<webhooks::Webhooks>>().switch_off();
             app.state::<Arc<ServiceManager>>().stop_all_blocking();
         }

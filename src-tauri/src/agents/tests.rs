@@ -9,6 +9,7 @@ use std::time::Duration;
 
 mod accounts;
 mod actions;
+mod addresses;
 mod archive_interrupted;
 mod attached;
 mod clean_up;
@@ -9701,7 +9702,7 @@ async fn an_agent_never_inherits_the_projects_own_webhook_address() {
 #[test]
 fn an_agent_with_an_app_hears_about_webhooks_even_while_the_tunnel_is_off() {
     let off = AgentEnv { port: Some(8101), ..AgentEnv::default() };
-    let prompt = environment_prompt(&off);
+    let prompt = environment_prompt(&off, Path::new("/w"));
     assert!(prompt.contains("Webhooks") && prompt.contains(crate::webhooks::ENV_KEY) && prompt.contains("webhook_wait"), "{prompt}");
     assert!(!prompt.contains("keep them"), "no keys were set: {prompt}");
 
@@ -9711,12 +9712,12 @@ fn an_agent_with_an_app_hears_about_webhooks_even_while_the_tunnel_is_off() {
         changed: vec![("APP_URL".into(), "http://127.0.0.1:8101".into()), (crate::webhooks::ENV_KEY.into(), "https://x.trycloudflare.com/abc".into())],
         ..AgentEnv::default()
     };
-    let prompt = environment_prompt(&saved_earlier);
+    let prompt = environment_prompt(&saved_earlier, Path::new("/w"));
     assert!(prompt.contains("Webhooks") && prompt.contains("keep them: APP_URL."), "{prompt}");
     assert!(!prompt.contains("trycloudflare"), "{prompt}");
     let only_the_address = AgentEnv { port: Some(8101), changed: vec![(crate::webhooks::ENV_KEY.into(), "https://x.trycloudflare.com/abc".into())], ..AgentEnv::default() };
-    assert!(!environment_prompt(&only_the_address).contains("keep them"));
-    assert!(!environment_prompt(&AgentEnv::default()).contains("Webhooks"), "an agent without an app of its own gets no webhooks");
+    assert!(!environment_prompt(&only_the_address, Path::new("/w")).contains("keep them"));
+    assert!(!environment_prompt(&AgentEnv::default(), Path::new("/w")).contains("Webhooks"), "an agent without an app of its own gets no webhooks");
 }
 
 #[tokio::test]
@@ -10281,7 +10282,7 @@ async fn an_env_file_git_tracks_stays_as_it_is_and_its_values_go_into_the_enviro
     assert!(agent.env.env_in_git && given.contains(&("APP_URL".to_string(), url.clone())), "{given:?}");
     let target = fixture.manager.webhook_targets().into_iter().find(|target| target.id == format!("agent:{id}")).unwrap();
     assert_eq!(target.env_file, None, "nor does the webhook address go into it");
-    assert!(environment_prompt(&agent.env).contains("Git tracks this project's .env"));
+    assert!(environment_prompt(&agent.env, &agent.worktree).contains("Git tracks this project's .env"));
 }
 
 #[tokio::test]

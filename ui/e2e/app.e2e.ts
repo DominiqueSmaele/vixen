@@ -2038,6 +2038,88 @@ test('runtime context is off until turned on in Settings', async () => {
     await page.waitFor(`window.vixenFake.callsOf('save_preferences').some((call) => call.args.preferences.runtime_context === true)`, 'runtime context to be turned on');
 });
 
+test('HTTPS addresses are switched on, trusted and removed in Settings, and the task shows where its app is', async () => {
+    const page = await open();
+    const section = (text: string) =>
+        page.waitFor(`document.querySelector('#settings-local-https').textContent.includes(${JSON.stringify(text)})`, `the addresses to say “${text}”`);
+    const applyPort = async (port: string) => {
+        await page.eval(`document.querySelector('#https-port').select()`);
+        await page.type(port);
+        await page.press('Enter');
+    };
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="agents"]');
+    expect(await page.eval(`document.querySelector('[data-https-switch]').getAttribute('aria-checked')`)).toBe('false');
+    expect(await page.eval(`document.querySelector('[data-https-trust]')`)).toBeNull();
+
+    await page.click('[data-https-switch]');
+    await section('Not in use yet');
+    expect((await page.calls('set_local_https')).at(-1)).toEqual({ on: true, port: 8443, testNames: false, replace: false });
+    await page.click('[data-https-trust="true"]');
+    await section('In use');
+    await section('Remove Trust…');
+
+    // A port another program has is said, and what was typed stays to correct.
+    await applyPort('80');
+    await page.waitFor(`document.body.textContent.includes('Use a port between 1024 and 65535.')`, 'a port below 1024 to be refused');
+    await page.eval(`document.querySelector('.toast.error').remove()`);
+    expect(await page.calls('set_local_https')).toHaveLength(1);
+    await applyPort('9000');
+    await section('Another program already uses port 9000');
+    await applyPort('9443');
+    await section('fix-login.localhost:9443');
+    await section('In use');
+
+    await openTask(page, 'ready');
+    const appRow = (text: string) =>
+        page.waitFor(`document.querySelector('[data-panel-menu="app"]')?.textContent.includes(${JSON.stringify(text)})`, `the app's row to say “${text}”`);
+    await appRow('add-a-confirmation-page-after-signing-up.localhost');
+
+    // Names under .test: not while another program needs them, and a file one left is replaced only after asking.
+    const changed = async (fields: object) => {
+        const now = await page.eval<object>(`window.__TAURI__.core.invoke('local_https_status')`);
+        await page.emit('local-https-changed', { ...now, ...fields });
+    };
+    const testNames = `document.querySelector('[data-https-test-names]')`;
+    await page.click('.nav-item[data-view="settings"]');
+    await changed({ test_problem: 'Herd is installed and needs .test addresses itself.' });
+    await section('Herd is installed');
+    expect(await page.eval(`${testNames}.disabled`)).toBe(true);
+    await changed({ replaces_names: true });
+    await page.waitFor(`!${testNames}.disabled`, 'them to be offered');
+    const asked = (await page.calls('set_local_https')).length;
+    await page.click('[data-https-test-names]');
+    await page.waitFor(`!document.querySelector('#dialog').hidden`, 'to be asked first');
+    await page.press('Escape');
+    await page.click('[data-https-test-names]');
+    await page.click('#dialog-actions .button-primary');
+    await section('https://fix-login.test');
+    expect((await page.calls('set_local_https')).slice(asked)).toEqual([{ on: true, port: 9443, testNames: true, replace: true }]);
+    expect(await page.eval(`document.querySelector('#https-port')`)).toBeNull();
+    await openTask(page, 'ready');
+    await appRow('add-a-confirmation-page-after-signing-up.test');
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-https-test-names]');
+    await section('fix-login.localhost:9443');
+    await changed({ names_left: true });
+    await page.click('[data-https-names-remove]');
+    await page.waitFor(`!document.querySelector('[data-https-names-remove]')`, 'the rest to be removed');
+    await openTask(page, 'ready');
+    await appRow('add-a-confirmation-page-after-signing-up.localhost');
+    const running = await page.eval<object>(`window.__TAURI__.core.invoke('list_agents').then((agents) => agents.find((agent) => agent.id === 'ready'))`);
+    await page.emit('agent-changed', { ...running, dev_server: true, app_needs_restart: true });
+    await appRow('Needs a restart');
+    await page.click('[data-panel-menu="app"]');
+    await page.waitFor(`document.body.textContent.includes('Restart in Your Browser')`, 'the menu to offer it');
+    await page.press('Escape');
+
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-https-switch]');
+    await page.waitFor(`!document.querySelector('[data-https-trust]') && !document.querySelector('#https-port')`, 'only the switch to be left');
+    await openTask(page, 'ready');
+    await appRow(':8101');
+});
+
 test('the subagent model and clearing leftover folders can be changed in Settings', async () => {
     const page = await open();
     await page.click('.nav-item[data-view="settings"]');
@@ -8088,6 +8170,7 @@ test('the Agents settings are in groups with room, and nothing in them is cut of
         'Permissions',
         'Starting tasks',
         'While tasks work',
+        'Addresses',
         'Limits',
         'When tasks finish',
         'Instructions',

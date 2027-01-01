@@ -77,6 +77,9 @@ pub struct Config {
     /// The tunnel webhooks reach Vixen through. Its keys are in the Keychain.
     #[serde(default)]
     pub webhooks: crate::webhooks::TunnelSettings,
+    /// HTTPS addresses for tasks' apps. Off in older settings.
+    #[serde(default)]
+    pub local_https: crate::local_https::LocalHttpsSettings,
     /// The setup page's Start was pressed, so it doesn't open on its own again.
     #[serde(default)]
     pub setup_done: bool,
@@ -210,6 +213,7 @@ impl Config {
             triggers: Vec::new(),
             relay: crate::mail_relay::Relay::default(),
             webhooks: crate::webhooks::TunnelSettings::default(),
+            local_https: crate::local_https::LocalHttpsSettings::default(),
             setup_done: false,
             coding_agents: crate::coding_agents::Record::default(),
             path: PathBuf::new(),
@@ -1127,6 +1131,7 @@ mod tests {
         let config = Config::load(&path);
         assert_eq!(config.smtp_port, 2626);
         assert_eq!(config.preferences, Preferences::default());
+        assert!(!config.local_https.on && config.local_https.port == 8443, "apps keep their plain addresses");
         assert!(!config.relay.is_set_up(), "no outgoing server until one is set up");
         assert!(config.service_versions.is_empty(), "only the usual versions until others are added");
         assert!(!config.setup_done, "the setup page hasn't been finished");

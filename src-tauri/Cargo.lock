@@ -1404,6 +1404,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -4302,6 +4303,9 @@ version = "0.0.24"
 dependencies = [
  "base64 0.22.1",
  "block2",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "jiff",
  "libc",
  "mail-parser",
