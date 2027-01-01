@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::net::TcpListener;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Where agents' dev servers listen: one port each, from here up.
 /// What a task's app signs in to Vixen's mail catcher as, before the task's name: mail from
@@ -46,6 +47,10 @@ pub struct AgentEnv {
     /// Its HTTPS address while those are in use, such as <https://fix-login.localhost:8443>.
     #[ts(skip)]
     pub https_url: Option<String>,
+    /// The database whose snapshot `database` started as a copy of; None when it started empty,
+    /// as in agents saved before there were such copies.
+    #[ts(skip)]
+    pub filled_from: Option<String>,
 }
 
 impl AgentEnv {
@@ -95,6 +100,21 @@ pub struct Database {
     pub port: u16,
     pub name: String,
 }
+
+/// The snapshot a project's new tasks' databases start as a copy of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
+pub struct StartSnapshot {
+    /// The service it was taken on, such as `postgres` or `mysql@8.4`.
+    pub service: String,
+    /// The database it was taken of.
+    pub database: String,
+    /// The snapshot's id: its file's name.
+    pub snapshot: String,
+}
+
+/// Told how far the filling of a database is, a few words at a time.
+pub type Progress = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// What came of making a database for an agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,6 +370,12 @@ pub fn plan(inputs: &Inputs) -> Plan {
         }
     }
     plan
+}
+
+/// The database on this Mac a project's own `.env` names, if any.
+pub fn named_database(env: &str) -> Option<Database> {
+    let plan = plan(&Inputs { env, slug: "", port: FIRST_PORT, smtp_port: None, own_database: true, database_try: 1, redis_db: None });
+    Some(Database { name: plan.original?, ..plan.database? })
 }
 
 /// Where the app of a `.env` answers on this Mac: its first address key, such as `APP_URL`.
@@ -637,6 +663,15 @@ mod tests {
         let long = LARAVEL.replace("DB_DATABASE=shop", &format!("DB_DATABASE={}", "x".repeat(60)));
         let plan = plan(&Inputs { slug: &"very-long-task-name-".repeat(4), ..inputs(&long) });
         assert!(plan.database.unwrap().name.len() <= 63);
+    }
+
+    #[test]
+    fn a_projects_own_database_is_read_from_its_env() {
+        let named = |env: &str| super::named_database(env).map(|database| (database.connection, database.port, database.name));
+        assert_eq!(named("DB_CONNECTION=pgsql\nDB_PORT=5433\nDB_DATABASE=shop\n"), Some(("pgsql".into(), 5433, "shop".into())));
+        assert_eq!(named("DATABASE_URL=mysql://root@localhost/blog\n"), Some(("mysql".into(), 3306, "blog".into())));
+        assert_eq!(named("DATABASE_URL=postgres://db.example.com/shop\n"), None, "not on this Mac");
+        assert_eq!(named("PORT=3000\n"), None);
     }
 
     #[test]

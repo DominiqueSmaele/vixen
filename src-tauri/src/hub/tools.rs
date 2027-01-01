@@ -351,7 +351,10 @@ fn environment(hub: &Hub, agent: &str) -> String {
                 None => lines.push("App URL: none (Vixen found no free port)".into()),
             }
             match &env.database {
-                Some(database) => lines.push(format!("Own database: {} ({} on port {})", database.name, database.connection, database.port)),
+                Some(database) => {
+                    let from = env.filled_from.as_ref().map(|from| format!(", started as a copy of a snapshot of {from}")).unwrap_or_default();
+                    lines.push(format!("Own database: {} ({} on port {}){from}", database.name, database.connection, database.port));
+                }
                 None => lines.push("Own database: none; it uses what the .env says".into()),
             }
             if let Some(database) = &env.test_database {

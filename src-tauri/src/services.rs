@@ -6,6 +6,7 @@ pub mod browse;
 pub mod databases;
 #[cfg(test)]
 mod real_tests;
+pub mod templates;
 
 use crate::agents::environment::Created;
 use crate::config::Config;
@@ -287,6 +288,8 @@ pub struct ServiceManager {
     config: Arc<Mutex<Config>>,
     runtimes: Mutex<HashMap<String, Runtime>>,
     patience: Patience,
+    /// The loaded snapshots that new tasks' databases are copied from.
+    templates: templates::Templates,
     /// Becomes true once servers left running by a Vixen that crashed are gone; starts wait for it.
     leftovers_gone: tokio::sync::watch::Sender<bool>,
 }
@@ -309,6 +312,7 @@ impl ServiceManager {
             config,
             runtimes: Mutex::new(HashMap::new()),
             patience,
+            templates: templates::Templates::default(),
             leftovers_gone: tokio::sync::watch::Sender::new(false),
         });
         // Off the thread that made the manager, which is the app's main thread: stopping takes a while.
@@ -388,6 +392,7 @@ impl ServiceManager {
             config.save();
         }
         self.runtimes.lock().unwrap().remove(&instance.id);
+        let _ = std::fs::remove_dir_all(self.template_root(&instance));
         if delete_data {
             let _ = std::fs::remove_dir_all(self.data_dir(&instance));
             let _ = std::fs::remove_dir_all(self.snapshot_root(&instance));
@@ -534,6 +539,7 @@ impl ServiceManager {
             while manager.status(&instance) == Status::Starting {
                 if is_port_open(port) {
                     manager.set_status(&instance, Status::Running);
+                    manager.clean_templates_soon(&instance);
                     return;
                 }
                 if started.elapsed() > manager.patience.startup {
@@ -621,6 +627,8 @@ impl ServiceManager {
             return Ok(());
         }
         self.announce(&instance);
+        // Homebrew does one thing at a time: a language's version may be installing.
+        let _turn = crate::languages::homebrew::TURN.lock().await;
         let install = instance.install();
         self.log(&instance, format!("$ brew install {install}"));
 

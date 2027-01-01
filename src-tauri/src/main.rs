@@ -11,6 +11,7 @@ mod hub;
 mod instance;
 mod json;
 mod kept;
+mod languages;
 mod lines;
 mod local_https;
 mod mail;
@@ -76,7 +77,7 @@ struct AppState {
     /// Provider keys read from the Keychain, so it's asked once per key, not on every save.
     keys: Mutex<HashMap<String, Option<String>>>,
     /// Has triggers look at once, rather than at their next time.
-    look_for_triggers: Arc<tokio::sync::Notify>,
+    look_for_triggers: triggers::Wakes,
 }
 
 impl AppState {
@@ -445,6 +446,11 @@ impl webhooks::Host for TauriWebhooks {
 
     fn received(&self, webhook: &webhooks::WebhookSummary) {
         let _ = self.app.emit("webhook-received", webhook);
+        if webhook.app_failed()
+            && let Some(state) = self.app.try_state::<AppState>()
+        {
+            state.look_for_triggers.webhook_failed.notify_one();
+        }
     }
 }
 
@@ -740,6 +746,21 @@ impl agents::Host for TauriHost {
         Box::pin(async move { manager.create_agent_database(database.port, &database.name).await })
     }
 
+    fn create_filled_database(
+        &self,
+        database: &agents::environment::Database,
+        start: &agents::environment::StartSnapshot,
+        progress: agents::environment::Progress,
+    ) -> engine::tools::BoxFuture<'static, Result<agents::environment::Created, String>> {
+        let manager = self.app.state::<Arc<ServiceManager>>().inner().clone();
+        let (database, start) = (database.clone(), start.clone());
+        Box::pin(async move { manager.create_filled_agent_database(database.port, &database.name, &start, &progress).await })
+    }
+
+    fn start_snapshots_changed(&self, wanted: Vec<agents::environment::StartSnapshot>) {
+        self.app.state::<Arc<ServiceManager>>().keep_templates(wanted);
+    }
+
     fn drop_database(&self, database: &agents::environment::Database) -> engine::tools::BoxFuture<'static, Result<(), String>> {
         let manager = self.app.state::<Arc<ServiceManager>>().inner().clone();
         let database = database.clone();
@@ -748,6 +769,10 @@ impl agents::Host for TauriHost {
 
     fn webhook_url(&self, agent_id: &str) -> Option<String> {
         self.app.try_state::<Arc<webhooks::Webhooks>>()?.url_for(&format!("agent:{agent_id}"))
+    }
+
+    fn caught_webhooks(&self) -> Option<Arc<webhooks::WebhookStore>> {
+        Some(self.app.try_state::<Arc<webhooks::Webhooks>>()?.store.clone())
     }
 }
 
@@ -883,12 +908,16 @@ struct ProjectSettingsView {
     repo_teardown: bool,
     /// A check guessed from the project's test runner, run in parallel when it can be.
     suggested_check: Option<String>,
+    /// What its tasks' databases can start as a copy of; None without a local MySQL or PostgreSQL.
+    start_snapshots: Option<services::templates::StartSnapshots>,
 }
 
 #[tauri::command]
-fn project_settings(manager: State<Arc<AgentManager>>, project_id: String) -> Result<ProjectSettingsView, String> {
+fn project_settings(manager: State<Arc<AgentManager>>, services: State<Arc<ServiceManager>>, project_id: String) -> Result<ProjectSettingsView, String> {
     let project = manager.projects().into_iter().find(|project| project.id == project_id).ok_or("That project no longer exists.")?;
+    let database = std::fs::read_to_string(project.path.join(".env")).ok().and_then(|env| agents::environment::named_database(&env));
     Ok(ProjectSettingsView {
+        start_snapshots: database.and_then(|database| services.start_snapshots(database.port, &database.name)),
         suggested_check: agents::test_runner::suggested_check(&project.path),
         settings: project.settings,
         repo_script: manager.has_repo_script(&project_id)?,
@@ -899,6 +928,66 @@ fn project_settings(manager: State<Arc<AgentManager>>, project_id: String) -> Re
 #[tauri::command]
 fn save_project_settings(manager: State<Arc<AgentManager>>, project_id: String, settings: agents::setup::ProjectSettings) -> Result<Project, String> {
     manager.save_project_settings(&project_id, settings)
+}
+
+/// The versions of each language on this Mac, and those Homebrew has besides.
+#[tauri::command]
+async fn list_languages(manager: State<'_, Arc<AgentManager>>) -> Result<languages::LanguagesView, String> {
+    manager.languages_view().await
+}
+
+/// Read which versions Homebrew has; with `update`, look for new ones first.
+#[tauri::command]
+async fn refresh_languages(manager: State<'_, Arc<AgentManager>>, update: bool) -> Result<(), String> {
+    manager.refresh_languages(update).await
+}
+
+/// Install a version of a language with Homebrew.
+#[tauri::command]
+async fn install_language(manager: State<'_, Arc<AgentManager>>, language: String, line: String) -> Result<(), String> {
+    manager.install_language(&language, &line).await
+}
+
+/// Update a version Homebrew installed. Away from what runs on it only with `even_in_use`.
+#[tauri::command]
+async fn update_language(manager: State<'_, Arc<AgentManager>>, language: String, id: String, even_in_use: bool) -> Result<(), String> {
+    manager.update_language(&language, &id, even_in_use).await
+}
+
+/// Remove a version Homebrew installed. One something runs on only with `even_in_use`.
+#[tauri::command]
+async fn remove_language(manager: State<'_, Arc<AgentManager>>, language: String, id: String, even_in_use: bool) -> Result<(), String> {
+    manager.remove_language(&language, &id, even_in_use).await
+}
+
+/// A Homebrew PHP's settings and extensions.
+#[tauri::command]
+async fn php_settings(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<languages::PhpView, String> {
+    manager.php_view(&id).await
+}
+
+/// Save a Homebrew PHP's settings, in a file of Vixen's own.
+#[tauri::command]
+fn save_php_settings(manager: State<Arc<AgentManager>>, id: String, settings: languages::PhpSettings) -> Result<(), String> {
+    manager.save_php(&id, settings)
+}
+
+/// Build an extension for a Homebrew PHP and load it in what Vixen runs.
+#[tauri::command]
+async fn add_php_extension(manager: State<'_, Arc<AgentManager>>, id: String, extension: String) -> Result<(), String> {
+    manager.add_php_extension(&id, &extension).await
+}
+
+/// Remove an extension Vixen added.
+#[tauri::command]
+fn remove_php_extension(manager: State<Arc<AgentManager>>, id: String, extension: String) -> Result<(), String> {
+    manager.remove_php_extension(&id, &extension)
+}
+
+/// What a project runs with of each language, with the picks on the screen.
+#[tauri::command]
+async fn project_languages(manager: State<'_, Arc<AgentManager>>, project_id: String, picks: languages::Picks) -> Result<Vec<languages::ProjectLanguage>, String> {
+    manager.project_languages(&project_id, &picks).await
 }
 
 /// The project's own `.env`, in its main checkout, for the editor.
@@ -1247,7 +1336,7 @@ fn save_trigger(state: State<AppState>, manager: State<Arc<AgentManager>>, trigg
     trigger.check_project(manager.projects_with_scratch().iter().any(|project| project.id == trigger.project_id))?;
     let mut config = state.config.lock().unwrap();
     config.change_and_save(|config| triggers::save(&mut config.triggers, trigger))?;
-    state.look_for_triggers.notify_one();
+    state.look_for_triggers.saved.notify_one();
     Ok(trigger_views(&config))
 }
 
@@ -1942,7 +2031,7 @@ fn set_linear_key(app: AppHandle, key: String) -> Result<String, String> {
 #[tauri::command]
 fn set_sentry_token(app: AppHandle, token: String) -> Result<String, String> {
     let hint = set_service_key(&app, config::SENTRY_ACCOUNT, &token)?;
-    app.state::<AppState>().look_for_triggers.notify_one();
+    app.state::<AppState>().look_for_triggers.saved.notify_one();
     Ok(hint)
 }
 
@@ -2427,7 +2516,7 @@ fn main() {
             app.manage(MailServer { status: Mutex::new(MailServerStatus { port: smtp_port, running: false, error: None }), task: Mutex::new(None) });
             let manager = ServiceManager::new(Arc::new(services::TauriEvents(app.handle().clone())), data_dir.join("services"), config.clone());
             app.manage(manager.clone());
-            app.manage(AppState { config: config.clone(), data_dir: data_dir.clone(), keys: Mutex::new(HashMap::new()), look_for_triggers: Arc::default() });
+            app.manage(AppState { config: config.clone(), data_dir: data_dir.clone(), keys: Mutex::new(HashMap::new()), look_for_triggers: triggers::Wakes::default() });
             let listener = app.handle().clone();
             app.manage(dictation::Dictation::new(move |heard| {
                 let _ = listener.emit("dictation-heard", heard);
@@ -2451,14 +2540,21 @@ fn main() {
                 eprintln!("{error}");
             }
             let worktree_root = config::worktree_root(&home, custom_data_dir.as_deref());
+            let languages = Arc::new(languages::Languages::of_this_mac(home.clone(), data_dir.join("languages")));
             let agents = AgentManager::new(Arc::new(TauriHost { app: app.handle().clone() }), data_dir.clone(), worktree_root, move || {
                 let env = agents::shell_env::login_environment();
                 let fallback = home.join(".local").join("bin").join("claude");
                 let claude = agents::shell_env::find_executable("claude", &env, std::slice::from_ref(&fallback)).unwrap_or(fallback);
                 Launch { claude, env }
             });
+            let told = app.handle().clone();
+            languages.on_change(move || {
+                let _ = told.emit("languages-changed", ());
+            });
+            agents.set_languages(languages);
             // Before anything below puts a new date on a task: those tell it whether the clock can be right.
             agents.clean_up_by_itself();
+            agents.tell_start_snapshots();
             // Copy first: apply_preferences locks the config itself.
             let preferences = config.lock().unwrap().preferences.clone();
             apply_preferences(app.handle(), &agents, &preferences);
@@ -2487,10 +2583,6 @@ fn main() {
                         let _ = told.emit("schedules-changed", ());
                     },
                 );
-                let told = app.handle().clone();
-                triggers::watch(config.clone(), agents::events::Events(agents.clone()), app.state::<AppState>().look_for_triggers.clone(), move || {
-                    let _ = told.emit("triggers-changed", ());
-                });
             }
             let tidy = agents.clone();
             tauri::async_runtime::spawn(async move {
@@ -2529,6 +2621,13 @@ fn main() {
             });
             app.manage(caught);
             app.manage(hub);
+            // Once there are caught webhooks to look at, and not on a copy of the data, as for schedules.
+            if custom_data_dir.is_none() {
+                let told = app.handle().clone();
+                triggers::watch(config.clone(), agents::events::Events(agents.clone()), app.state::<AppState>().look_for_triggers.clone(), move || {
+                    let _ = told.emit("triggers-changed", ());
+                });
+            }
             app.manage(agents);
 
             // A copy of the data names the same worktrees as the Vixen in use, which says what
@@ -2712,6 +2811,16 @@ fn main() {
             project_branches,
             project_settings,
             save_project_settings,
+            list_languages,
+            refresh_languages,
+            install_language,
+            update_language,
+            remove_language,
+            php_settings,
+            save_php_settings,
+            add_php_extension,
+            remove_php_extension,
+            project_languages,
             project_env,
             save_project_env,
             agent_dev_server,

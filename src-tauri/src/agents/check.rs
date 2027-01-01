@@ -51,6 +51,8 @@ enum Outcome {
     Failed {
         output: String,
     },
+    /// It couldn't start, for a reason the agent can't do anything about.
+    CantRun(String),
     /// The user stopped it, or `superseded` by a message of theirs, which starts a turn of its own.
     Stopped {
         superseded: bool,
@@ -155,7 +157,7 @@ impl AgentManager {
 
         let mut variables = match self.script_env(id) {
             Ok(variables) => variables,
-            Err(error) => return Outcome::Failed { output: error },
+            Err(error) => return Outcome::CantRun(error),
         };
         let superseded = std::sync::atomic::AtomicBool::new(false);
         let stop = async {
@@ -214,6 +216,7 @@ impl AgentManager {
                 self.finish_turn(id, None, "Finished. The check passes.");
                 self.ended_well(id);
             }
+            Outcome::CantRun(error) => self.finish_turn(id, Some((format!("The check didn't run. {error}"), true)), "The check didn't run."),
             Outcome::Stopped { superseded: true } => {}
             Outcome::Stopped { superseded: false } => self.finish_turn(id, Some(("The check was stopped.".into(), false)), "The check was stopped."),
             Outcome::Failed { output } => {

@@ -48,7 +48,7 @@
 - **Several Claude accounts:** add your other accounts in Settings, and continue a stopped task on one of them.
 - **Dictate instead of typing:** talk, and the words appear in the message box to edit and send (<kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>D</kbd>). Your Mac does the listening, without a server.
 - **Pick up after a restart:** when Vixen closed while agents worked, one click continues them all.
-- **Tasks that start on their own:** on a schedule, or when a GitHub or Linear issue gets a label, someone asks you for a review, or Sentry sees a new error. They can plan first and wait for your approval.
+- **Tasks that start on their own:** on a schedule, or when a GitHub or Linear issue gets a label, someone asks you for a review, Sentry sees a new error, CI fails on the base branch, Dependabot opens an alert, or your app fails on a webhook. They can plan first and wait for your approval.
 - **Side questions:** type `/btw` and a question to ask about a task while it works, without interrupting it.
 - **Put a task on hold,** or snooze it until this evening, tomorrow or Monday. It keeps its worktree, database and conversation, while its agent and app stop to free memory. A message or news on its pull request brings it back.
 - **Review the change** file by file, ticking off what you viewed, with inline comments that go back to the agent, or edit a file yourself right there, then commit, merge or open a pull request. Vixen tells the agent about failed checks and review comments on its pull request. The task shows the pull request's checks, review and conflicts, with buttons to have the agent fix them. One bar above the task always says where its branch stands and gives the next step: commit and push, create the pull request, or merge it on GitHub at exactly the commit you see. Vixen can archive the task once that's merged on GitHub.
@@ -79,6 +79,8 @@ MySQL, PostgreSQL, Redis, Memcached, Meilisearch, Typesense, MongoDB and S3 stor
 - Start and stop each one, or have it start with Vixen. Run several versions side by side.
 - Copy the `.env` lines for your project and read the logs.
 - Browse databases, open them in TablePlus, Sequel Ace or Postico, and take snapshots you can restore.
+- Start each new task with a copy of a snapshot, so agents test on realistic data. Pick one in the project's settings, under App. It's loaded once; after that a copy takes seconds, also of a few GB.
+- **Languages:** see every version of PHP, Node, Python, Ruby and Go on your Mac, and install, update and remove Homebrew's. Each project runs on the version its own files ask for, such as `.nvmrc` or `composer.json`, in everything Vixen starts for it; its settings show which that is and let you pick another. Versions from Herd, nvm, mise and other tools are used, never changed. For Homebrew's PHP, set its limits and add Redis, Xdebug, Imagick or PCOV, for what Vixen runs only.
 
 Close the window and Vixen keeps running in the menu bar, with your services and agents still going. Its menu shows how much of your Claude and Codex plans' session and weekly limits is used, and when they reset.
 
