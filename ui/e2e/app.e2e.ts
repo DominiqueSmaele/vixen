@@ -1031,6 +1031,27 @@ test('the usage history charts each day, lists the costliest tasks and models, s
     await page.waitFor(`document.querySelector('#dialog').hidden`, 'the dialog to close');
 });
 
+test('a busy usage history stays short in a tall window, with the rest of the tasks behind a button', async () => {
+    const page = await open({ busyHistory: true }, { height: 1200 });
+    await page.click('#usage-ring');
+    await page.click('[data-usage-history]');
+    await page.waitFor(`document.querySelector('.usage-show-rest')`, 'the history');
+    const tasks = `[...document.querySelectorAll('#usage-history .spending-row')].filter((row) => row.innerText.startsWith('Task ') && row.checkVisibility()).length`;
+    const scrolls = `document.querySelector('#usage-history').scrollHeight > document.querySelector('#usage-history').clientHeight`;
+    expect(await page.eval<number>(tasks)).toBe(5);
+    expect(await page.text('.usage-show-rest')).toBe('Show 5 more');
+    expect((await page.box('.dialog')).height).toBeLessThanOrEqual(700);
+
+    await page.click('.usage-show-rest');
+    expect(await page.eval<number>(tasks)).toBe(10);
+    expect(await page.text('.usage-show-rest')).toBe('Show fewer');
+    expect(await page.eval<boolean>(scrolls), 'the history scrolls instead of growing').toBe(true);
+    expect((await page.box('.dialog')).height).toBeLessThanOrEqual(700);
+
+    await page.click('.usage-show-rest');
+    expect(await page.eval<number>(tasks)).toBe(5);
+});
+
 test('a usage history recorded for only a few days charts those days, and says what was spent before tasks were counted', async () => {
     const page = await open({ recordedDays: 3 });
     await page.click('#usage-ring');
