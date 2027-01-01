@@ -2203,6 +2203,21 @@ test('a trigger is made in Settings with the fields its kind needs, switched off
     await page.waitFor(`!document.querySelector('#settings-triggers')?.innerText.includes('Production errors')`, 'the trigger to go');
 });
 
+test('a trigger for failed CI asks for nothing but a name', async () => {
+    const page = await open({}, { width: 1100, height: 900 });
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="schedules"]');
+    await page.click('[data-trigger-new]');
+    await page.waitFor(`!!document.querySelector('#trg-name')`, 'the trigger dialog');
+    await page.eval(`document.querySelector('#trg-name').value = 'Red builds'`);
+    await page.pick('trg-when', 'failed_ci');
+    expect([await page.visible('#trg-label-field'), await page.visible('#trg-sentry-field'), await page.visible('#trg-outsiders-field')]).toEqual([false, false, false]);
+    expect(await page.eval(`document.querySelector('#trg-prompt').value`)).toBe('Find out why this workflow fails and fix it.');
+    await page.clickText('#dialog button', 'Add Trigger');
+    await page.waitFor(`document.querySelector('#settings-triggers')?.innerText.includes('CI failures on the base branch · shop · nothing started yet')`, 'the trigger to show');
+    expect((await page.calls('save_trigger'))[0].trigger).toMatchObject({ when: 'failed_ci', plan_first: true, on: true });
+});
+
 test('a schedule whose project was removed is only saved once another project is picked', async () => {
     const orphan = {
         id: 'schedule-1',

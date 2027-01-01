@@ -31,10 +31,10 @@ export function triggersHtml(triggers: TriggerView[], projects: Project[]): stri
             </div>`,
     );
     const add = `
-        <div class="settings-row" data-row="new-trigger" data-words="event automatic github issue label review linear sentry error">
+        <div class="settings-row" data-row="new-trigger" data-words="event automatic github issue label review linear sentry error ci workflow actions failed">
             <div class="settings-text">
                 <div class="settings-label">${triggers.length ? 'Another trigger' : 'Triggers'}</div>
-                <div class="settings-help">${projects.length ? 'Start a task for a new issue, review request or error.' : 'Add a project first, to start tasks in it.'}</div>
+                <div class="settings-help">${projects.length ? 'Start a task for a new issue, review request or failure.' : 'Add a project first, to start tasks in it.'}</div>
             </div>
             <div class="settings-control"><button class="button" type="button" data-trigger-new ${projects.length ? '' : 'disabled title="Add a project first."'}>New Trigger</button></div>
         </div>`;

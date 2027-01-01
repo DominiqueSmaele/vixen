@@ -15,6 +15,7 @@ test('a trigger says what it waits for, for each kind', () => {
         'GitHub reviews asked of you',
         'Linear issues labelled “agent”',
         'New Sentry errors in acme/shop',
+        'CI failures on the base branch',
     ]);
 });
 

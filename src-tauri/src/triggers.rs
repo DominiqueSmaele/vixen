@@ -1,11 +1,13 @@
 //! Tasks that start when something happens: a GitHub or Linear issue gets a label, someone asks
-//! for a review, or Sentry sees a new error. Vixen looks every few minutes, so it needs no public
+//! for a review, Sentry sees a new error, or CI fails on the base branch. Vixen looks every few minutes, so it needs no public
 //! address, and what happened while it was closed starts its task when it's back.
 //!
 //! What always holds:
 //! - An issue, review request or error starts at most one task per trigger. It's saved as started
 //!   before its task is, so neither a restart nor a second look starts another. A review asked for
 //!   again after it was given is a new request.
+//! - A workflow that keeps failing is one failure, whatever commits come meanwhile: only once it
+//!   passed can it fail anew.
 //! - What was there already when a trigger was made, switched on or pointed elsewhere starts
 //!   nothing: the first look that succeeds only notes it.
 //! - A look or a start that fails loses nothing: the next look tries again.
@@ -42,6 +44,8 @@ pub enum When {
     LinearIssue,
     /// Sentry sees an error for the first time.
     SentryError,
+    /// A workflow fails on the branch the project's tasks start from.
+    FailedCi,
 }
 
 /// What the user picked for a trigger; an empty id makes a new one.
@@ -120,10 +124,22 @@ pub struct TriggerView {
 /// One thing a look found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
-    /// The same at every look.
+    /// The same at every look. For a failure it's `<what fails>:<number>`, numbered as they came,
+    /// and may be a newer one of those `covers` takes for the same.
     pub id: String,
     /// Where it is, for the agent.
     pub url: String,
+    /// For a failure: the number of the last time before it that the same thing passed, or 0.
+    pub passed: u64,
+}
+
+/// Whether `item` is what was noted as `seen`, or a failure that goes on since then.
+fn covers(when: When, seen: &str, item: &Item) -> bool {
+    if seen == item.id {
+        return true;
+    }
+    let (Some((what, number)), Some((fails, _))) = (seen.split_once(':'), item.id.split_once(':')) else { return false };
+    when == When::FailedCi && what == fails && number.parse::<u64>().is_ok_and(|number| item.passed < number)
 }
 
 /// What a look found, oldest first.
@@ -212,6 +228,11 @@ impl TriggerInput {
 }
 
 impl Trigger {
+    /// Whether a task was started for `item`, or it was there before the trigger.
+    fn knows(&self, item: &Item) -> bool {
+        self.seen.iter().any(|seen| covers(self.picked.when, seen, item))
+    }
+
     pub fn view(&self) -> TriggerView {
         TriggerView { picked: self.picked.clone(), last_run: self.last_run, last_error: self.last_error.clone(), waiting: self.waiting, left_alone: self.left_alone }
     }
@@ -268,7 +289,8 @@ fn current<'a>(config: &'a mut Config, looked: &Trigger) -> Option<&'a mut Trigg
 fn observe(config: &Mutex<Config>, looked: &Trigger, found: &Found) -> Vec<Item> {
     let mut config = config.lock().unwrap();
     let Some(trigger) = current(&mut config, looked) else { return Vec::new() };
-    let is_there = |id: &String| found.items.iter().any(|item| item.id == *id);
+    let when = trigger.picked.when;
+    let is_there = |id: &String| found.items.iter().any(|item| covers(when, id, item));
     let before = (trigger.armed, trigger.seen.clone());
     if trigger.picked.when == When::GithubReview {
         // Older versions of Vixen only noted the pull request: that was the request there is now.
@@ -295,7 +317,7 @@ fn observe(config: &Mutex<Config>, looked: &Trigger, found: &Found) -> Vec<Item>
         trigger.armed = true;
         trigger.seen = found.items.iter().map(|item| item.id.clone()).collect();
     }
-    let fresh = found.items.iter().filter(|item| !trigger.seen.contains(&item.id)).cloned().collect();
+    let fresh = found.items.iter().filter(|item| !trigger.knows(item)).cloned().collect();
     if before != (trigger.armed, trigger.seen.clone()) {
         config.save();
     }
@@ -317,7 +339,7 @@ enum Claim {
 /// Mark `item` as started, before its task is.
 fn claim(config: &Mutex<Config>, looked: &Trigger, item: &Item, today: &str) -> Claim {
     let mut config = config.lock().unwrap();
-    let Some(trigger) = current(&mut config, looked).filter(|trigger| !trigger.seen.contains(&item.id)) else { return Claim::Gone };
+    let Some(trigger) = current(&mut config, looked).filter(|trigger| !trigger.knows(item)) else { return Claim::Gone };
     if trigger.day != today {
         trigger.day = today.to_string();
         trigger.started_today = 0;
@@ -429,12 +451,16 @@ fn new_id() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
 
     /// What there is to find, and the tasks started for it.
     #[derive(Default)]
     struct Fake {
         there: Mutex<Vec<String>>,
+        /// The last time before them that what fails passed.
+        passed: AtomicU64,
         started: Mutex<Vec<String>>,
         look_fails: Mutex<Option<String>>,
         start_fails: Mutex<Option<String>>,
@@ -458,7 +484,10 @@ mod tests {
             if let Some(error) = self.look_fails.lock().unwrap().clone() {
                 return Err(error);
             }
-            Ok(Found { items: self.there.lock().unwrap().iter().map(|id| Item { id: id.clone(), url: format!("u/{id}") }).collect(), left_alone: 0 })
+            Ok(Found {
+                items: self.there.lock().unwrap().iter().map(|id| Item { id: id.clone(), url: format!("u/{id}"), passed: self.passed.load(Ordering::Relaxed) }).collect(),
+                left_alone: 0,
+            })
         }
 
         async fn describe(&self, _: &Trigger, item: &Item) -> String {
@@ -558,7 +587,7 @@ mod tests {
         // Both found it new before either claimed it.
         fake.has(&["1", "2"]);
         let looked = config.lock().unwrap().triggers[0].clone();
-        let item = Item { id: "2".into(), url: "u/2".into() };
+        let item = Item { id: "2".into(), url: "u/2".into(), passed: 0 };
         assert!(matches!(claim(&config, &looked, &item, "2026-12-25"), Claim::Taken(_)));
         assert!(matches!(claim(&config, &looked, &item, "2026-12-25"), Claim::Gone));
     }
@@ -717,6 +746,47 @@ mod tests {
         assert_eq!(config.lock().unwrap().triggers[0].seen, ["7:200"]);
     }
 
+    #[tokio::test]
+    async fn a_workflow_that_stays_red_starts_one_task_until_it_passed_and_fails_again() {
+        let (config, path) = config("ci", input(When::FailedCi));
+        let fake = Fake::default();
+        fake.has(&["7:100"]);
+        look_for_all(&config, &fake).await;
+        fake.has(&["7:110"]);
+        look_for_all(&config, &fake).await;
+        assert_eq!(fake.started(), Vec::<String>::new(), "it was red when the trigger was made");
+
+        // It passed between two looks, and failed again.
+        fake.passed.store(120, Ordering::Relaxed);
+        fake.has(&["7:130"]);
+        tokio::join!(look_for_all(&config, &fake), look_for_all(&config, &fake));
+        assert_eq!(fake.started(), ["Fix it.\n\nu/7:130"]);
+
+        // More commits while it's red, seen by a look from before and one after a restart.
+        let (looked, newer) = (config.lock().unwrap().triggers[0].clone(), Item { id: "7:140".into(), url: String::new(), passed: 120 });
+        assert!(matches!(claim(&config, &looked, &newer, "2026-12-25"), Claim::Gone));
+        let restarted = Mutex::new(Config::load(&path));
+        fake.has(&["7:140"]);
+        look_for_all(&restarted, &fake).await;
+        // The run it started for is being retried, so an older failure is the newest there is.
+        fake.has(&["7:125"]);
+        look_for_all(&restarted, &fake).await;
+        assert_eq!(fake.started(), Vec::<String>::new());
+
+        // The run it started for passed on a retry, and a later one fails.
+        fake.passed.store(130, Ordering::Relaxed);
+        fake.has(&["7:150"]);
+        *fake.start_fails.lock().unwrap() = Some("The disk is full.".into());
+        look_for_all(&restarted, &fake).await;
+        *fake.start_fails.lock().unwrap() = None;
+        fake.has(&["7:160"]);
+        look_for_all(&restarted, &fake).await;
+        assert_eq!(fake.started(), ["Fix it.\n\nu/7:160"], "a start that failed is tried again, once");
+        fake.has(&["7:160", "8:155"]);
+        look_for_all(&restarted, &fake).await;
+        assert_eq!(fake.started(), ["Fix it.\n\nu/8:155"], "another workflow is another failure");
+    }
+
     #[test]
     fn remembers_enough_and_never_forgets_what_is_still_there() {
         let (config, _) = config("remember", input(When::GithubIssue));
@@ -727,7 +797,7 @@ mod tests {
             config.triggers[0].seen = ids;
         }
         let looked = config.lock().unwrap().triggers[0].clone();
-        let found = Found { items: vec![Item { id: "0".into(), url: String::new() }], left_alone: 0 };
+        let found = Found { items: vec![Item { id: "0".into(), url: String::new(), passed: 0 }], left_alone: 0 };
         assert!(observe(&config, &looked, &found).is_empty());
         let config = config.lock().unwrap();
         let seen = &config.triggers[0].seen;

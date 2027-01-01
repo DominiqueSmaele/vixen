@@ -12,6 +12,7 @@ export const WHENS: { value: When; label: string }[] = [
     { value: 'github_review', label: 'GitHub asks you for a review' },
     { value: 'linear_issue', label: 'A Linear issue has a label' },
     { value: 'sentry_error', label: 'Sentry sees a new error' },
+    { value: 'failed_ci', label: 'CI fails on the base branch' },
 ];
 
 /** What each kind's tasks are told, unless the user writes something else. */
@@ -20,6 +21,7 @@ const PROMPTS: Record<When, string> = {
     github_review: 'Review this pull request. Say what must change before it’s merged, and why.',
     linear_issue: 'Do what this issue asks.',
     sentry_error: 'Find the cause of this error and fix it.',
+    failed_ci: 'Find out why this workflow fails and fix it.',
 };
 
 /** The most tasks a day a trigger can be set to start, as Rust checks it. */
@@ -45,6 +47,8 @@ export function describeTrigger(trigger: Pick<TriggerView, 'when' | 'label' | 's
             return `Linear issues labelled “${trigger.label}”`;
         case 'sentry_error':
             return `New Sentry errors in ${trigger.sentry_project}`;
+        case 'failed_ci':
+            return 'CI failures on the base branch';
     }
 }
 
