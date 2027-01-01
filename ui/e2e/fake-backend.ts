@@ -76,6 +76,8 @@ export type Scenario = {
     spending?: Spending;
     /** Commands that fail from the start, with the message Rust gives. */
     refuses?: Record<string, string>;
+    /** What Paste in a field's menu puts in. */
+    clipboard?: string;
     /** What Continue all says about tasks that couldn't go on. */
     cantContinue?: string;
     /** The caught mail's HTML, instead of the welcome mail's. */
@@ -540,6 +542,7 @@ const preferences: Preferences = {
     pull_base_branch: true,
     split_requests: true,
     tell_conflicts: true,
+    offer_instructions: true,
     auto_start_dev_servers: false,
     runtime_context: false,
     editor: 'Visual Studio Code',
@@ -980,6 +983,30 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
             state.agents = state.agents.map((candidate) => (candidate.id === id ? rated : candidate));
             emit('agent-changed', rated);
             return null;
+        }
+        case 'read_clipboard':
+            return scenario.clipboard ?? null;
+        case 'suggest_instruction': {
+            const entry = state.transcripts[id]?.[Number(args.entry)];
+            return entry?.kind === 'user' ? entry.text : '';
+        }
+        case 'keep_instruction':
+        case 'dismiss_instruction': {
+            const task = state.agents.find((candidate) => candidate.id === id);
+            const project = state.projects.find((candidate) => candidate.id === task?.project_id);
+            if (!task || !project) throw 'That agent no longer exists.';
+            if (command === 'dismiss_instruction' || args.offered !== null) {
+                const answered = { ...task, instruction_offer: null };
+                state.agents = state.agents.map((candidate) => (candidate.id === id ? answered : candidate));
+                emit('agent-changed', answered);
+            }
+            if (command === 'dismiss_instruction') return null;
+            // As Rust does, on a line of its own after the others, once.
+            const defaults = project.settings.defaults;
+            const lines = defaults.instructions.split('\n').filter(Boolean);
+            const added = !lines.includes(String(args.text));
+            if (added) project.settings = { ...project.settings, defaults: { ...defaults, instructions: [...lines, String(args.text)].join('\n') } };
+            return { project, added };
         }
         case 'restore_agent': {
             const task = state.archived.find((candidate) => candidate.id === id);

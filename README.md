@@ -42,6 +42,7 @@
 - **Each task gets its own app, too:** a database, a port with a preview, and an inbox for the mail it sends.
 - **Teams:** a lead agent splits work between workers, and a reviewer checks it before it's merged. Vixen warns you, and the agents, when their changes conflict, and tasks can wait in a queue to start after another one merges.
 - **Safe by default:** commands on Vixen's tools run in a sandbox that keeps writes inside the worktree (Codex uses its own). You set per-project allow and never rules, every turn is a checkpoint you can restore, and each agent has a spending limit.
+- **Correct it once:** say “we never edit generated files” and Vixen offers to save that as an instruction of the project, which later tasks follow. Nothing is saved until you click, and you can start one from any message of yours.
 - **Work through the night:** a task the Claude limit stops goes on by itself once the limit resets, and queued tasks start then too.
 - **Several Claude accounts:** add your other accounts in Settings, and continue a stopped task on one of them.
 - **Dictate instead of typing:** talk, and the words appear in the message box to edit and send (<kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>D</kbd>). Your Mac does the listening, without a server.

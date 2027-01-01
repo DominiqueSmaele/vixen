@@ -138,6 +138,12 @@ fn scrub_text(text: &str, home: &str, is_message: bool) -> String {
     scrubbed
 }
 
+/// Whether `text` looks like it holds a key, or an address with a user name and password in it.
+pub fn holds_key(text: &str) -> bool {
+    let scrubbed = scrub_text(text, "", true);
+    ["[key]", "[credentials]"].iter().any(|mark| scrubbed.matches(mark).count() > text.matches(mark).count())
+}
+
 /// `text` with what comes between `scheme://` and `@` in an address, such as the user name
 /// and password in `postgres://root:secret@127.0.0.1`, as `[credentials]`.
 fn scrub_credentials(text: &str) -> String {

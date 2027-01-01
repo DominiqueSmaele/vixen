@@ -23,6 +23,7 @@ pub mod commands;
 mod commit;
 pub mod comparison;
 mod continue_all;
+mod corrections;
 mod dev_server;
 pub mod diff;
 pub mod disk;
@@ -83,6 +84,7 @@ pub use archive::ArchivedTask;
 use attachments::Along;
 pub use attachments::{AttachedFile, Upload};
 pub use checkpoint::Checkpoint;
+pub use corrections::KeptInstruction;
 use environment::{AgentEnv, Created, Database};
 pub use fork::{ForkedFrom, SessionFork};
 pub use projects::SCRATCH_ID;
@@ -219,6 +221,11 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub scratch: bool,
+    /// Instructions Vixen offered from the user's messages that they dismissed, as
+    /// `corrections.rs` compares them. Empty in projects saved before there were such offers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(skip)]
+    pub dismissed_instructions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, ts_rs::TS)]
@@ -402,6 +409,10 @@ pub struct Agent {
     #[serde(default)]
     #[ts(skip)]
     pub writers: Vec<Writer>,
+    /// A correction of the user's that Vixen offers to keep as an instruction of the project.
+    /// None in agents saved before there were such offers.
+    #[serde(default)]
+    pub instruction_offer: Option<corrections::InstructionOffer>,
     /// What Vixen tells the agent with the user's next message.
     #[serde(default)]
     pub note: Option<String>,
@@ -545,6 +556,8 @@ pub struct Picks {
     pub reads_issue: tickets::Reading,
     /// The issue it starts for, when that isn't the first the message links to.
     pub issue: Option<String>,
+    /// The user's own words in the message, without what they pasted; None when nobody can tell.
+    pub own_words: Option<String>,
 }
 
 /// The branches a new agent can start from.
@@ -668,6 +681,11 @@ struct Saved {
     /// What its Task subagents did. Empty in agents saved before Vixen kept it.
     #[serde(default)]
     subagents: Vec<subagents::Subagent>,
+    /// The user's own words in their messages, by transcript entry: what they typed or said, without
+    /// what they pasted. A message that isn't here, as in agents saved before Vixen kept them, may
+    /// be anyone's words.
+    #[serde(default)]
+    own_words: BTreeMap<usize, String>,
 }
 
 /// An agent's app, running for a preview.
@@ -981,6 +999,8 @@ pub struct AgentOptions {
     pub split_requests: bool,
     /// Agents hear when their changes conflict with another task's, and leads when their workers' do.
     pub tell_conflicts: bool,
+    /// Offer to keep the user's corrections as instructions of the project.
+    pub offer_instructions: bool,
     /// Start a task's app when its worktree is ready and when it's opened, unless its
     /// project says otherwise.
     pub auto_start_dev_servers: bool,
@@ -1037,6 +1057,7 @@ impl Default for AgentOptions {
             pull_base: false,
             split_requests: false,
             tell_conflicts: true,
+            offer_instructions: true,
             auto_start_dev_servers: false,
             linear: None,
             sentry: None,
@@ -1420,6 +1441,7 @@ impl AgentManager {
             path,
             settings: ProjectSettings::default(),
             scratch: false,
+            dismissed_instructions: Vec::new(),
         };
         projects.push(project.clone());
         self.save_projects(&projects);
@@ -1583,7 +1605,7 @@ impl AgentManager {
 
     /// Start an agent. Workers and reviewers come with the agent that started them.
     fn create_agent(self: &Arc<Self>, project_id: &str, prompt: &str, picks: Picks, parent: Option<&Agent>, role: Role, reports: bool) -> Result<AgentView, String> {
-        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images, files, existing, reads_issue, issue } = picks;
+        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images, files, existing, reads_issue, issue, own_words } = picks;
         // Built on another task: its branch, with its work so far committed, is where this one starts.
         let below = match stacked_on.filter(|id| !id.is_empty()) {
             Some(id) if role == Role::Solo || role == Role::Lead => Some(self.stack_base(&id, project_id)?),
@@ -1697,6 +1719,7 @@ impl AgentManager {
             checkpoints: Vec::new(),
             ratings: Vec::new(),
             writers: Vec::new(),
+            instruction_offer: None,
             note: None,
             interrupted: false,
             continuing: None,
@@ -1738,6 +1761,7 @@ impl AgentManager {
             held_back: total_limit::HeldBack::default(),
             viewed: BTreeMap::new(),
             subagents: Vec::new(),
+            own_words: own_words.as_deref().filter(|_| parent.is_none()).and_then(corrections::kept_words).map(|words| (0, words)).into_iter().collect(),
         };
         self.persist(&saved);
         let created = self.view(&saved, RunState::default());
@@ -1920,7 +1944,13 @@ impl AgentManager {
 
     /// `send_from_user`, with the waiting files that have the ids `files` too.
     pub fn send_with_files(self: &Arc<Self>, id: &str, text: &str, images: &[Upload], files: &[String]) -> Result<(), String> {
-        let along = Along { images, files, ..Along::default() };
+        self.send_typed(id, text, images, files, None)
+    }
+
+    /// `send_with_files`, from the message box, which knows the user's `own_words` in `text`:
+    /// what they typed, without what they pasted. None when nobody can tell.
+    pub fn send_typed(self: &Arc<Self>, id: &str, text: &str, images: &[Upload], files: &[String], own_words: Option<&str>) -> Result<(), String> {
+        let along = Along { images, files, own_words, ..Along::default() };
         self.send_message(id, text, along, Sender::User)?;
         self.sent(&along);
         Ok(())
@@ -2085,12 +2115,11 @@ impl AgentManager {
             };
             let shown: Vec<usize> =
                 missed.iter().map(|text| saved.transcript.push(Entry::User { text: text.clone(), images: Vec::new(), files: Vec::new(), typed_by_user: Some(false) })).collect();
-            Ok((
-                saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone(), files: files.clone(), typed_by_user: Some(typed_by_user) }),
-                saved.agent.last_message.clone(),
-                (held_back.unheard, first),
-                (missed, shown),
-            ))
+            let index = saved.transcript.push(Entry::User { text: text.to_string(), images: images.clone(), files: files.clone(), typed_by_user: Some(typed_by_user) });
+            if let Some(words) = along.own_words.filter(|_| typed_by_user).and_then(corrections::kept_words) {
+                saved.own_words.insert(index, words);
+            }
+            Ok((index, saved.agent.last_message.clone(), (held_back.unheard, first), (missed, shown)))
         });
         // Refused after all: nothing in the conversation would lead to what was saved for it.
         let (index, after, (unheard, first), (missed, shown)) = started.and_then(|started| started.map_err(String::from)).inspect_err(|_| stored.discard())?;
@@ -2109,6 +2138,7 @@ impl AgentManager {
             self.emit_agent(id);
             self.host.attention_changed();
         }
+        self.look_for_correction(id, index);
 
         let agent = id.to_string();
         let moved = sender == Sender::Moved;
@@ -2444,6 +2474,11 @@ impl AgentManager {
     /// Ask a small, fast model one question about the agent's work: Claude Code's Haiku for
     /// Claude Code agents, the agent's own model for the others. None if it couldn't answer.
     async fn ask_small_model(&self, id: &str, system: &str, question: &str) -> Option<String> {
+        self.ask_small_model_priced(id, system, question).await?.0.text
+    }
+
+    /// `ask_small_model`, with what the answer cost and the model that gave it, for the ledger.
+    async fn ask_small_model_priced(&self, id: &str, system: &str, question: &str) -> Option<(engine::OneAnswer, Option<ModelChoice>)> {
         let choice = self.with_agent(id, |saved| saved.agent.choice.clone()).ok()?;
         let picked = {
             let options = self.options_of(id);
@@ -2451,12 +2486,13 @@ impl AgentManager {
             endpoint.cloned().zip(model)
         };
         if let Some((endpoint, model)) = picked {
-            engine::ask_once(endpoint, model, system, question, engine::SHORT_ANSWER).await.ok()
+            engine::ask_once_priced(endpoint, model, system, question, engine::SHORT_ANSWER).await.ok().map(|answer| (answer, choice))
         } else {
             // A quick question doesn't wait for Claude Code to finish updating.
             let _lease = self.coding_tools.try_use(cli::CLAUDE.program)?;
             let launch = self.launch_for(id).await.ok()?;
-            ask_claude_once(&launch, &self.data_dir, Some(SMALL_CLAUDE_MODEL), system, question).await
+            let ran_on = ModelChoice { provider: crate::providers::CLAUDE_CODE.into(), model: SMALL_CLAUDE_MODEL.into() };
+            ask_claude_once(&launch, &self.data_dir, Some(SMALL_CLAUDE_MODEL), system, question).await.map(|answer| (answer, Some(ran_on)))
         }
     }
 
@@ -2477,7 +2513,7 @@ impl AgentManager {
             (Runtime::ClaudeCode, _, model) => {
                 let _lease = self.coding_tools.try_use(cli::CLAUDE.program)?;
                 let launch = self.launch_for(id).await.ok()?;
-                tokio::time::timeout(room.timeout, ask_claude_once(&launch, &self.data_dir, model.as_deref(), system, question)).await.ok().flatten()
+                tokio::time::timeout(room.timeout, ask_claude_once(&launch, &self.data_dir, model.as_deref(), system, question)).await.ok().flatten()?.text
             }
             _ => None,
         }
@@ -3380,7 +3416,7 @@ const SMALL_CLAUDE_MODEL: &str = "haiku";
 /// Ask Claude Code one question, on `model` or else its default. Its own system prompt,
 /// tools, settings and MCP servers are left out: they'd make a one-line answer slow and cost
 /// a hundred times more.
-async fn ask_claude_once(launch: &Launch, cwd: &Path, model: Option<&str>, system: &str, question: &str) -> Option<String> {
+async fn ask_claude_once(launch: &Launch, cwd: &Path, model: Option<&str>, system: &str, question: &str) -> Option<engine::OneAnswer> {
     use tokio::io::AsyncBufReadExt;
     let mut command = tokio::process::Command::new(&launch.claude);
     command.args(["-p", "--output-format", "json", "--no-session-persistence"]);
@@ -3404,10 +3440,9 @@ async fn ask_claude_once(launch: &Launch, cwd: &Path, model: Option<&str>, syste
     let mut line = String::new();
     tokio::io::BufReader::new(child.stdout.take()?).read_line(&mut line).await.ok()?;
     let value: Value = serde_json::from_str(&line).ok()?;
-    if value["is_error"] == true {
-        return None;
-    }
-    value["result"].as_str().map(str::to_string)
+    // An answer that failed may have cost something all the same.
+    let text = if value["is_error"] == true { None } else { value["result"].as_str().map(str::to_string) };
+    Some(engine::OneAnswer { text, cost_usd: value["total_cost_usd"].as_f64().unwrap_or(0.0) })
 }
 
 /// The title from a model's answer: its first line, without quotes, labels or a full stop.

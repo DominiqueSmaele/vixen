@@ -567,6 +567,9 @@ pub struct Preferences {
     /// Agents hear when their changes conflict with another task's. On in older settings too.
     #[serde(default = "yes")]
     pub tell_conflicts: bool,
+    /// Offer to keep the user's corrections as instructions of the project. On in older settings too.
+    #[serde(default = "yes")]
+    pub offer_instructions: bool,
     /// Start a task's app when its worktree is ready and when the task is opened. Projects
     /// with their own setting keep it.
     #[serde(default)]
@@ -705,6 +708,7 @@ impl Default for Preferences {
             pull_base_branch: true,
             split_requests: true,
             tell_conflicts: true,
+            offer_instructions: true,
             auto_start_dev_servers: false,
             runtime_context: false,
             editor: "Visual Studio Code".into(),
@@ -1164,6 +1168,7 @@ mod tests {
         assert!(preferences.pull_base_branch, "and the base branch pulled before a task starts");
         assert!(preferences.split_requests, "and big requests split into tasks");
         assert!(preferences.tell_conflicts, "and agents told of conflicts");
+        assert!(preferences.offer_instructions, "and corrections offered as instructions");
         assert!(!preferences.auto_start_dev_servers, "and no app started by itself");
         assert!(!preferences.runtime_context, "and runtime context off, so nothing is added to their apps");
         assert!(preferences.error_reports, "and error reports on, as the setup page says");

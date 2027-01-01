@@ -182,6 +182,7 @@ impl AgentManager {
             checkpoints: Vec::new(),
             ratings: Vec::new(),
             writers: Vec::new(),
+            instruction_offer: None,
             note: None,
             interrupted: false,
             continuing: None,
@@ -214,6 +215,7 @@ impl AgentManager {
             held_back: super::total_limit::HeldBack::default(),
             viewed: std::collections::BTreeMap::new(),
             subagents: Vec::new(),
+            own_words: std::collections::BTreeMap::new(),
         };
         // Looked at and added under one lock: two questions at once open one conversation, and
         // a task leaving meanwhile either refuses this or finds it when it lets go of its sides.

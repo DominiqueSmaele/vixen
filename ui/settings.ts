@@ -637,6 +637,14 @@ function agentsSectionHtml(view: SettingsView): string {
                     words: 'merge conflict overlap',
                 }) +
                 rowHtml(
+                    'Offer to save corrections',
+                    'When one sounds like a rule for the whole project.',
+                    toggleHtml('offer_instructions', preferences.offer_instructions ?? true),
+                    {
+                        words: 'memory remember project instructions learn',
+                    },
+                ) +
+                rowHtml(
                     'Keep the Mac awake',
                     'Also while waiting for the Claude limit. A closed lid on battery still sleeps.',
                     toggleHtml('keep_awake', preferences.keep_awake ?? true),

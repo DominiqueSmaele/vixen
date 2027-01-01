@@ -227,7 +227,7 @@ impl AgentManager {
         // An empty message is written from the changes.
         let message = self.message_or_written(&agent, message, false).await;
         if agent.role == Role::Worker {
-            return self.merge_into_parent(id, &message, reviewed).await;
+            return Box::pin(self.merge_into_parent(id, &message, reviewed)).await;
         }
         if let Some(below) = below {
             return self.merge_into(id, &below, &message, reviewed).await;
