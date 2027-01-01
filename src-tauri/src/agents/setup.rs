@@ -3,6 +3,7 @@
 //! project's own setup steps run.
 
 use super::actions::{self, ProjectAction};
+use super::environment::StartSnapshot;
 use super::project_defaults::ProjectDefaults;
 use super::pull_request::MERGE_METHODS;
 use crate::engine::rules::Rules;
@@ -60,6 +61,8 @@ pub struct ProjectSettings {
     pub teardown_script: String,
     /// Give each agent's app a database of its own.
     pub own_database: bool,
+    /// What that database starts as a copy of. `None`, also in older settings, starts it empty.
+    pub start_snapshot: Option<StartSnapshot>,
     /// How to run the app for a preview; empty guesses from the project's files.
     pub dev_command: String,
     /// Start each task's app by itself: `None` (and older settings) follow the Settings page.
@@ -92,6 +95,7 @@ impl Default for ProjectSettings {
             setup_script: String::new(),
             teardown_script: String::new(),
             own_database: true,
+            start_snapshot: None,
             dev_command: String::new(),
             auto_start_dev_server: None,
             clone_build_output: true,
@@ -436,6 +440,15 @@ mod tests {
         let picks = |method: &str| ProjectSettings { merge_method: method.into(), ..ProjectSettings::default() }.validate();
         assert!(MERGE_METHODS.iter().all(|method| picks(method).is_ok()));
         assert!(picks("--admin").unwrap_err().contains("from the list"));
+    }
+
+    #[test]
+    fn a_project_saved_before_tasks_could_start_with_a_snapshot_starts_them_empty() {
+        let old = r#"{"id":"p1","name":"shop","path":"/code/shop","base_branch":"main","settings":{"copy_files":[".env"],"own_database":true,"merge_method":"squash"}}"#;
+        let old: super::super::Project = serde_json::from_str(old).unwrap();
+        assert_eq!((old.settings.own_database, old.settings.start_snapshot), (true, None));
+        let picked: ProjectSettings = serde_json::from_str(r#"{"start_snapshot":{"service":"postgres","database":"shop","snapshot":"1765880000000.dump"}}"#).unwrap();
+        assert_eq!(picked.start_snapshot.unwrap().database, "shop");
     }
 
     #[test]

@@ -83,7 +83,7 @@ pub use archive::ArchivedTask;
 use attachments::Along;
 pub use attachments::{AttachedFile, Upload};
 pub use checkpoint::Checkpoint;
-use environment::{AgentEnv, Created, Database};
+use environment::{AgentEnv, Created, Database, Progress, StartSnapshot};
 pub use fork::{ForkedFrom, SessionFork};
 pub use projects::SCRATCH_ID;
 pub use ratings::{RatedReply, Writer};
@@ -129,6 +129,14 @@ pub trait Host: Send + Sync + 'static {
     fn create_database(&self, _database: &Database) -> BoxFuture<'static, Result<Created, String>> {
         Box::pin(async { Err("Vixen's services aren't available.".to_string()) })
     }
+    /// `create_database`, holding what `start` does. On an error nothing of it is left. `progress`
+    /// is told how far it is.
+    fn create_filled_database(&self, _database: &Database, _start: &StartSnapshot, _progress: Progress) -> BoxFuture<'static, Result<Created, String>> {
+        Box::pin(async { Err("Vixen's services aren't available.".to_string()) })
+    }
+    /// The snapshots projects start their tasks with are `wanted` from now on: what's kept to
+    /// copy others quickly can go.
+    fn start_snapshots_changed(&self, _wanted: Vec<StartSnapshot>) {}
     /// Drop a database Vixen made for an agent.
     fn drop_database(&self, _database: &Database) -> BoxFuture<'static, Result<(), String>> {
         Box::pin(async { Ok(()) })
@@ -1437,6 +1445,7 @@ impl AgentManager {
         projects.retain(|project| project.id != id);
         self.save_projects(&projects);
         drop(projects);
+        self.tell_start_snapshots();
         self.code_maps.forget(id);
         Ok(())
     }
@@ -1480,9 +1489,19 @@ impl AgentManager {
             self.save_projects(&projects);
             saved
         };
+        self.tell_start_snapshots();
         // On another model, a waiting task may no longer wait for the Claude limit.
         self.start_queued();
         Ok(saved)
+    }
+
+    /// Tell the services which snapshots projects start their tasks with: at launch, and when
+    /// that may have changed.
+    pub fn tell_start_snapshots(&self) {
+        let projects = self.projects.lock().unwrap();
+        let wanted = projects.iter().filter(|project| project.settings.own_database).filter_map(|project| project.settings.start_snapshot.clone()).collect();
+        // Under the lock, so of two changes the last one is also told last.
+        self.host.start_snapshots_changed(wanted);
     }
 
     /// Whether the repository has its own setup script.
@@ -2967,7 +2986,11 @@ impl AgentManager {
         self.spending.lock().unwrap().open.remove(id);
         self.pull_request_looks.lock().unwrap().forget(id);
         self.pull_request_follows.lock().unwrap().forget(id);
-        self.agents.lock().unwrap().remove(id);
+        let left = self.agents.lock().unwrap().remove(id).map(|mut saved| saved.agent.env.take_databases());
+        // Its setup may have made these after the discard gave back what it had: nothing else knows of them.
+        for database in left.unwrap_or_default() {
+            tauri::async_runtime::spawn(self.host.drop_database(&database));
+        }
         // After it's gone: a question asked until then is found here, and none can come after.
         self.let_go_of_sides(id, "discarded");
         self.start_queued();
@@ -3240,6 +3263,11 @@ fn environment_prompt(env: &AgentEnv) -> String {
             database.name,
             if env.shared_test_database.is_none() { " and tests" } else { "" }
         ));
+        if let Some(from) = &env.filled_from {
+            lines.push(format!(
+                "- That database started as a copy of a snapshot of `{from}`, so it holds realistic data. Migrations newer than the snapshot may still have to run."
+            ));
+        }
     }
     if let Some(database) = &env.test_database {
         lines.push(format!("- Its tests have a database of their own too: `{}`, in .env.testing.", database.name));

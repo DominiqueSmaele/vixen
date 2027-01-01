@@ -333,6 +333,12 @@ function diffTotals(files: FileDiff[]): { files: number; additions: number; dele
  * Where an agent's worktree stands: set up, still being set up, or not there yet because
  * the agent only reads the project until it changes something.
  */
+/** The setup step that runs now, with how far it is, or null between steps. */
+function runningSetup(entries: Entry[]): string | null {
+    const last = entries.findLast((entry) => entry.kind === 'tool');
+    return last?.kind === 'tool' && last.name === 'Setup' && last.output === null ? last.summary : null;
+}
+
 /** Whether a finished tool call may have changed the worktree, so its diff is worth loading again. */
 function mayChangeFiles(entry: Entry): boolean {
     if (entry.kind !== 'tool' || entry.output === null) return false;
@@ -1369,6 +1375,7 @@ export {
     worktreeState,
     branchLine,
     mayChangeFiles,
+    runningSetup,
     defaultModelLabel,
     changesView,
     applyEntry,

@@ -77,6 +77,7 @@ MySQL, PostgreSQL, Redis, Memcached, Meilisearch, Typesense, MongoDB and S3 stor
 - Start and stop each one, or have it start with Vixen. Run several versions side by side.
 - Copy the `.env` lines for your project and read the logs.
 - Browse databases, open them in TablePlus, Sequel Ace or Postico, and take snapshots you can restore.
+- Start each new task with a copy of a snapshot, so agents test on realistic data. Pick one in the project's settings, under App. It's loaded once; after that a copy takes seconds, also of a few GB.
 
 Close the window and Vixen keeps running in the menu bar, with your services and agents still going. Its menu shows how much of your Claude and Codex plans' session and weekly limits is used, and when they reset.
 
