@@ -115,6 +115,12 @@ pub const DEFS: &[Def] = &[
         read_only: true,
     },
     Def {
+        name: "browser_accessibility",
+        description: "Check the open page for common accessibility problems: missing names, labels and alt text, low contrast, heading order, language and zoom. Each comes with a ref and how to fix it.",
+        schema: || json!({"type": "object", "properties": {}}),
+        read_only: true,
+    },
+    Def {
         name: "browser_console",
         description: "What the page logged since you last asked: console messages, uncaught errors, failed requests and HTTP errors.",
         schema: || json!({"type": "object", "properties": {}}),
@@ -129,7 +135,7 @@ pub const DEFS: &[Def] = &[
 ];
 
 /// For the agent's system prompt.
-pub const INSTRUCTIONS: &str = "\n- browser_open opens a page in a headless browser of your own; browser_click, browser_hover, browser_type, browser_select, browser_upload and browser_press act on elements by the refs its outline shows, and browser_console shows what the page logged. browser_size shows pages as a tablet or phone does; check a change to a page's layout there too. Use them to try a change end to end the way a person would: start the app with dev_server, open it, go through the flow, and follow mail it sends with mail_wait.\
+pub const INSTRUCTIONS: &str = "\n- browser_open opens a page in a headless browser of your own; browser_click, browser_hover, browser_type, browser_select, browser_upload and browser_press act on elements by the refs its outline shows, and browser_console shows what the page logged. browser_size shows pages as a tablet or phone does; check a change to a page's layout there too. browser_accessibility lists a page's accessibility problems; run it on pages you build or change. Use them to try a change end to end the way a person would: start the app with dev_server, open it, go through the flow, and follow mail it sends with mail_wait.\
     \n- When you change how a page looks, let the user compare. Before your first edit, start the app with dev_server, open the page and call browser_screenshot with before set to a short name for it, such as “Checkout”. Once you're done, open it again and call browser_screenshot with after set to the same name, with the page in the same state, at the same size and with the same full_page. Do this for each page the change shows on, up to about five. Skip it when your model can't see images, the app can't run or nothing visible changes.";
 
 pub fn offered(hub: &Hub) -> bool {
@@ -263,6 +269,7 @@ pub async fn call_for(hub: &Hub, owner: &str, workplace: Workplace<'_>, name: &s
             tab.upload(&reference, browser.copies(folder, files(input)?).await?).await
         }
         "browser_press" => open_tab()?.press(&text("key")).await,
+        "browser_accessibility" => open_tab()?.accessibility().await,
         "browser_console" => Ok(open_tab()?.console()),
         "browser_close" => Ok(if browser.close_tab(owner).await { "Closed the tab; its cookies are gone." } else { "No tab was open." }.to_string()),
         _ => Err(format!("There is no browser tool called {name}.")),

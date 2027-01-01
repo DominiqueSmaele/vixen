@@ -496,7 +496,7 @@ impl Page {
     }
 
     /// A place for Vixen's scripts to run where the page's own can't change what they see.
-    async fn own_world(&self) -> Result<Value, String> {
+    pub(super) async fn own_world(&self) -> Result<Value, String> {
         Ok(self.call("Page.createIsolatedWorld", json!({ "frameId": self.target(), "worldName": "vixen" })).await?["executionContextId"].clone())
     }
 }

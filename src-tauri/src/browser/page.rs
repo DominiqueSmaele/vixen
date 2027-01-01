@@ -2,6 +2,7 @@
 //! on elements by the refs the outline shows, and keeps what the page logged (console
 //! messages, uncaught errors, failed requests) until the agent reads it.
 
+use super::audit;
 use super::cdp::{Connection, Event};
 use super::pane::{Pane, SHARPNESS, close_opened};
 use super::size::{Device, FINGERS, Size};
@@ -34,6 +35,8 @@ const HOVER_REACTION: Duration = Duration::from_millis(850);
 const SCREENSHOT_QUALITY: u8 = 80;
 /// The most log lines kept between reads.
 const MAX_LOG: usize = 200;
+/// What the browser paints for each of the given colours, as red, green, blue and opacity.
+const READ_COLORS: &str = "function(...colors) { const context = new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true }); return colors.map((color) => { context.clearRect(0, 0, 1, 1); context.fillStyle = color; context.fillRect(0, 0, 1, 1); const [red, green, blue, alpha] = context.getImageData(0, 0, 1, 1).data; return [red, green, blue, alpha / 255]; }); }";
 /// The file fields a page doesn't show, each with what it's called: pages commonly put a button or
 /// label of their own in its place, and the accessibility tree leaves them out.
 const HIDDEN_FILE_FIELDS: &str = "[...document.querySelectorAll('input[type=file]:not(:disabled)')].map((field) => [field, (field.labels?.[0]?.innerText || field.getAttribute('aria-label') || field.name || field.id || '').trim().replace(/\\s+/g, ' ').slice(0, 80)]).filter(([field]) => !field.checkVisibility({ visibilityProperty: true }) || field.closest('[aria-hidden=true]'))";
@@ -554,6 +557,26 @@ impl Page {
         let navigated = self.counts().0 > before.0;
         self.settle(before, if navigated { LOAD_TIMEOUT } else { ACTION_TIMEOUT }).await;
         self.snapshot().await
+    }
+
+    /// The page's common accessibility problems, each with a ref and how to fix it.
+    pub async fn accessibility(&self) -> Result<String, String> {
+        self.touch();
+        let tree = self.call("Accessibility.getFullAXTree", json!({})).await?;
+        let snapshot = self.call("DOMSnapshot.captureSnapshot", json!({ "computedStyles": audit::STYLES, "includePaintOrder": true })).await?;
+        let unknown = audit::unknown_colors(&snapshot);
+        let mut colors = HashMap::new();
+        if !unknown.is_empty() {
+            // Where the page's own scripts can't be, and its security policy doesn't reach.
+            let arguments: Vec<Value> = unknown.iter().map(|color| json!({ "value": color })).collect();
+            let params = json!({ "functionDeclaration": READ_COLORS, "executionContextId": self.own_world().await?, "arguments": arguments, "returnByValue": true });
+            let painted = self.call("Runtime.callFunctionOn", params).await?;
+            let painted: Vec<audit::Color> = serde_json::from_value(painted["result"]["value"].clone()).unwrap_or_default();
+            colors.extend(unknown.into_iter().zip(painted));
+        }
+        let report = audit::report(tree["nodes"].as_array().map(Vec::as_slice).unwrap_or_default(), &snapshot, &colors);
+        let size = self.size();
+        Ok(if size == Size::default() { report } else { format!("{report}\n\nSize: {size}") })
     }
 
     /// The page's HTML as it is now, after its scripts ran.

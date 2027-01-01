@@ -285,6 +285,7 @@ async fn the_browser_tools_are_offered_once_vixen_has_a_browser_and_looking_neve
         "browser_select",
         "browser_press",
         "browser_screenshot",
+        "browser_accessibility",
         "browser_console",
         "browser_close",
     ] {
@@ -297,6 +298,7 @@ async fn the_browser_tools_are_offered_once_vixen_has_a_browser_and_looking_neve
     assert_eq!(tools::decide("default", "browser_screenshot", &json!({})), Decision::Allow);
     assert_eq!(tools::decide("default", "browser_size", &json!({"size": "phone"})), Decision::Allow);
     assert_eq!(tools::decide("default", "browser_hover", &json!({"ref": "e1"})), Decision::Allow);
+    assert_eq!(tools::decide("default", "browser_accessibility", &json!({})), Decision::Allow);
     let shot = tools::call(&hub, "agent-1", "browser_screenshot", &json!({})).await;
     assert!(shot.is_error && shot.image.is_none(), "{}", shot.output);
     assert_eq!(tools::decide("default", "browser_click", &json!({"ref": "e1"})), Decision::Ask);

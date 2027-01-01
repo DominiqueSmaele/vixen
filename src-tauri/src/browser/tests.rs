@@ -81,6 +81,20 @@ pub(crate) async fn site() -> String {
                    document.getElementById('held').textContent = 'Holds ' + held.join(' and ');
                  });</script>",
             ),
+            // Nothing may run on this page but what the browser brings itself.
+            "/strict" => Response {
+                headers: vec![("Content-Security-Policy".into(), "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox".into())],
+                ..html(
+                    "<!doctype html><style>.only-read { position: absolute; width: 1px; height: 1px; overflow: hidden }</style>
+                     <h1>Shop</h1><h3>Cart</h3><p id=\"pale\" style=\"color: oklch(0.8 0 0)\">Pale words</p>
+                     <p style=\"color: oklch(0.2 0 0)\">Dark words</p><p class=\"only-read\" style=\"color: #eee\">Only read aloud</p>
+                     <div style=\"position: relative; height: 40px\"><div style=\"position: absolute; inset: 0; background: #000\"></div>
+                       <p style=\"position: relative; margin: 0; color: #fff\">White on a black panel beside it</p></div>
+                     <div style=\"background: linear-gradient(#000, #333)\"><p style=\"color: #777\">On a gradient</p></div>
+                     <button id=\"close\"><svg width=\"10\" height=\"10\"></svg></button><input name=\"email\"><input placeholder=\"City\"><label>Name <input></label>
+                     <input type=\"file\"><img src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" width=\"20\" height=\"20\"><img alt=\"\" src=\"data:,\">",
+                )
+            },
             // A server that hangs, or a long poll: it never answers while the test runs.
             "/never" => {
                 tokio::time::sleep(Duration::from_secs(600)).await;
@@ -365,6 +379,45 @@ async fn real_browser_puts_files_in_a_field_also_when_a_button_or_label_hides_it
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0, "gone with the tab");
     let _ = std::fs::remove_dir_all(&folder);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+#[ignore = "starts a real browser: npm run test:browser"]
+async fn real_browser_finds_a_pages_accessibility_problems_even_where_no_script_may_run() {
+    let (browser, base) = (real_browser(), site().await);
+    let tab = browser.tab("agent-1").await.unwrap();
+    tab.open(&format!("{base}/strict")).await.unwrap();
+    let said = tab.accessibility().await.unwrap();
+    for part in [
+        "“(no title)”: 9 problems.",
+        "It has no title",
+        "It doesn't say its language",
+        "Buttons and links without a name (1).",
+        "button#close",
+        "Fields without a label (2).",
+        "input name=email",
+        "input type=file",
+        "once someone types (1).",
+        "Images without alt text (1).",
+        "h3 “Cart” comes after an h1",
+        "“Pale words”: #bd",
+        "on #ffffff is 1.8",
+        "input placeholder=City",
+        "only a screenshot shows: e",
+    ] {
+        assert!(said.contains(part), "no “{part}” in:\n{said}");
+    }
+    for fine in ["Dark words", "Only read aloud", "White on a black panel"] {
+        assert!(!said.contains(fine), "“{fine}” is no problem:\n{said}");
+    }
+    // Its refs work with the other tools.
+    let line = said.lines().find(|line| line.contains("name=email")).unwrap();
+    let field = line.trim_start_matches("- ").split(' ').next().unwrap();
+    assert!(tab.type_text(field, "ada@example.com", false).await.unwrap().contains(": ada@example.com"));
+
+    tab.set_size(Size::of(Device::Phone)).await.unwrap();
+    assert!(tab.accessibility().await.unwrap().ends_with("Size: phone 390×844"));
+    browser.stop().await;
 }
 
 /// The width in pixels of a screenshot of `tab`, and the size it says it's of.

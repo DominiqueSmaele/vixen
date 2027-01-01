@@ -4,6 +4,7 @@
 //! its own cookies (`page`); tabs nobody used for a while close, and the browser stops
 //! once none are left.
 
+mod audit;
 mod cdp;
 pub mod install;
 pub mod page;

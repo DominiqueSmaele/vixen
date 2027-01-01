@@ -522,6 +522,7 @@ const TOOL_VERBS: Record<string, string> = {
     browser_upload: 'Uploading',
     browser_press: 'Pressing',
     browser_screenshot: 'Taking a screenshot',
+    browser_accessibility: 'Checking accessibility',
     browser_console: 'Reading the console',
     browser_close: 'Closing the tab',
 };
@@ -802,6 +803,7 @@ const TOOL_LABELS: Record<string, string> = {
     browser_upload: 'Upload',
     browser_press: 'Press',
     browser_screenshot: 'Screenshot',
+    browser_accessibility: 'Accessibility',
     browser_console: 'Console',
     browser_close: 'Close tab',
 };

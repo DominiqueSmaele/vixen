@@ -284,6 +284,7 @@ for (const name of [
     'browser_upload',
     'browser_press',
     'browser_screenshot',
+    'browser_accessibility',
     'browser_console',
     'browser_close',
 ]) {
