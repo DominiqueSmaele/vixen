@@ -3,4 +3,4 @@
 /**
  * What starts a trigger's tasks.
  */
-export type When = "github_issue" | "github_review" | "linear_issue" | "sentry_error" | "failed_ci";
+export type When = "github_issue" | "github_review" | "linear_issue" | "sentry_error" | "failed_ci" | "dependabot_alert";

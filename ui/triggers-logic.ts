@@ -2,6 +2,7 @@
  * Triggers as the Settings page says them: what starts each, for which project, and how it's going.
  */
 
+import type { Severity } from './rust/Severity.ts';
 import type { TriggerInput } from './rust/TriggerInput.ts';
 import type { TriggerView } from './rust/TriggerView.ts';
 import type { When } from './rust/When.ts';
@@ -13,6 +14,15 @@ export const WHENS: { value: When; label: string }[] = [
     { value: 'linear_issue', label: 'A Linear issue has a label' },
     { value: 'sentry_error', label: 'Sentry sees a new error' },
     { value: 'failed_ci', label: 'CI fails on the base branch' },
+    { value: 'dependabot_alert', label: 'Dependabot opens an alert' },
+];
+
+/** How bad a Dependabot alert has to be, mildest first. */
+export const SEVERITIES: { value: Severity; label: string }[] = [
+    { value: 'low', label: 'Low' },
+    { value: 'medium', label: 'Medium' },
+    { value: 'high', label: 'High' },
+    { value: 'critical', label: 'Critical' },
 ];
 
 /** What each kind's tasks are told, unless the user writes something else. */
@@ -22,22 +32,24 @@ const PROMPTS: Record<When, string> = {
     linear_issue: 'Do what this issue asks.',
     sentry_error: 'Find the cause of this error and fix it.',
     failed_ci: 'Find out why this workflow fails and fix it.',
+    dependabot_alert: 'Upgrade this package to a fixed version, and check that the app still works.',
 };
 
 /** The most tasks a day a trigger can be set to start, as Rust checks it. */
 export const MAX_DAILY = 100;
 
 /** The fields of the dialog a kind of trigger uses. */
-export function fieldsOf(when: When): { label: boolean; sentry: boolean; outsiders: boolean } {
+export function fieldsOf(when: When): { label: boolean; sentry: boolean; severity: boolean; outsiders: boolean } {
     return {
         label: when === 'github_issue' || when === 'linear_issue',
         sentry: when === 'sentry_error',
+        severity: when === 'dependabot_alert',
         outsiders: when === 'github_issue' || when === 'github_review',
     };
 }
 
 /** What a trigger waits for, in words. */
-export function describeTrigger(trigger: Pick<TriggerView, 'when' | 'label' | 'sentry_project'>): string {
+export function describeTrigger(trigger: Pick<TriggerView, 'when' | 'label' | 'sentry_project' | 'severity'>): string {
     switch (trigger.when) {
         case 'github_issue':
             return `GitHub issues labelled “${trigger.label}”`;
@@ -49,6 +61,8 @@ export function describeTrigger(trigger: Pick<TriggerView, 'when' | 'label' | 's
             return `New Sentry errors in ${trigger.sentry_project}`;
         case 'failed_ci':
             return 'CI failures on the base branch';
+        case 'dependabot_alert':
+            return trigger.severity === 'critical' ? 'Critical Dependabot alerts' : `Dependabot alerts rated ${trigger.severity} or worse`;
     }
 }
 
@@ -73,6 +87,7 @@ export function draftTrigger(projectId: string): TriggerInput {
         when: 'github_issue',
         label: '',
         sentry_project: '',
+        severity: 'high',
         outsiders: false,
         plan_first: true,
         daily_limit: 5,

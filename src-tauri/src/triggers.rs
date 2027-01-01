@@ -1,5 +1,6 @@
 //! Tasks that start when something happens: a GitHub or Linear issue gets a label, someone asks
-//! for a review, Sentry sees a new error, or CI fails on the base branch. Vixen looks every few minutes, so it needs no public
+//! for a review, Sentry sees a new error, CI fails on the base branch, or
+//! Dependabot warns about a package. Vixen looks every few minutes, so it needs no public
 //! address, and what happened while it was closed starts its task when it's back.
 //!
 //! What always holds:
@@ -46,6 +47,19 @@ pub enum When {
     SentryError,
     /// A workflow fails on the branch the project's tasks start from.
     FailedCi,
+    /// Dependabot opens an alert on the project's GitHub repository.
+    DependabotAlert,
+}
+
+/// How bad a Dependabot alert is, as GitHub rates it, mildest first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Low,
+    Medium,
+    #[default]
+    High,
+    Critical,
 }
 
 /// What the user picked for a trigger; an empty id makes a new one.
@@ -63,6 +77,9 @@ pub struct TriggerInput {
     /// The Sentry project, as `organization/project`; unused for the others.
     #[serde(default)]
     pub sentry_project: String,
+    /// The mildest Dependabot alert that starts a task; unused for the others.
+    #[serde(default)]
+    pub severity: Severity,
     /// Also start for what people outside the GitHub project wrote.
     #[serde(default)]
     pub outsiders: bool,
@@ -193,6 +210,9 @@ impl TriggerInput {
         if self.when != When::SentryError {
             self.sentry_project.clear();
         }
+        if self.when != When::DependabotAlert {
+            self.severity = Severity::default();
+        }
         if !matches!(self.when, When::GithubIssue | When::GithubReview) {
             self.outsiders = false;
         }
@@ -222,7 +242,7 @@ impl TriggerInput {
 
     /// Whether both look for the same things in the same place.
     fn looks_like(&self, other: &Self) -> bool {
-        let place = |input: &Self| (input.when, input.project_id.clone(), input.label.to_lowercase(), input.sentry_project.clone(), input.outsiders);
+        let place = |input: &Self| (input.when, input.project_id.clone(), input.label.to_lowercase(), input.sentry_project.clone(), input.severity, input.outsiders);
         place(self) == place(other)
     }
 }
@@ -517,6 +537,7 @@ mod tests {
             when,
             label: "agent".into(),
             sentry_project: "acme/shop".into(),
+            severity: Severity::High,
             outsiders: false,
             plan_first: true,
             daily_limit: 5,
@@ -787,6 +808,31 @@ mod tests {
         assert_eq!(fake.started(), ["Fix it.\n\nu/8:155"], "another workflow is another failure");
     }
 
+    #[tokio::test]
+    async fn the_alerts_a_repository_had_start_nothing_also_once_milder_ones_count() {
+        let (config, path) = config("alerts", input(When::DependabotAlert));
+        let fake = Fake::default();
+        // Alerts are off at first: switched on later, what GitHub finds then was there already.
+        *fake.look_fails.lock().unwrap() = Some("Dependabot alerts are off.".into());
+        look_for_all(&config, &fake).await;
+        *fake.look_fails.lock().unwrap() = None;
+        let many: Vec<String> = (1..=80).map(|number| number.to_string()).collect();
+        fake.has(&many.iter().map(String::as_str).collect::<Vec<_>>());
+        look_for_all(&config, &fake).await;
+        edit(&config, |input| input.severity = Severity::Low);
+        fake.has(&["80", "81", "82"]);
+        look_for_all(&config, &fake).await;
+        assert_eq!(fake.started(), Vec::<String>::new());
+
+        // Fixed, then opened again by GitHub, which keeps its number.
+        let restarted = Mutex::new(Config::load(&path));
+        fake.has(&["83"]);
+        look_for_all(&restarted, &fake).await;
+        fake.has(&["80", "83"]);
+        look_for_all(&restarted, &fake).await;
+        assert_eq!(fake.started(), ["Fix it.\n\nu/83"]);
+    }
+
     #[test]
     fn remembers_enough_and_never_forgets_what_is_still_there() {
         let (config, _) = config("remember", input(When::GithubIssue));
@@ -825,6 +871,8 @@ mod tests {
         let mut saved = Vec::new();
         save(&mut saved, TriggerInput { outsiders: true, ..input(When::SentryError) }).unwrap();
         assert_eq!((saved[0].picked.label.as_str(), saved[0].picked.outsiders), ("", false));
+        save(&mut saved, TriggerInput { severity: Severity::Low, ..input(When::FailedCi) }).unwrap();
+        assert_eq!(saved[1].picked.severity, Severity::High);
         assert!(input(When::GithubIssue).check_project(false).is_err());
         assert!(TriggerInput { on: false, ..input(When::GithubIssue) }.check_project(false).is_ok());
     }

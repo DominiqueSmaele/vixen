@@ -10,13 +10,15 @@ function trigger(fields: Partial<TriggerView> = {}): TriggerView {
 }
 
 test('a trigger says what it waits for, for each kind', () => {
-    expect(WHENS.map(({ value }) => describeTrigger({ when: value, label: 'agent', sentry_project: 'acme/shop' }))).toEqual([
+    expect(WHENS.map(({ value }) => describeTrigger({ when: value, label: 'agent', sentry_project: 'acme/shop', severity: 'medium' }))).toEqual([
         'GitHub issues labelled “agent”',
         'GitHub reviews asked of you',
         'Linear issues labelled “agent”',
         'New Sentry errors in acme/shop',
         'CI failures on the base branch',
+        'Dependabot alerts rated medium or worse',
     ]);
+    expect(describeTrigger(trigger({ when: 'dependabot_alert', severity: 'critical' }))).toBe('Critical Dependabot alerts');
 });
 
 test('the line under a trigger says how it is going', () => {
@@ -36,7 +38,7 @@ test('another kind brings its own prompt, but keeps one the user wrote', () => {
     expect(review.planFirst, 'a review has nothing to plan').toBe(false);
     expect(switchKind('sentry_error', review.prompt)).toEqual({ prompt: 'Find the cause of this error and fix it.', planFirst: true });
     expect(switchKind('sentry_error', 'My own words').prompt).toBe('My own words');
-    expect(fieldsOf('linear_issue')).toEqual({ label: true, sentry: false, outsiders: false });
+    expect(fieldsOf('linear_issue')).toEqual({ label: true, sentry: false, severity: false, outsiders: false });
 });
 
 test('a trigger that can’t work is refused before it’s saved, only for what its kind uses', () => {
