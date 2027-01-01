@@ -141,6 +141,8 @@ type AgentState = {
     /** The terminal opens below the conversation, from the Settings page. */
     terminalBelow: boolean;
     groupsOpen: { working: boolean; settled: boolean; held: boolean; archived: boolean; projects: boolean };
+    /** Groups the user closed over the open task, which would otherwise keep them open, until another task is opened. */
+    closedOverTask: Set<string>;
     modelGroups: ChoiceGroup[];
     defaults: ProjectDefaults.AgentDefaults;
     modelChoice: string | null;
@@ -213,6 +215,7 @@ const agentState: AgentState = {
         archived: localStorage.getItem('vixen.archived') === 'open',
         projects: localStorage.getItem('vixen.projects') !== 'closed',
     },
+    closedOverTask: new Set(),
     /** What agents can run on, from the Settings page; Claude Code's sign-in until it has loaded. */
     modelGroups: Settings.modelChoices([], []),
     /** What Settings has agents start with; `defaultsOf` puts their project's own picks before it. */
@@ -526,8 +529,11 @@ function renderTaskList(): void {
     list.innerHTML = layout.top.map(familyHtml).join('');
     const group = (key: 'working' | 'settled' | 'held', label: string, icon: string, families: Family[]) => {
         if (families.length === 0) return '';
-        // The open task stays in sight on hold too, as in the archive.
-        const shown = key === 'held' && families.some(({ agent, children }) => [agent, ...children].some(({ id }) => id === agentState.selectedAgentId));
+        // The open task stays in sight on hold too, as in the archive, unless the user closes the group over it.
+        const shown =
+            key === 'held' &&
+            !agentState.closedOverTask.has(key) &&
+            families.some(({ agent, children }) => [agent, ...children].some(({ id }) => id === agentState.selectedAgentId));
         const open = agentState.groupsOpen[key] || shown;
         return `
             <div class="task-group task-group-${key} ${open ? 'open' : ''}">
@@ -545,12 +551,13 @@ function renderTaskList(): void {
         archive;
 }
 
-/** The Archived group: closed unless opened, and open on its own for a search it has hits for. */
+/** The Archived group: closed unless opened, and open on its own for a search it has hits for or the open task, until closed over it. */
 function archiveGroupHtml(): string {
     const searching = agentState.search.trim();
     const found = Archive.searchArchived(agentState.archived, agentState.projects, agentState.search);
     if (found.length === 0) return '';
-    const open = agentState.groupsOpen.archived || !!searching || found.some((task) => task.id === agentState.selectedAgentId);
+    const shown = !agentState.closedOverTask.has('archived') && found.some((task) => task.id === agentState.selectedAgentId);
+    const open = agentState.groupsOpen.archived || !!searching || shown;
     return `
         <div class="task-group task-group-archive ${open ? 'open' : ''}">
             <button class="task-group-head" data-toggle-group="archived" aria-expanded="${open}">
@@ -3280,7 +3287,10 @@ async function selectAgent(id: string | null | undefined): Promise<void> {
     if (!id) return;
     setView('agents');
     const switching = agentState.selectedAgentId !== id;
-    if (switching) closeFind();
+    if (switching) {
+        closeFind();
+        agentState.closedOverTask.clear();
+    }
     keptUnread = null;
     agentState.selectedAgentId = id;
     agentState.view = 'chat';
@@ -4464,8 +4474,12 @@ function bindAgentEvents(): void {
         const toggle = closest(event, '[data-toggle-group]');
         const key = toggle?.dataset.toggleGroup;
         if (key === 'working' || key === 'settled' || key === 'held' || key === 'archived' || key === 'projects') {
-            agentState.groupsOpen[key] = !agentState.groupsOpen[key];
-            localStorage.setItem(`vixen.${key}`, agentState.groupsOpen[key] ? 'open' : 'closed');
+            // What it shows decides, not what was kept: the open task may hold a closed group open.
+            const open = toggle?.getAttribute('aria-expanded') !== 'true';
+            agentState.groupsOpen[key] = open;
+            if (open) agentState.closedOverTask.delete(key);
+            else agentState.closedOverTask.add(key);
+            localStorage.setItem(`vixen.${key}`, open ? 'open' : 'closed');
             renderTaskList();
             return;
         }
