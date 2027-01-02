@@ -796,6 +796,8 @@ pub fn tool_summary(name: &str, input: &Value, worktree: &str) -> String {
         "Task" | "Agent" => field("description"),
         "TodoWrite" => "Updated the task list".to_string(),
         "ExitPlanMode" => "Handed you its plan".to_string(),
+        "skills_search" if !field("query").is_empty() => format!("“{}”", field("query")),
+        "skills_read" if !field("file").is_empty() => format!("{}: {}", field("name"), field("file")),
         "browser_click" | "browser_hover" => element(input),
         "browser_type" => {
             let typed = if field("text").is_empty() { format!("Cleared {}", element(input)) } else { format!("“{}” into {}", field("text"), element(input)) };
@@ -1248,6 +1250,10 @@ mod tests {
         assert_eq!(tool_summary("Edit", &json!({"file_path": "/w/app/Mail.php"}), "/w"), "app/Mail.php");
         assert_eq!(tool_summary("Read", &json!({"file_path": "/elsewhere/x.php"}), "/w"), "/elsewhere/x.php");
         assert_eq!(tool_summary("Grep", &json!({"pattern": "Outbox", "path": "/w/app"}), "/w"), "Outbox in app");
+        assert_eq!(tool_summary("skills_search", &json!({"query": "release notes"}), "/w"), "“release notes”");
+        assert_eq!(tool_summary("skills_search", &json!({}), "/w"), "skills_search");
+        assert_eq!(tool_summary("skills_read", &json!({"name": "fix"}), "/w"), "fix");
+        assert_eq!(tool_summary("skills_read", &json!({"name": "fix", "file": "scripts/run.sh"}), "/w"), "fix: scripts/run.sh");
         assert_eq!(tool_summary("SomethingNew", &json!({}), "/w"), "SomethingNew");
         assert_eq!(tool_summary("browser_open", &json!({"url": "http://127.0.0.1:8001/register"}), "/w"), "http://127.0.0.1:8001/register");
         assert_eq!(tool_summary("browser_click", &json!({"ref": "e12", "element": "Sign up button"}), "/w"), "Sign up button");

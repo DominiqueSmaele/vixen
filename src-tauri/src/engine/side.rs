@@ -37,6 +37,8 @@ mod tests {
             ("dev_server", json!({ "action": "logs" })),
             ("mcp__vixen__github_read", json!({ "target": "12" })),
             ("github_search", json!({ "query": "login" })),
+            ("skills_search", json!({})),
+            ("mcp__vixen__skills_read", json!({ "name": "fix" })),
         ] {
             assert_eq!(refusal(name, &input), None, "{name}");
         }

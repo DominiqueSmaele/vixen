@@ -62,6 +62,7 @@ mod search;
 pub mod setup;
 pub mod shell_env;
 mod side;
+mod skills;
 pub mod spending;
 mod stack;
 pub mod stream;

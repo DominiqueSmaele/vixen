@@ -37,6 +37,7 @@ mod redo;
 mod rewritten;
 mod setup_scripts;
 mod side;
+mod skills;
 mod start_snapshot;
 mod title;
 mod total_limit;

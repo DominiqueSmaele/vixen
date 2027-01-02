@@ -9,6 +9,7 @@ pub mod http;
 mod mail_api;
 mod pane;
 mod requests;
+mod skills;
 mod steer;
 mod tasks;
 pub mod team;
@@ -494,7 +495,7 @@ impl Hub {
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": SERVER_NAME, "title": "Vixen", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": match caller {
-                    Caller::Agent(_) => "Vixen's own tools: the mail Vixen catches, the local services it runs, this agent's app, a headless browser to try it in, a map of the project's code, and its fellow agents.",
+                    Caller::Agent(_) => "Vixen's own tools: the mail Vixen catches, the local services it runs, this agent's app, a headless browser to try it in, a map of the project's code, its skills, and its fellow agents.",
                     Caller::External { .. } => external::INSTRUCTIONS,
                 }
             })),
