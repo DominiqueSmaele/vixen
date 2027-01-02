@@ -33,7 +33,7 @@ worktree_when_needed: boolean,
  */
 effort: string, 
 /**
- * The web search service engine agents use: one of `WEB_SEARCH`.
+ * The web search service agents on Vixen's tools use: one of `WEB_SEARCH`.
  */
 web_search: string, 
 /**

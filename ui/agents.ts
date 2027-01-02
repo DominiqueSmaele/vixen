@@ -285,6 +285,8 @@ const toolIcons: Record<string, string> = {
 };
 toolIcons.MultiEdit = toolIcons.Edit;
 toolIcons.Glob = toolIcons.Grep;
+toolIcons.skills_search = toolIcons.Grep;
+toolIcons.skills_read = toolIcons.Read;
 /** A browser window, for every browser tool. */
 const browserIcon = '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18M6.5 6.5h.01M9 6.5h.01"/></svg>';
 for (const name of [
@@ -2488,6 +2490,10 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
             if (entry.text.startsWith(Agents.CHECK_PREFIX)) {
                 // The project's check failed, and Vixen passed it on.
                 return `<div class="block message-report" data-entry="${index}"><div class="report-head">${agentIcons.alert} From the check</div><div class="markdown">${Agents.renderMarkdown(entry.text.slice(Agents.CHECK_PREFIX.length))}</div></div>`;
+            }
+            if (entry.text.startsWith(Agents.TASK_PREFIX) && !entry.typed_by_user) {
+                // A follow-up from the agent that started this task.
+                return `<div class="block message-report" data-entry="${index}"><div class="report-head">${agentIcons.team} From another agent</div><div class="markdown">${Agents.renderMarkdown(entry.text.slice(Agents.TASK_PREFIX.length))}</div></div>`;
             }
             if (entry.text.startsWith('[Vixen] ')) {
                 // A report from one of its agents, sent by Vixen.

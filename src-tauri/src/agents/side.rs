@@ -134,6 +134,7 @@ impl AgentManager {
         let agent = Agent {
             id: new_id(),
             side_of: Some(source.id.clone()),
+            started_by: None,
             parent_id: None,
             forked_from: None,
             session_fork: None,
@@ -216,6 +217,7 @@ impl AgentManager {
             viewed: std::collections::BTreeMap::new(),
             subagents: Vec::new(),
             own_words: std::collections::BTreeMap::new(),
+            follow_ups: 0,
         };
         // Looked at and added under one lock: two questions at once open one conversation, and
         // a task leaving meanwhile either refuses this or finds it when it lets go of its sides.

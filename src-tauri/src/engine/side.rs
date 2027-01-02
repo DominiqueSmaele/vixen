@@ -33,8 +33,16 @@ mod tests {
             ("WebFetch", json!({ "url": "https://example.com" })),
             ("Bash", json!({ "command": "git log --oneline | head" })),
             ("mail_list", json!({})),
+            ("task_list", json!({})),
+            ("mcp__vixen__task_read", json!({ "id": "a" })),
+            ("conversation_search", json!({ "query": "refund" })),
+            ("conversation_read", json!({ "task": "a", "entry": 1 })),
             ("mcp__vixen__code_search", json!({ "question": "refund" })),
             ("dev_server", json!({ "action": "logs" })),
+            ("mcp__vixen__github_read", json!({ "target": "12" })),
+            ("github_search", json!({ "query": "login" })),
+            ("skills_search", json!({})),
+            ("mcp__vixen__skills_read", json!({ "name": "fix" })),
         ] {
             assert_eq!(refusal(name, &input), None, "{name}");
         }
@@ -60,6 +68,7 @@ mod tests {
             ("webhook_wait", json!({})),
             ("task_start", json!({ "task": "x" })),
             ("agent_send", json!({})),
+            ("task_send", json!({ "id": "a", "message": "x" })),
             ("browser_open", json!({ "url": "/" })),
         ] {
             assert!(refusal(name, &input).is_some(), "{name} {input}");

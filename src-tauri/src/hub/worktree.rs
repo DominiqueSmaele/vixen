@@ -1,12 +1,15 @@
 //! The engine's worktree tools (Read, Write, Edit, Glob, Grep, WebFetch, WebSearch, Bash and
 //! Task), served over MCP to Claude Code agents that run on Vixen's tools instead of their own.
 //! Task starts a research session: a one-off Claude Code run whose only tools are the ones
-//! here that look. An agent that plans also gets `ExitPlanMode`, to hand the user its plan.
+//! here that look. Without a search service both search the web with Claude Code's own
+//! WebSearch, which isn't served here. An agent that plans also gets `ExitPlanMode`, to hand the
+//! user its plan.
 
 use super::Hub;
 use super::steer::steer;
-use crate::agents::VixenTools;
+use crate::agents::{OWN_SEARCH, VixenTools};
 use crate::engine::plan;
+use crate::engine::rules::Rules;
 use crate::engine::tools::{self as engine_tools, Outcome, Spec, fail, ok};
 use serde_json::Value;
 
@@ -46,6 +49,13 @@ pub fn research_specs(vixen: &VixenTools) -> Vec<Spec> {
         .into_iter()
         .filter(|spec| RESEARCH_TOOLS.contains(&spec.name.as_str()) && (vixen.permission_mode != "default" || !spec.name.starts_with("Web")))
         .collect()
+}
+
+/// Whether a research session searches the web with Claude Code's own WebSearch. It has nobody to
+/// ask and Vixen doesn't see its searches, so it only gets the tool where no mode or rule has a
+/// say in what is searched for.
+fn research_searches_with_claude_code(vixen: &VixenTools, rules: &Rules) -> bool {
+    vixen.searches_with_claude_code() && vixen.permission_mode != "default" && !rules.deny_some(OWN_SEARCH)
 }
 
 pub async fn call(hub: &Hub, agent: &str, vixen: &VixenTools, name: &str, input: &Value) -> Outcome {
@@ -103,7 +113,10 @@ async fn research(hub: &Hub, agent: &str, vixen: &VixenTools, input: &Value) -> 
     // Revoked when dropped, so a Task cancelled midway doesn't leave it working.
     let token = hub.research_token(agent, prompt);
     let code = if super::code::offered(hub) { super::code::specs() } else { Vec::new() };
-    let allowed: Vec<String> = research_specs(vixen).iter().chain(&code).map(|spec| format!("mcp__{}__{}", super::SERVER_NAME, spec.name)).collect();
+    let mut allowed: Vec<String> = research_specs(vixen).iter().chain(&code).map(|spec| format!("mcp__{}__{}", super::SERVER_NAME, spec.name)).collect();
+    if agents.rules_for(agent).is_some_and(|(rules, _)| research_searches_with_claude_code(vixen, &rules)) {
+        allowed.push(OWN_SEARCH.into());
+    }
     let answer = agents.research(agent, &hub.mcp_config(&token), &allowed, model.as_deref(), prompt).await;
     drop(token);
     match answer {

@@ -38,6 +38,7 @@ pub mod finish;
 mod fork;
 mod gemini;
 pub mod git;
+mod github;
 pub mod handoff;
 mod hold;
 mod languages;
@@ -62,8 +63,10 @@ mod search;
 pub mod setup;
 pub mod shell_env;
 mod side;
+mod skills;
 pub mod spending;
 mod stack;
+pub mod started;
 pub mod stream;
 pub mod subagents;
 mod sync;
@@ -210,6 +213,12 @@ pub struct VixenTools {
 }
 
 impl VixenTools {
+    /// Whether the agent searches the web with Claude Code's own WebSearch: Vixen's needs a
+    /// search service with a key. An agent never gets both.
+    pub fn searches_with_claude_code(&self) -> bool {
+        self.toolbox.search.is_none()
+    }
+
     /// The same tools, in the agent's new worktree.
     fn moved_to(&self, worktree: PathBuf) -> Self {
         Self {
@@ -286,6 +295,12 @@ pub struct Agent {
     /// None once it's kept as a task, and in agents saved before Vixen had them.
     #[serde(default)]
     pub side_of: Option<String>,
+    /// The agent that started it for the user with `task_start`, which may follow up on it. It's the
+    /// user's task all the same, unlike one with a parent. None for any other task, and in agents
+    /// saved before Vixen kept it.
+    #[serde(default)]
+    #[ts(skip)]
+    pub started_by: Option<String>,
     /// The task it was forked from, and from which of its messages.
     #[serde(default)]
     pub forked_from: Option<ForkedFrom>,
@@ -578,6 +593,8 @@ pub struct Picks {
     pub issue: Option<String>,
     /// The user's own words in the message, without what they pasted; None when nobody can tell.
     pub own_words: Option<String>,
+    /// The agent that starts it for the user, and wrote its message.
+    pub started_by: Option<String>,
 }
 
 /// The branches a new agent can start from.
@@ -706,6 +723,10 @@ struct Saved {
     /// be anyone's words.
     #[serde(default)]
     own_words: BTreeMap<usize, String>,
+    /// How many follow-ups it sent to tasks it started since the user last wrote to it. 0 in
+    /// agents saved before they could.
+    #[serde(default)]
+    follow_ups: u32,
 }
 
 /// An agent's app, running for a preview.
@@ -808,6 +829,9 @@ enum Sender {
     User,
     /// Vixen, or another agent through it.
     Vixen,
+    /// The agent that started the task, following up on it: only while the task waits for nothing
+    /// (`started::refusal`).
+    Task,
     /// Vixen, passing on a report or a review by itself: not to a task on hold.
     ByItself,
     /// Vixen, having a task the Claude limit stopped go on: only while it still waits.
@@ -978,7 +1002,7 @@ pub struct AgentOptions {
     pub max_agents: Option<usize>,
     /// How the engine reaches each provider agents can use, by provider id. Claude Code isn't here.
     pub endpoints: HashMap<String, Endpoint>,
-    /// The web search service engine agents use, if one is set up with its key.
+    /// The web search service agents on Vixen's tools use, if one is set up with its key.
     pub search: Option<engine::Search>,
     /// Claude Code agents use Vixen's tools instead of their own.
     pub vixen_tools: bool,
@@ -1653,7 +1677,7 @@ impl AgentManager {
 
     /// Start an agent. Workers and reviewers come with the agent that started them.
     fn create_agent(self: &Arc<Self>, project_id: &str, prompt: &str, picks: Picks, parent: Option<&Agent>, role: Role, reports: bool) -> Result<AgentView, String> {
-        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images, files, existing, reads_issue, issue, own_words } = picks;
+        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images, files, existing, reads_issue, issue, own_words, started_by } = picks;
         // Built on another task: its branch, with its work so far committed, is where this one starts.
         let below = match stacked_on.filter(|id| !id.is_empty()) {
             Some(id) if role == Role::Solo || role == Role::Lead => Some(self.stack_base(&id, project_id)?),
@@ -1720,6 +1744,7 @@ impl AgentManager {
         let agent = Agent {
             id: new_id(),
             side_of: None,
+            started_by,
             parent_id: parent.map(|parent| parent.id.clone()),
             forked_from: None,
             session_fork: None,
@@ -1799,7 +1824,8 @@ impl AgentManager {
             return Err(taken);
         }
         let mut transcript = Transcript::default();
-        transcript.push(Entry::User { text: prompt.to_string(), images: stored.images, files: stored.files, typed_by_user: Some(parent.is_none()) });
+        let typed_by_user = parent.is_none() && agent.started_by.is_none();
+        transcript.push(Entry::User { text: prompt.to_string(), images: stored.images, files: stored.files, typed_by_user: Some(typed_by_user) });
         let saved = Saved {
             agent,
             transcript,
@@ -1810,6 +1836,7 @@ impl AgentManager {
             viewed: BTreeMap::new(),
             subagents: Vec::new(),
             own_words: own_words.as_deref().filter(|_| parent.is_none()).and_then(corrections::kept_words).map(|words| (0, words)).into_iter().collect(),
+            follow_ups: 0,
         };
         self.persist(&saved);
         let created = self.view(&saved, RunState::default());
@@ -2020,6 +2047,13 @@ impl AgentManager {
         }
         // Only what the user wrote is read as a command.
         let compact = commands::compact_instructions(text).filter(|_| by_user && along.is_empty());
+        // Looked at again as the turn starts; here, a refused one leaves no trace in the task.
+        if sender == Sender::Task {
+            let held = self.is_on_hold(id);
+            if let Some(refusal) = self.with_agent(id, |saved| started::refusal(saved, held))? {
+                return Err(refusal.into());
+            }
+        }
         let choice = self.with_agent(id, |saved| saved.agent.choice.clone())?;
         let runtime = self.options_of(id).runtime(choice.as_ref());
         if let Some(refusal) = compact.and_then(|instructions| commands::compact_refusal(runtime, instructions)) {
@@ -2059,8 +2093,9 @@ impl AgentManager {
             return self.hold_back(id, text);
         }
         self.within_total()?;
-        // A message while the check runs takes the turn over: the check runs again after it.
-        if self.stop_check(id, true) {
+        // A message while the check runs takes the turn over: the check runs again after it. An
+        // agent's follow-up doesn't: that turn isn't done.
+        if sender != Sender::Task && self.stop_check(id, true) {
             let _ = self.change(id, false, |saved| saved.agent.status = AgentStatus::Idle);
         }
         let status = self.with_agent(id, |saved| saved.agent.status)?;
@@ -2109,6 +2144,11 @@ impl AgentManager {
             if held && matches!(sender, Sender::AfterLimit | Sender::WithinTotal { .. } | Sender::ByItself | Sender::ContinueAll) {
                 return Err(hold::HELD);
             }
+            if sender == Sender::Task
+                && let Some(refusal) = started::refusal(saved, held)
+            {
+                return Err(refusal);
+            }
             if sender == Sender::Moved && !account_switch::take_off(&mut saved.agent) {
                 return Err(limits::NOT_WAITING);
             }
@@ -2148,6 +2188,7 @@ impl AgentManager {
             saved.agent.continuing = None;
             if by_user {
                 saved.agent.check.failures = 0;
+                saved.follow_ups = 0;
             }
             // At work, it may wait for its CLI's update, which gives it these itself. A command goes by itself.
             let keeps = !matches!(before, AgentStatus::Idle | AgentStatus::Failed) || compact.is_some();
@@ -2895,8 +2936,8 @@ impl AgentManager {
     }
 
     /// Answer a Task call of a Claude Code agent on Vixen's tools: a one-off Claude Code run
-    /// in its worktree with only the tools `mcp_config` reaches, all of them allowed. What it
-    /// costs is added to the agent's.
+    /// in its worktree with only the tools `mcp_config` reaches, and Claude Code's own WebSearch
+    /// when `allowed` names it, all of them allowed. What it costs is added to the agent's.
     pub async fn research(&self, id: &str, mcp_config: &str, allowed: &[String], model: Option<&str>, prompt: &str) -> Result<String, String> {
         self.within_total()?;
         let own = self.allowance(id).map(|(budget, spent)| budget - spent);
@@ -2915,9 +2956,10 @@ impl AgentManager {
         );
         // Kept until the session ends; see `mcp_file`.
         let mcp_file = mcp_file::McpConfigFile::write(&self.data_dir, id, mcp_config)?;
+        let own_tools = if allowed.iter().any(|name| name == OWN_SEARCH) { OWN_SEARCH } else { "" };
         let mut command = Command::new(&launch.claude);
         command
-            .args(["-p", "--output-format", "json", "--no-session-persistence", "--setting-sources", "", "--tools", "", "--strict-mcp-config", "--mcp-config"])
+            .args(["-p", "--output-format", "json", "--no-session-persistence", "--setting-sources", "", "--tools", own_tools, "--strict-mcp-config", "--mcp-config"])
             .arg(mcp_file.path());
         if !allowed.is_empty() {
             command.arg(format!("--allowedTools={}", allowed.join(",")));
@@ -3215,6 +3257,14 @@ Before you say you're done, read your own diff as a reviewer would, looking for 
 const VIXEN_TOOLS_PROMPT: &str = "\n\nYour tools for files, search, the web and commands are Vixen's, in the `vixen` MCP server: \
 Read, Write, Edit, Glob, Grep, WebFetch, Bash and Task work like Claude Code's tools of the same names. \
 Paths are relative to the folder you work in, and the file tools can't reach outside it.";
+/// Added to it for an agent that searches the web with Claude Code's own tool.
+const OWN_SEARCH_PROMPT: &str = " WebSearch is the one exception: it's Claude Code's own, not in that server. Read the pages it finds with WebFetch.";
+/// Claude Code's own web search, by the name its options and permission requests use.
+pub const OWN_SEARCH: &str = "WebSearch";
+/// Settings that make Claude Code ask Vixen about each search, also when the user's own settings
+/// allow it: an ask rule wins over an allow rule. Otherwise Vixen would never hear of it, and the
+/// project's rules and the permission mode wouldn't hold.
+const ASK_ABOUT_SEARCHES: &str = r#"{"permissions":{"ask":["WebSearch"]}}"#;
 
 fn check_permission_mode(mode: Option<&str>) -> Result<(), String> {
     match mode {

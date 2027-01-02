@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{AgentManager, Entry, Role, git};
+use super::{Agent, AgentManager, Entry, Role, git};
 
 /// How many changed files a report to a lead lists; `agent_read` lists them all.
 pub const REPORT_FILES: usize = 30;
@@ -121,18 +121,24 @@ impl AgentManager {
         if agent.role != Role::Worker || agent.base_commit.is_empty() {
             return String::new();
         }
-        let changes = git::fingerprint(&agent.worktree)
-            .and_then(|tree| git::diff_trees(&agent.worktree, &["--numstat", "--no-renames"], &agent.base_commit, &tree).map(|numstat| (tree, numstat)));
-        let mut parts = match changes {
-            Err(error) => vec![format!("Changed files: Vixen couldn't tell. {error}")],
-            Ok((_, numstat)) if numstat.trim().is_empty() => vec!["Changed files: none.".to_string()],
-            Ok((tree, numstat)) => {
-                vec![changed_files(&numstat, most), check_line(self.check_command(id).is_some(), agent.check.passed.as_ref() == Some(&tree), agent.check.failures)]
-            }
-        };
+        let mut parts = self.work_of(&agent, most, ", which agent_read lists");
         parts.push(self.worker_conflicts(id));
         parts.retain(|part| !part.is_empty());
         parts.join("\n")
+    }
+
+    /// The files `agent` changed in its worktree, at most `most`, and how the project's check stands
+    /// on them. `rest` says where to find those left out.
+    pub(super) fn work_of(&self, agent: &Agent, most: usize, rest: &str) -> Vec<String> {
+        let changes = git::fingerprint(&agent.worktree)
+            .and_then(|tree| git::diff_trees(&agent.worktree, &["--numstat", "--no-renames"], &agent.base_commit, &tree).map(|numstat| (tree, numstat)));
+        match changes {
+            Err(error) => vec![format!("Changed files: Vixen couldn't tell. {error}")],
+            Ok((_, numstat)) if numstat.trim().is_empty() => vec!["Changed files: none.".to_string()],
+            Ok((tree, numstat)) => {
+                vec![changed_files(&numstat, most, rest), check_line(self.check_command(&agent.id).is_some(), agent.check.passed.as_ref() == Some(&tree), agent.check.failures)]
+            }
+        }
     }
 
     /// `handoff` without holding up other work, for a lead that asks through its tools.
@@ -150,7 +156,7 @@ fn file_list(files: &[String]) -> String {
 }
 
 /// The changed files with the lines each gained and lost, from `git diff --numstat`.
-fn changed_files(numstat: &str, most: usize) -> String {
+fn changed_files(numstat: &str, most: usize, rest: &str) -> String {
     let files: Vec<String> = numstat
         .lines()
         .filter_map(|line| {
@@ -162,7 +168,7 @@ fn changed_files(numstat: &str, most: usize) -> String {
         .collect();
     let mut out = format!("Changed files ({}):\n{}", files.len(), files.iter().take(most).cloned().collect::<Vec<_>>().join("\n"));
     if files.len() > most {
-        out.push_str(&format!("\n- and {} more, which agent_read lists", files.len() - most));
+        out.push_str(&format!("\n- and {} more{rest}", files.len() - most));
     }
     out
 }
@@ -184,8 +190,8 @@ mod tests {
 
     #[test]
     fn changed_files_come_with_their_lines_and_a_long_list_is_cut() {
-        assert_eq!(changed_files("3\t1\tsrc/a b.rs\n-\t-\tlogo.png\n", 5), "Changed files (2):\n- src/a b.rs (+3 -1)\n- logo.png (not text)");
-        assert_eq!(changed_files("1\t0\ta\n1\t0\tb\n1\t0\tc\n", 1), "Changed files (3):\n- a (+1 -0)\n- and 2 more, which agent_read lists");
+        assert_eq!(changed_files("3\t1\tsrc/a b.rs\n-\t-\tlogo.png\n", 5, ", which agent_read lists"), "Changed files (2):\n- src/a b.rs (+3 -1)\n- logo.png (not text)");
+        assert_eq!(changed_files("1\t0\ta\n1\t0\tb\n1\t0\tc\n", 1, ", which agent_read lists"), "Changed files (3):\n- a (+1 -0)\n- and 2 more, which agent_read lists");
     }
 
     #[test]

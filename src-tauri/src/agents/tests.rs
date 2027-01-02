@@ -23,11 +23,13 @@ mod edit_file;
 mod engine_refusals;
 mod engine_replies;
 mod finish;
+mod github;
 mod hold;
 mod languages;
 mod limits;
 mod on_existing_branch;
 mod outside_agents;
+mod own_search;
 mod project_defaults;
 mod pull_request_follow;
 mod pull_request_status;
@@ -37,7 +39,9 @@ mod redo;
 mod rewritten;
 mod setup_scripts;
 mod side;
+mod skills;
 mod start_snapshot;
+mod started;
 mod title;
 mod total_limit;
 mod unfinished;
@@ -289,6 +293,10 @@ while IFS= read -r line; do
     *please-risk-vixen*)
       echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__vixen__Bash","input":{"command":"git push --force"}}]},"parent_tool_use_id":null}'
       echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"mcp__vixen__Bash","input":{"command":"git push --force"}}}'
+      ;;
+    *please-search-the-web*)
+      echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"WebSearch","input":{"query":"the secret plan"}}]},"parent_tool_use_id":null}'
+      echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"WebSearch","input":{"query":"the secret plan"}}}'
       ;;
     *please-crash*)
       echo "something broke" >&2
@@ -2108,6 +2116,7 @@ async fn an_agent_can_change_its_model_and_permission_mode_between_messages() {
         images: Vec::new(),
         files: Vec::new(),
         own_words: None,
+        started_by: None,
         existing: None,
     };
     assert!(fixture.manager.create_picked(&fixture.project.id, "Tidy up", Picks { permission_mode: Some("bypassPermissions".into()), ..picks.clone() }).is_err());
@@ -5956,6 +5965,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 restack: stack::Owed::default(),
                 parent_id: None,
                 side_of: None,
+                started_by: None,
                 forked_from: None,
                 session_fork: None,
                 last_message: None,
@@ -6003,6 +6013,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
             viewed: BTreeMap::new(),
             subagents: Vec::new(),
             own_words: std::collections::BTreeMap::new(),
+            follow_ups: 0,
         };
         std::fs::write(data.join("agents").join(format!("{id}.json")), serde_json::to_string(&saved).unwrap()).unwrap();
     };
@@ -6986,6 +6997,34 @@ async fn plans_first_and_carries_out_the_approved_plan(runtime: Runtime) {
     assert!(!std::fs::read_to_string(real.test.repo.join("greet.py")).unwrap().contains("shout"), "the user's checkout stays as it was");
     assert_eq!(entries.iter().filter(|entry| matches!(entry, Entry::TurnEnded { .. })).count(), 1, "in the same turn");
     println!("asked the user about: {:?}", real.asked());
+    real.manager.stop_all();
+}
+
+#[tokio::test]
+#[ignore = "runs the real Claude Code CLI and costs a few cents: npm run test:claude"]
+async fn real_claude_asks_vixen_about_its_own_web_search_and_obeys_the_projects_rules() {
+    let options = AgentOptions { vixen_tools: true, permission_mode: "auto".into(), ..AgentOptions::default() };
+    let real = RealAgent::new("own-search", Runtime::ClaudeCode, options).with_hub().await;
+    let mut settings = real.project.settings.clone();
+    settings.rules = Rules { allow: vec![], deny: vec!["WebSearch(*walrus*)".into()] };
+    real.manager.save_project_settings(&real.project.id, settings).unwrap();
+    let prompt = "Make exactly two WebSearch calls, one at a time: first for `walrus habitat`, then for `rust language release notes`. \
+                  If one is refused, don't try it another way; go on with the next. Reply in one short sentence.";
+    let id = real.manager.create(&real.project.id, prompt).unwrap().agent.id;
+    let (entries, agent) = real.turns(&id, 1).await;
+
+    assert_eq!(agent.status, AgentStatus::Idle);
+    assert!(real.asked().is_empty(), "auto mode searches without asking the user: {:?}", real.asked());
+    let searched = |word: &str| {
+        entries.iter().find_map(|entry| match entry {
+            Entry::Tool { name, summary, output: Some(output), is_error, .. } if name == "WebSearch" && summary.contains(word) => Some((*is_error, output.clone())),
+            _ => None,
+        })
+    };
+    let (refused, said) = searched("walrus").expect("it tried the first search");
+    assert!(refused && said.contains("never allow this (WebSearch(*walrus*))"), "{said}");
+    let (failed, found) = searched("rust").expect("it made the second search");
+    assert!(!failed && found.contains("http"), "{found}");
     real.manager.stop_all();
 }
 
@@ -8077,7 +8116,7 @@ async fn a_claude_code_agent_on_vixens_tools_starts_without_its_own() {
 
     let start = last_start(&fixture.log());
     assert!(start.contains("--permission-mode default"), "Vixen decides, so Claude Code asks it about everything: {start}");
-    assert!(start.contains("--tools  --strict-mcp-config --mcp-config"), "{start}");
+    assert!(start.contains(r#"--tools WebSearch --settings {"permissions":{"ask":["WebSearch"]}} --strict-mcp-config --mcp-config"#), "only its search, which asks Vixen: {start}");
     assert!(!start.contains("--allowedTools"), "{start}");
     let token = hub.token_for(&id);
     assert!(!start.contains(&token) && !start.contains("Bearer"), "other processes can read arguments, so the token isn't one: {start}");

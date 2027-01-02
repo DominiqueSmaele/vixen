@@ -48,6 +48,7 @@ pub fn plan_of(input: &Value) -> &str {
 /// Why a call can't run while the agent plans; None lets it go on to the usual checks, where
 /// what only looks runs and the rest asks the user. An agent that is only looking has no
 /// worktree for a command that changes something to run in, and planning sets none up.
+/// A follow-up to another task has work done before the user approved any.
 /// Every edit is refused: only Claude Code's own plan mode may write its plan file, which its
 /// caller allows first (see `is_claude_codes_plan_file`).
 pub fn planning_refusal(name: &str, input: &Value, looking: bool) -> Option<String> {
@@ -57,6 +58,9 @@ pub fn planning_refusal(name: &str, input: &Value, looking: bool) -> Option<Stri
             "You're planning, so nothing changes yet: Vixen refused this edit. Finish working out the plan, then hand it to the user with ExitPlanMode. Once they approve it, make the changes.".into(),
         );
     }
+    if name == "task_send" {
+        return Some(NO_FOLLOW_UPS.into());
+    }
     if name == "Bash" && looking && !only_looks(input["command"].as_str().unwrap_or_default()) {
         return Some(
             "You're planning, so only commands that look run, such as ls, cat, grep or git log: Vixen refused this one. Put it in your plan instead, and hand the plan to the user with ExitPlanMode.".into(),
@@ -64,6 +68,9 @@ pub fn planning_refusal(name: &str, input: &Value, looking: bool) -> Option<Stri
     }
     None
 }
+
+/// Why an agent that plans can't message a task it started.
+pub const NO_FOLLOW_UPS: &str = "You're planning, so nothing changes yet, in the tasks you started either: your message wasn't sent. Put it in your plan instead.";
 
 /// Whether a tool changes files, by Claude Code's names or Vixen's.
 pub fn is_edit(name: &str) -> bool {
@@ -104,6 +111,8 @@ mod tests {
     fn edits_are_refused_while_planning_but_reading_and_looking_go_on() {
         assert!(planning_refusal("Write", &json!({ "file_path": "a.rs", "content": "" }), false).is_some());
         assert!(planning_refusal("mcp__vixen__Edit", &json!({ "file_path": "a.rs" }), false).is_some(), "Vixen's tools by Claude Code's name for them");
+        assert!(planning_refusal("mcp__vixen__task_send", &json!({ "id": "a", "message": "Go" }), false).is_some(), "nor is work handed to another task");
+        assert!(planning_refusal("task_read", &json!({ "id": "a" }), true).is_none());
         assert!(planning_refusal("Read", &json!({ "file_path": "a.rs" }), true).is_none());
         assert!(planning_refusal("Bash", &json!({ "command": "git log --oneline | head" }), true).is_none());
         assert!(planning_refusal(EXIT_PLAN, &json!({ "plan": "1. Do it" }), true).is_none());

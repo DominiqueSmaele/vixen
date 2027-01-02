@@ -8136,6 +8136,22 @@ const sentBefore: Entry[] = [
     { kind: 'user', text: '[GitHub] News on your pull request', typed_by_user: false },
 ];
 
+test('a follow-up from the agent that started a task shows as another agent’s, not as the user’s', async () => {
+    const alerts = agent({ id: 'alerts', project_id: 'shop', title: 'Add alerts', base_commit: 'abc' });
+    const entries: Entry[] = [
+        { kind: 'user', text: 'Add alerts.', typed_by_user: false },
+        { kind: 'user', text: '[Task] From the agent working on “Add <b>search</b>”.\n\nCover the empty case', typed_by_user: false },
+        { kind: 'user', text: '[Task] is what I typed', typed_by_user: true },
+    ];
+    const page = await open({ agents: [alerts], transcripts: { alerts: entries } });
+    await openTask(page, 'alerts');
+    const report = await page.text('.message-report');
+    expect(report).toContain('From another agent');
+    expect(report).toContain('Add <b>search</b>');
+    expect(report).not.toContain('[Task]');
+    expect(await page.eval(`document.querySelectorAll('.message-user').length`), 'what the user typed stays theirs').toBe(2);
+});
+
 test('↑ and ↓ in an empty message box step through what the user sent, and Enter sends the one shown', async () => {
     const cart = agent({ id: 'cart', project_id: 'shop', title: 'Build the cart', base_commit: 'abc' });
     const page = await open({ agents: [cart], transcripts: { cart: sentBefore } });

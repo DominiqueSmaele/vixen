@@ -11,7 +11,7 @@
 //! - Asking Claude Code for its commands touches no conversation, and its process always ends.
 //! - A note that waits for the agent is never lost to a command, nor keeps one from running.
 
-use super::{AgentManager, ModelChoice, Role, Runtime, cli};
+use super::{AgentManager, ModelChoice, Runtime, cli};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -109,8 +109,10 @@ pub(super) fn compact_refusal(runtime: Runtime, instructions: &str) -> Option<&'
 }
 
 /// A skill or a custom command kept as a file.
-struct Skill {
-    file: PathBuf,
+pub(super) struct Skill {
+    pub file: PathBuf,
+    /// The folder that is the skill's own; None for a custom command, a file among others.
+    pub folder: Option<PathBuf>,
     text: String,
 }
 
@@ -121,10 +123,9 @@ impl Skill {
         if head.get("user-invocable").is_some_and(|value| value == "false") {
             return None;
         }
-        let first_line = || body.lines().map(|line| line.trim_start_matches('#').trim()).find(|line| !line.is_empty()).unwrap_or_default().to_string();
         Some(ChatCommand {
             name: name.to_string(),
-            description: head.get("description").cloned().unwrap_or_else(first_line),
+            description: description(&head, body),
             argument_hint: head.get("argument-hint").cloned().unwrap_or_default(),
             kind: CommandKind::Skill,
         })
@@ -145,9 +146,15 @@ impl Skill {
     }
 }
 
+/// What a skill says it's for, or else its first line.
+pub(super) fn description(head: &BTreeMap<String, String>, body: &str) -> String {
+    let first_line = || body.lines().map(|line| line.trim_start_matches('#').trim()).find(|line| !line.is_empty()).unwrap_or_default().to_string();
+    head.get("description").cloned().unwrap_or_else(first_line)
+}
+
 /// The settings at the top of a skill's file, between two lines of dashes, and the text after
 /// them. Reads the plain `key: value` lines and the text blocks skills use, not all of YAML.
-fn front_matter(text: &str) -> (BTreeMap<String, String>, &str) {
+pub(super) fn front_matter(text: &str) -> (BTreeMap<String, String>, &str) {
     let text = text.trim_start_matches('\u{feff}');
     let parts = text.strip_prefix("---").and_then(|rest| rest.split_once('\n')).filter(|(dashes, _)| dashes.trim().is_empty());
     let Some((head, body)) = parts.and_then(|(_, rest)| rest.split_once("\n---")) else { return (BTreeMap::new(), text) };
@@ -178,22 +185,26 @@ fn front_matter(text: &str) -> (BTreeMap<String, String>, &str) {
 }
 
 /// The skills and custom commands in `folders`, by name. The first folder that has a name wins.
-fn skills_in(folders: &[PathBuf]) -> BTreeMap<String, Skill> {
+pub(super) fn skills_in(folders: &[PathBuf]) -> BTreeMap<String, Skill> {
     let mut found = BTreeMap::new();
     for folder in folders {
         let entries = |kind: &str| std::fs::read_dir(folder.join(kind)).into_iter().flatten().flatten().map(|entry| entry.path());
-        let skills = entries("skills").map(|path| (path.file_name().map(std::ffi::OsStr::to_os_string), path.join("SKILL.md")));
-        let commands =
-            entries("commands").filter(|path| path.extension().is_some_and(|extension| extension == "md")).map(|path| (path.file_stem().map(std::ffi::OsStr::to_os_string), path));
-        for (name, file) in skills.chain(commands) {
+        let skills = entries("skills").map(|path| (path.file_name().map(std::ffi::OsStr::to_os_string), path.join("SKILL.md"), Some(path)));
+        let commands = entries("commands")
+            .filter(|path| path.extension().is_some_and(|extension| extension == "md"))
+            .map(|path| (path.file_stem().map(std::ffi::OsStr::to_os_string), path, None));
+        for (name, file, folder) in skills.chain(commands) {
             let Some(name) = name.and_then(|name| name.into_string().ok()) else { continue };
             // A name that can't be typed as a command isn't offered as one.
             let slashed = format!("/{name}");
             if found.contains_key(&name) || typed(&slashed).is_none_or(|typed| typed.name != name) {
                 continue;
             }
-            if let Ok(text) = std::fs::read_to_string(&file) {
-                found.insert(name, Skill { file, text });
+            // Reading a pipe would wait forever for someone to write to it.
+            if file.is_file()
+                && let Ok(text) = std::fs::read_to_string(&file)
+            {
+                found.insert(name, Skill { file, folder, text });
             }
         }
     }
@@ -201,12 +212,12 @@ fn skills_in(folders: &[PathBuf]) -> BTreeMap<String, Skill> {
 }
 
 /// Where a project keeps its skills.
-fn project_folders(project: &Path) -> Vec<PathBuf> {
+pub(super) fn project_folders(project: &Path) -> Vec<PathBuf> {
     [".claude", ".agents"].map(|folder| project.join(folder)).to_vec()
 }
 
 /// Where the user keeps the skills for all their projects.
-fn user_folders(env: &[(String, String)]) -> Vec<PathBuf> {
+pub(super) fn user_folders(env: &[(String, String)]) -> Vec<PathBuf> {
     let get = |key: &str| env.iter().find(|(name, _)| name == key).map(|(_, value)| PathBuf::from(value)).filter(|path| path.is_absolute());
     let home = get("HOME");
     let claude = get("CLAUDE_CONFIG_DIR").or_else(|| home.as_ref().map(|home| home.join(".claude")));
@@ -321,10 +332,10 @@ impl AgentManager {
     /// the agent's runtime wouldn't find itself, else the message as it is.
     pub(super) fn told_for(&self, id: &str, message: &str) -> String {
         let Some(typed) = typed(message) else { return message.to_string() };
-        let Ok((role, looking)) = self.with_agent(id, |saved| (saved.agent.role, saved.agent.looking)) else { return message.to_string() };
+        let Ok(looking) = self.with_agent(id, |saved| saved.agent.looking) else { return message.to_string() };
         let (Ok(folder), Ok(runtime)) = (self.workplace(id), self.runs_in(id)) else { return message.to_string() };
-        // A worker's or reviewer's first message comes from an agent, not from the user.
-        let from_agent = matches!(role, Role::Worker | Role::Reviewer) && self.is_first_message(id);
+        // The first message of a worker, a reviewer or a task an agent started is that agent's, not the user's.
+        let from_agent = self.started_by_agent(id) && self.is_first_message(id);
         // Claude Code finds skills itself, but for the project's while it only looks: then it
         // runs in the empty folder its worktree will be in.
         if from_agent || (runtime == Runtime::ClaudeCode && !looking) {

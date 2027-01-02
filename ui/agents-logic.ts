@@ -515,10 +515,14 @@ const TOOL_VERBS: Record<string, string> = {
     Glob: 'Searching for',
     WebFetch: 'Fetching',
     WebSearch: 'Searching the web for',
+    github_read: 'Reading on GitHub:',
+    github_search: 'Searching GitHub for',
     Task: 'Delegating',
     Agent: 'Delegating',
     TodoWrite: 'Updating the task list',
     ask_user: 'Asking you',
+    skills_search: 'Looking up skills',
+    skills_read: 'Reading the skill',
     browser_open: 'Browsing',
     browser_size: 'Resizing the page to',
     browser_snapshot: 'Reading the page',
@@ -732,7 +736,7 @@ function ratingOf(agent: Pick<AgentView, 'ratings'>, index: number): boolean | n
 }
 
 /** How messages start that Vixen wrote rather than the user. */
-const FROM_VIXEN = ['[Vixen] ', '[Check] ', '[GitHub] '];
+const FROM_VIXEN = ['[Vixen] ', '[Check] ', '[GitHub] ', '[Task] '];
 
 /**
  * What redoing the reply at `index` does: null when it can't be redone. Only the last reply
@@ -801,8 +805,10 @@ function besideSources(families: Family[]): Family[] {
     return placed;
 }
 
-/** What the browser tools are called in the conversation. */
+/** What the skill and browser tools are called in the conversation. */
 const TOOL_LABELS: Record<string, string> = {
+    skills_search: 'Find skills',
+    skills_read: 'Read skill',
     browser_open: 'Open page',
     browser_size: 'Page size',
     browser_snapshot: 'Read page',
@@ -816,6 +822,8 @@ const TOOL_LABELS: Record<string, string> = {
     browser_accessibility: 'Accessibility',
     browser_console: 'Console',
     browser_close: 'Close tab',
+    github_read: 'Read GitHub',
+    github_search: 'Search GitHub',
 };
 
 /** A tool's name as the conversation shows it. */
@@ -1509,6 +1517,9 @@ export function mergeWhenReadyLabel(agent: Pick<AgentView, 'merge_when_ready' | 
 
 /** A message the project's check sent the agent starts with this. */
 export const CHECK_PREFIX = '[Check] ';
+
+/** A follow-up from the agent that started a task starts with this. */
+export const TASK_PREFIX = '[Task] ';
 
 /** How often a project's check may fail in a row, as the project settings offer it. */
 export const CHECK_TRIES = [1, 2, 3, 5, 10];
