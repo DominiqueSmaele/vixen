@@ -38,6 +38,7 @@ pub mod finish;
 mod fork;
 mod gemini;
 pub mod git;
+mod github;
 pub mod handoff;
 mod hold;
 mod languages;

@@ -4,6 +4,7 @@
 mod browser;
 mod code;
 mod external;
+mod github;
 pub mod http;
 mod mail_api;
 mod pane;

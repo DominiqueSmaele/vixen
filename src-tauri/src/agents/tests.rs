@@ -23,6 +23,7 @@ mod edit_file;
 mod engine_refusals;
 mod engine_replies;
 mod finish;
+mod github;
 mod hold;
 mod languages;
 mod limits;

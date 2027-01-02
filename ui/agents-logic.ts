@@ -515,6 +515,8 @@ const TOOL_VERBS: Record<string, string> = {
     Glob: 'Searching for',
     WebFetch: 'Fetching',
     WebSearch: 'Searching the web for',
+    github_read: 'Reading on GitHub:',
+    github_search: 'Searching GitHub for',
     Task: 'Delegating',
     Agent: 'Delegating',
     TodoWrite: 'Updating the task list',
@@ -812,6 +814,8 @@ const TOOL_LABELS: Record<string, string> = {
     browser_accessibility: 'Accessibility',
     browser_console: 'Console',
     browser_close: 'Close tab',
+    github_read: 'Read GitHub',
+    github_search: 'Search GitHub',
 };
 
 /** A tool's name as the conversation shows it. */
