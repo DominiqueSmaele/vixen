@@ -2485,6 +2485,10 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
                 // The project's check failed, and Vixen passed it on.
                 return `<div class="block message-report" data-entry="${index}"><div class="report-head">${agentIcons.alert} From the check</div><div class="markdown">${Agents.renderMarkdown(entry.text.slice(Agents.CHECK_PREFIX.length))}</div></div>`;
             }
+            if (entry.text.startsWith(Agents.TASK_PREFIX) && !entry.typed_by_user) {
+                // A follow-up from the agent that started this task.
+                return `<div class="block message-report" data-entry="${index}"><div class="report-head">${agentIcons.team} From another agent</div><div class="markdown">${Agents.renderMarkdown(entry.text.slice(Agents.TASK_PREFIX.length))}</div></div>`;
+            }
             if (entry.text.startsWith('[Vixen] ')) {
                 // A report from one of its agents, sent by Vixen.
                 return `<div class="block message-report" data-entry="${index}"><div class="report-head">${agentIcons.team} From your team</div><div class="markdown">${Agents.renderMarkdown(entry.text.slice(8))}</div></div>`;

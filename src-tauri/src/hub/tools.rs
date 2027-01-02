@@ -2,7 +2,7 @@
 //! own app, the map of its code, and the skills for it. Engine agents call them directly;
 //! Claude Code agents through MCP.
 
-use super::{Hub, browser, code, github, requests, skills, tasks, team, worktree};
+use super::{Hub, browser, code, conversations, github, requests, skills, tasks, team, worktree};
 use crate::agents::environment::MAIL_USER_PREFIX;
 use crate::engine::side;
 use crate::engine::tools::{Decision, Outcome, Spec, fail, html_to_text, ok};
@@ -168,8 +168,9 @@ pub fn specs(hub: &Hub, agent: &str) -> Vec<Spec> {
         let models: Vec<String> = hub.agents().map(|agents| agents.offered_models().into_iter().map(|(name, _)| name).collect()).unwrap_or_default();
         specs.extend(team::specs(&models));
     }
-    if tasks::offered(hub, agent) {
-        specs.extend(tasks::specs());
+    specs.extend(tasks::specs(hub, agent));
+    if conversations::offered(hub, agent) {
+        specs.extend(conversations::specs());
     }
     if hub.agents().is_some_and(|agents| agents.only_reads(agent)) {
         // These two look or change by what they're given: each call is judged by itself.
@@ -187,7 +188,8 @@ pub fn is_ours(hub: &Hub, agent: &str, name: &str) -> bool {
         // Without looking at the project's remote each time: a call says when there's none.
         || (github::is_github_tool(name) && hub.agents().is_some())
         || (team::DEFS.iter().any(|def| def.name == name) && team::offered(hub, agent))
-        || (tasks::is_task_tool(name) && tasks::offered(hub, agent))
+        || tasks::offered(hub, agent, name)
+        || (conversations::is_conversation_tool(name) && conversations::offered(hub, agent))
 }
 
 /// Whether a side conversation may call Vixen's tool `name`: those that only look, but for
@@ -197,6 +199,7 @@ pub fn side_may_call(name: &str, input: &Value) -> bool {
         || code::is_code_tool(name)
         || skills::is_skill_tool(name)
         || requests::is_request_tool(name)
+        || tasks::DEFS.iter().chain(conversations::DEFS).any(|def| def.name == name && def.read_only)
         || github::is_github_tool(name)
         || (name == "dev_server" && matches!(input["action"].as_str(), Some("status" | "logs")))
 }
@@ -213,6 +216,7 @@ pub fn decide(mode: &str, name: &str, input: &Value) -> Decision {
         || code::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || skills::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || requests::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
+        || tasks::DEFS.iter().chain(conversations::DEFS).any(|def| def.name == name && def.read_only)
         || (name == "dev_server" && matches!(input["action"].as_str(), Some("status" | "logs")));
     if read_only || !matches!(mode, "default" | crate::engine::plan::PLAN) { Decision::Allow } else { Decision::Ask }
 }
@@ -231,7 +235,7 @@ pub fn instructions(hub: &Hub, agent: &str) -> String {
         return format!("{code}{github}{skills}");
     }
     let browser = if browser::offered(hub) { browser::INSTRUCTIONS } else { "" };
-    let tasks = if tasks::offered(hub, agent) { tasks::INSTRUCTIONS } else { "" };
+    let tasks = tasks::instructions(hub, agent);
     let requests = if requests::offered(hub) { requests::INSTRUCTIONS } else { "" };
     format!(
         "{}{code}{browser}{requests}{github}{team}{tasks}{skills}",
@@ -303,8 +307,9 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome 
             Some(agents) => team::call(&agents, agent, name, input).await,
             None => Err("Vixen's agents aren't available.".to_string()),
         },
-        _ if tasks::is_task_tool(name) && tasks::offered(hub, agent) => match hub.agents() {
-            Some(agents) => tasks::call(&agents, agent, input),
+        _ if tasks::offered(hub, agent, name) => tasks::call(hub, agent, name, input).await,
+        _ if conversations::is_conversation_tool(name) && conversations::offered(hub, agent) => match hub.agents() {
+            Some(agents) => conversations::call(agents, agent, name, input).await,
             None => Err("Vixen's agents aren't available.".to_string()),
         },
         _ => Err(format!("There is no Vixen tool called {name}.")),

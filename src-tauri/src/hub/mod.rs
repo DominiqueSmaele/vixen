@@ -3,6 +3,7 @@
 
 mod browser;
 mod code;
+mod conversations;
 mod external;
 mod github;
 pub mod http;

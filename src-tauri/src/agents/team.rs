@@ -181,6 +181,7 @@ impl AgentManager {
             images: Vec::new(),
             files: Vec::new(),
             own_words: None,
+            started_by: None,
             existing: None,
             reads_issue: super::tickets::Reading::default(),
             issue: None,
@@ -204,6 +205,7 @@ impl AgentManager {
             effort: agent.effort.clone(),
             permission_mode: agent.permission_mode.clone(),
             base_branch: Some(agent.base_branch.clone()),
+            started_by: Some(agent.id.clone()),
             ..Picks::default()
         };
         self.create_picked(&agent.project_id, prompt, picks)
@@ -269,6 +271,7 @@ impl AgentManager {
         let agent = Agent {
             id: new_id(),
             side_of: None,
+            started_by: None,
             parent_id: Some(author.id.clone()),
             forked_from: None,
             session_fork: None,
@@ -351,6 +354,7 @@ impl AgentManager {
             viewed: std::collections::BTreeMap::new(),
             subagents: Vec::new(),
             own_words: std::collections::BTreeMap::new(),
+            follow_ups: 0,
         };
         let created = self.view(&saved, RunState::default());
         {

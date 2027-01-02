@@ -753,6 +753,8 @@ test('only the last reply to the user can be redone, between turns, with a snaps
     expect(logic.redoOf(agent({ looking: true }), entries, 4), 'it only read').toEqual({ restores: false });
     const checked: Entry[] = [...entries.slice(0, 2), { kind: 'user', text: '[Check] npm test failed' }, { kind: 'assistant', text: 'Fixed that.' }];
     expect(logic.redoOf(idle, checked, 3), 'Vixen asked for it').toBeNull();
+    const followedUp: Entry[] = [...entries.slice(0, 2), { kind: 'user', text: '[Task] From the agent working on “Search”.' }, { kind: 'assistant', text: 'Done.' }];
+    expect(logic.redoOf(idle, followedUp, 3), 'another agent asked for it').toBeNull();
 });
 
 test('a task can be forked once it has started, and from before any message with a snapshot, even while it works', () => {

@@ -217,16 +217,21 @@ fn with_facts(said: String, facts: &str) -> String {
     if facts.is_empty() { said } else { format!("{said}\n{facts}") }
 }
 
-fn line(view: &ChildView, max: usize) -> String {
-    let status = match view.status {
+/// An agent's status as another agent reads it.
+pub(super) fn status_words(status: AgentStatus, waits_for_limit: bool) -> &'static str {
+    match status {
         AgentStatus::Queued => "queued (waits for room: the user limits how many agents work at once)",
         AgentStatus::Preparing => "preparing",
         AgentStatus::Working => "working",
         AgentStatus::NeedsYou => "needs_you (waiting for the user to allow something)",
-        AgentStatus::Idle if view.waits_for_limit => "stopped part-way at a limit of the user's (goes on by itself after that)",
+        AgentStatus::Idle if waits_for_limit => "stopped part-way at a limit of the user's (goes on by itself after that)",
         AgentStatus::Idle => "idle (turn finished)",
         AgentStatus::Failed => "failed",
-    };
+    }
+}
+
+fn line(view: &ChildView, max: usize) -> String {
+    let status = status_words(view.status, view.waits_for_limit);
     let kind = if view.role == Role::Reviewer { "reviewer" } else { "worker" };
     let mut out = format!("- {} [{kind}] “{}” on {}: {status}", view.id, view.title, view.branch);
     if let Some(error) = &view.error {

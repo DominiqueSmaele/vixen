@@ -11,7 +11,7 @@
 //! - Asking Claude Code for its commands touches no conversation, and its process always ends.
 //! - A note that waits for the agent is never lost to a command, nor keeps one from running.
 
-use super::{AgentManager, ModelChoice, Role, Runtime, cli};
+use super::{AgentManager, ModelChoice, Runtime, cli};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -332,10 +332,10 @@ impl AgentManager {
     /// the agent's runtime wouldn't find itself, else the message as it is.
     pub(super) fn told_for(&self, id: &str, message: &str) -> String {
         let Some(typed) = typed(message) else { return message.to_string() };
-        let Ok((role, looking)) = self.with_agent(id, |saved| (saved.agent.role, saved.agent.looking)) else { return message.to_string() };
+        let Ok(looking) = self.with_agent(id, |saved| saved.agent.looking) else { return message.to_string() };
         let (Ok(folder), Ok(runtime)) = (self.workplace(id), self.runs_in(id)) else { return message.to_string() };
-        // A worker's or reviewer's first message comes from an agent, not from the user.
-        let from_agent = matches!(role, Role::Worker | Role::Reviewer) && self.is_first_message(id);
+        // The first message of a worker, a reviewer or a task an agent started is that agent's, not the user's.
+        let from_agent = self.started_by_agent(id) && self.is_first_message(id);
         // Claude Code finds skills itself, but for the project's while it only looks: then it
         // runs in the empty folder its worktree will be in.
         if from_agent || (runtime == Runtime::ClaudeCode && !looking) {

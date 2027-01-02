@@ -347,6 +347,6 @@ impl AgentManager {
 
     /// Whether the agent's first message comes from another agent, so it isn't read as a command.
     pub(super) fn started_by_agent(&self, id: &str) -> bool {
-        self.with_agent(id, |saved| matches!(saved.agent.role, Role::Worker | Role::Reviewer)).unwrap_or(false)
+        self.with_agent(id, |saved| matches!(saved.agent.role, Role::Worker | Role::Reviewer) || saved.agent.started_by.is_some()).unwrap_or(false)
     }
 }

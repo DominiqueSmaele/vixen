@@ -350,6 +350,11 @@ impl AgentManager {
         self.plans.lock().unwrap().retain(|_, (agent, _)| agent != id);
     }
 
+    /// Whether the agent plans now: it changes nothing until the user approves its plan.
+    pub(super) fn is_planning(&self, id: &str) -> bool {
+        self.running.lock().unwrap().get(id).is_some_and(|process| process.planning.is_some())
+    }
+
     /// Answer what a Claude Code agent asks while it plans, or asks about `ExitPlanMode` when
     /// it doesn't. True if answered; false leaves it to the usual answers, and a plan to the user.
     pub(super) fn answer_while_planning(&self, id: &str, request_id: &str, tool_name: &str, input: &Value) -> bool {

@@ -262,6 +262,10 @@ fn changing_things_asks_first_only_in_ask_first_mode() {
     assert_eq!(tools::decide("default", "dev_server", &json!({"action": "logs"})), Decision::Allow);
     assert_eq!(tools::decide("default", "dev_server", &json!({"action": "start"})), Decision::Ask);
     assert_eq!(tools::decide("auto", "service_start", &json!({})), Decision::Allow);
+    for looks in ["task_list", "task_read", "conversation_search", "conversation_read"] {
+        assert_eq!(tools::decide("plan", looks, &json!({})), Decision::Allow, "{looks}");
+    }
+    assert_eq!(tools::decide("default", "task_send", &json!({})), Decision::Ask);
 }
 
 #[tokio::test]
@@ -619,7 +623,7 @@ async fn a_coding_agent_outside_vixen_gets_in_only_while_the_switch_is_on_and_on
     for wanted in ["environment", "mail_list", "mail_wait", "webhook_list", "services", "database_create"] {
         assert!(names.contains(&wanted), "{wanted} in {names:?}");
     }
-    for task_only in ["dev_server", "agent_spawn", "task_start", "Bash", "Write", "ExitPlanMode"] {
+    for task_only in ["dev_server", "agent_spawn", "task_start", "task_send", "conversation_search", "Bash", "Write", "ExitPlanMode"] {
         assert!(!names.contains(&task_only), "{task_only} in {names:?}");
     }
 

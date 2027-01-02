@@ -732,7 +732,7 @@ function ratingOf(agent: Pick<AgentView, 'ratings'>, index: number): boolean | n
 }
 
 /** How messages start that Vixen wrote rather than the user. */
-const FROM_VIXEN = ['[Vixen] ', '[Check] ', '[GitHub] '];
+const FROM_VIXEN = ['[Vixen] ', '[Check] ', '[GitHub] ', '[Task] '];
 
 /**
  * What redoing the reply at `index` does: null when it can't be redone. Only the last reply
@@ -1465,6 +1465,9 @@ export function mergeWhenReadyLabel(agent: Pick<AgentView, 'merge_when_ready' | 
 
 /** A message the project's check sent the agent starts with this. */
 export const CHECK_PREFIX = '[Check] ';
+
+/** A follow-up from the agent that started a task starts with this. */
+export const TASK_PREFIX = '[Task] ';
 
 /** How often a project's check may fail in a row, as the project settings offer it. */
 export const CHECK_TRIES = [1, 2, 3, 5, 10];

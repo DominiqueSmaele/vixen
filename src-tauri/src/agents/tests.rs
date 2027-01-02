@@ -40,6 +40,7 @@ mod setup_scripts;
 mod side;
 mod skills;
 mod start_snapshot;
+mod started;
 mod title;
 mod total_limit;
 mod unfinished;
@@ -2114,6 +2115,7 @@ async fn an_agent_can_change_its_model_and_permission_mode_between_messages() {
         images: Vec::new(),
         files: Vec::new(),
         own_words: None,
+        started_by: None,
         existing: None,
     };
     assert!(fixture.manager.create_picked(&fixture.project.id, "Tidy up", Picks { permission_mode: Some("bypassPermissions".into()), ..picks.clone() }).is_err());
@@ -5962,6 +5964,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
                 restack: stack::Owed::default(),
                 parent_id: None,
                 side_of: None,
+                started_by: None,
                 forked_from: None,
                 session_fork: None,
                 last_message: None,
@@ -6009,6 +6012,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
             viewed: BTreeMap::new(),
             subagents: Vec::new(),
             own_words: std::collections::BTreeMap::new(),
+            follow_ups: 0,
         };
         std::fs::write(data.join("agents").join(format!("{id}.json")), serde_json::to_string(&saved).unwrap()).unwrap();
     };
