@@ -520,6 +520,7 @@ const TOOL_VERBS: Record<string, string> = {
     Task: 'Delegating',
     Agent: 'Delegating',
     TodoWrite: 'Updating the task list',
+    ask_user: 'Asking you',
     skills_search: 'Looking up skills',
     skills_read: 'Reading the skill',
     browser_open: 'Browsing',
@@ -544,7 +545,10 @@ function truncate(text: string, limit: number): string {
 
 /** What a running agent is doing, judged from its conversation; null when it isn't running. */
 function activity(entries: Entry[], status: AgentView['status'], summarizing = false): Activity | null {
-    if (status === 'needs_you') return { key: 'waiting', kind: 'waiting', verb: 'Waiting for your approval above', detail: '' };
+    if (status === 'needs_you') {
+        const asks = entries.findLast((entry) => entry?.kind === 'permission' && entry.decision == null);
+        return { key: 'waiting', kind: 'waiting', verb: isQuestion(asks) ? 'Waiting for your answer above' : 'Waiting for your approval above', detail: '' };
+    }
     if (status !== 'working') return null;
     if (summarizing) return { key: 'summarizing', kind: 'summarizing', verb: 'Summarizing the chat to make room', detail: '' };
     // The newest call without an answer, among the calls since the last message.
@@ -1331,6 +1335,49 @@ function planOutcome(entry: PermissionEntry, modes: ModeOption[]): { label: stri
     return null;
 }
 
+// ---- Questions -----------------------------------------------------------------------------
+
+/** The tool an agent asks the user something with. */
+const QUESTION_TOOL = 'ask_user' as const;
+
+/** What an agent asks: the question, what can be picked, and whether more than one can. */
+export type Question = { question: string; options: { label: string; description: string }[]; multiple: boolean };
+
+/** An answer while it's given: the labels picked and what's written. */
+export type QuestionDraft = { picked: string[]; text: string };
+
+/** Whether a conversation entry is a question an agent asked with `ask_user`. */
+function isQuestion(entry: Entry | undefined): entry is PermissionEntry & { tool_name: typeof QUESTION_TOOL } {
+    return entry?.kind === 'permission' && entry.tool_name === QUESTION_TOOL;
+}
+
+/** The question on a card, from the call's input. */
+function questionOf(input: JsonValue | undefined): Question {
+    const fields = input != null && typeof input === 'object' && !Array.isArray(input) ? input : {};
+    const options = (Array.isArray(fields.options) ? fields.options : []).flatMap((option) => {
+        if (option == null || typeof option !== 'object' || Array.isArray(option) || typeof option.label !== 'string') return [];
+        return [{ label: option.label, description: typeof option.description === 'string' ? option.description : '' }];
+    });
+    return { question: typeof fields.question === 'string' ? fields.question : '', options, multiple: fields.multiple === true };
+}
+
+/** The labels picked after a click on `label`: it replaces the one before, unless several can be picked. A second click takes it back. */
+function togglePicked(question: Question, picked: string[], label: string): string[] {
+    if (picked.includes(label)) return picked.filter((other) => other !== label);
+    return question.multiple ? [...picked, label] : [label];
+}
+
+/** Whether there's an answer to send. */
+function hasAnswer(draft: QuestionDraft): boolean {
+    return draft.picked.length > 0 || draft.text.trim() !== '';
+}
+
+/** How a question ended, for its card; null while it waits for the user. */
+function questionOutcome(entry: PermissionEntry): { label: string; tone: 'approved' | 'closed' } | null {
+    if (entry.decision == null) return null;
+    return entry.answer ? { label: 'Answered', tone: 'approved' } : { label: 'Not answered', tone: 'closed' };
+}
+
 /** The plan mode toggled: Plan, or back to the mode it would otherwise run in. */
 function togglePlan(current: string, settingsMode: string): string {
     if (current !== PLAN_MODE) return PLAN_MODE;
@@ -1338,6 +1385,11 @@ function togglePlan(current: string, settingsMode: string): string {
 }
 
 export {
+    isQuestion,
+    questionOf,
+    togglePicked,
+    hasAnswer,
+    questionOutcome,
     PLAN_MODE,
     PLAN_TOOL,
     isPlan,

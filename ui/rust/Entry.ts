@@ -2,6 +2,7 @@
 import type { AttachedFile } from "./AttachedFile.ts";
 import type { Compared } from "./Compared.ts";
 import type { PlanReview } from "./PlanReview.ts";
+import type { QuestionAnswer } from "./QuestionAnswer.ts";
 import type { Tokens } from "./Tokens.ts";
 import type { JsonValue } from "./serde_json/JsonValue.ts";
 
@@ -31,7 +32,11 @@ compared?: Compared, } | { "kind": "permission", request_id: string, tool_name: 
 /**
  * How the user answered a plan. Its `input` holds the plan as they left it.
  */
-review?: PlanReview, } | { "kind": "turn_ended", is_error: boolean, cost_usd: number, tokens: Tokens, duration_ms: number, } | { "kind": "notice", text: string, is_error: boolean, } | { "kind": "thinking", 
+review?: PlanReview, 
+/**
+ * How the user answered a question. None for other cards, and while it waits.
+ */
+answer?: QuestionAnswer, } | { "kind": "turn_ended", is_error: boolean, cost_usd: number, tokens: Tokens, duration_ms: number, } | { "kind": "notice", text: string, is_error: boolean, } | { "kind": "thinking", 
 /**
  * Empty when the provider kept the thought hidden.
  */

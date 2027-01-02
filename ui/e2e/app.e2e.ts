@@ -4771,6 +4771,54 @@ test('a plan reads as Markdown and is approved in the mode picked, edited, or se
     expect(await page.text('#agent-main')).toContain('Approved as you edited it · Accept edits');
 });
 
+test('an agent’s question is answered by picking an option, with a note, and sent once', async () => {
+    const asking = agent({ id: 'asking', project_id: 'shop', title: 'Take card payments', base_commit: 'abc123', status: 'needs_you', pending_permissions: 1 });
+    const options = [
+        { label: 'Stripe', description: 'The most documentation, and the highest fees for Belgian cards.' },
+        { label: 'Mollie', description: 'Bancontact without extra work.' },
+    ];
+    const question: Entry = {
+        kind: 'permission',
+        request_id: 'q1',
+        tool_name: 'ask_user',
+        summary: 'Which payment provider?',
+        input: { question: 'Which **payment provider** should the shop use?', options, multiple: false },
+        decision: null,
+    };
+    const page = await open({ agents: [asking], transcripts: { asking: [{ kind: 'user', text: 'Take card payments.' }, question] } }, { width: 1000, height: 700 });
+    await openTask(page, 'asking');
+    await page.waitFor(`document.querySelector('[data-question-send="q1"]')`, 'the question');
+    expect(await page.text('.question-text strong'), 'the question is Markdown').toBe('payment provider');
+    expect(await page.text('#agent-main')).toContain('Waiting for your answer above');
+    expect(await page.clipped('#agent-main')).toEqual([]);
+    expect(await page.hardToRead('.question-card')).toEqual([]);
+    expect(await page.overflowsSideways()).toBe(false);
+    expect(await page.eval(`document.querySelector('[data-question-send="q1"]').disabled`), 'nothing to send yet').toBe(true);
+
+    await page.click('[data-question-option="Stripe"]');
+    await page.click('[data-question-option="Mollie"]');
+    expect(await page.eval(`[...document.querySelectorAll('.question-option.picked')].map((option) => option.dataset.questionOption)`)).toEqual(['Mollie']);
+    expect(await page.eval(`document.activeElement?.dataset.questionOption`), 'the keyboard stays on the option').toBe('Mollie');
+    await page.click('[data-question-text="q1"]');
+    await page.type('In test mode first.');
+    // News from the agent draws the conversation again: what was given stays.
+    await page.emit('agent-entry', { agent_id: 'asking', index: 2, entry: { kind: 'notice', text: 'Still here.', is_error: false } });
+    await page.waitFor(`document.querySelector('#agent-main').innerText.includes('Still here.')`, 'the news');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('answer_question').length === 1`, 'the answer to be sent');
+    expect(await page.calls('answer_question')).toEqual([{ id: 'asking', requestId: 'q1', picked: ['Mollie'], text: 'In test mode first.' }]);
+    expect(await page.calls('send_message'), 'it is no message to the agent').toEqual([]);
+
+    await page.emit('agent-entry', { agent_id: 'asking', index: 1, entry: { ...question, decision: true, answer: { picked: ['Mollie'], text: 'In test mode first.' } } });
+    await page.waitFor(`!document.querySelector('[data-question-send="q1"]')`, 'the button to go');
+    expect(await page.text('.question-card')).toContain('Answered');
+    expect(await page.text('.question-card .picked')).toContain('Mollie');
+    expect(await page.text('.question-written')).toBe('In test mode first.');
+    expect(await page.hardToRead('.question-card')).toEqual([]);
+    await page.click('[data-question-option="Stripe"]');
+    expect(await page.calls('answer_question'), 'an answer is final').toHaveLength(1);
+});
+
 test('shift tab in the message box starts the next task in Plan, and again turns it off', async () => {
     const page = await open();
     await page.click('#new-agent-input');

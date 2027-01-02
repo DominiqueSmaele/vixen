@@ -464,7 +464,8 @@ pub enum Entry {
         #[ts(optional)]
         compared: Option<Compared>,
     },
-    /// A call waiting for the user's say-so; for `ExitPlanMode`, the agent's plan.
+    /// A call waiting for the user's say-so; for `ExitPlanMode`, the agent's plan, and for
+    /// `ask_user`, its question.
     Permission {
         request_id: String,
         tool_name: String,
@@ -475,6 +476,10 @@ pub enum Entry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         review: Option<PlanReview>,
+        /// How the user answered a question. None for other cards, and while it waits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        answer: Option<super::question::QuestionAnswer>,
     },
     TurnEnded {
         is_error: bool,
@@ -672,6 +677,7 @@ impl Transcript {
                 input: input.clone(),
                 decision: None,
                 review: None,
+                answer: None,
             })),
             Event::Compacted => Some(self.push(Entry::Notice { text: COMPACTED.into(), is_error: false })),
             Event::Notice { text, is_error } => Some(self.push(Entry::Notice { text: text.clone(), is_error: *is_error })),
@@ -801,6 +807,7 @@ pub fn tool_summary(name: &str, input: &Value, worktree: &str) -> String {
         "conversation_read" => "An earlier conversation".to_string(),
         "TodoWrite" => "Updated the task list".to_string(),
         "ExitPlanMode" => "Handed you its plan".to_string(),
+        "ask_user" => field("question"),
         "skills_search" if !field("query").is_empty() => format!("“{}”", field("query")),
         "skills_read" if !field("file").is_empty() => format!("{}: {}", field("name"), field("file")),
         "browser_click" | "browser_hover" => element(input),

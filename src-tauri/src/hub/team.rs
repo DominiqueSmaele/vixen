@@ -223,7 +223,7 @@ pub(super) fn status_words(status: AgentStatus, waits_for_limit: bool) -> &'stat
         AgentStatus::Queued => "queued (waits for room: the user limits how many agents work at once)",
         AgentStatus::Preparing => "preparing",
         AgentStatus::Working => "working",
-        AgentStatus::NeedsYou => "needs_you (waiting for the user to allow something)",
+        AgentStatus::NeedsYou => "needs_you (waiting for the user to allow or answer something)",
         AgentStatus::Idle if waits_for_limit => "stopped part-way at a limit of the user's (goes on by itself after that)",
         AgentStatus::Idle => "idle (turn finished)",
         AgentStatus::Failed => "failed",

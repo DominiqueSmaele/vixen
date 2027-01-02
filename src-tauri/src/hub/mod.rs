@@ -9,6 +9,7 @@ mod github;
 pub mod http;
 mod mail_api;
 mod pane;
+mod questions;
 mod requests;
 mod skills;
 mod steer;
