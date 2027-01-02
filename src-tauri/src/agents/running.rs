@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex};
 use super::stream::{Entry, Event, Tokens};
 use super::unanswered::Unanswered;
 use super::{
-    AgentManager, AgentStatus, CAREFUL_PROMPT, COMPACT_RESERVE, COMPACT_VARIABLE, MCP_IDLE_MS, MCP_IDLE_VARIABLE, MCP_TIMEOUT_MS, MCP_TIMEOUT_VARIABLE, ModelChoice, Role, Running,
-    Runtime, STDERR_LINES, VIXEN_TOOLS_PROMPT, VixenTools, changes_unknown_files, claude_costs, cli, cli_updates, commands, environment_prompt, existing_branch, forget_process,
-    looking_prompt, mcp_file, new_id, new_token, plan, projects, remember_process, side, stream, system_prompt, total_limit,
+    ASK_ABOUT_SEARCHES, AgentManager, AgentStatus, CAREFUL_PROMPT, COMPACT_RESERVE, COMPACT_VARIABLE, MCP_IDLE_MS, MCP_IDLE_VARIABLE, MCP_TIMEOUT_MS, MCP_TIMEOUT_VARIABLE,
+    ModelChoice, OWN_SEARCH, OWN_SEARCH_PROMPT, Role, Running, Runtime, STDERR_LINES, VIXEN_TOOLS_PROMPT, VixenTools, changes_unknown_files, claude_costs, cli, cli_updates,
+    commands, environment_prompt, existing_branch, forget_process, looking_prompt, mcp_file, new_id, new_token, plan, projects, remember_process, side, stream, system_prompt,
+    total_limit,
 };
 use crate::config::Alert;
 use crate::engine;
@@ -181,8 +182,12 @@ impl AgentManager {
                 looking,
             })
         });
+        let own_search = vixen.as_ref().is_some_and(|vixen| vixen.searches_with_claude_code());
         if vixen.is_some() {
             instructions.push_str(VIXEN_TOOLS_PROMPT);
+        }
+        if own_search {
+            instructions.push_str(OWN_SEARCH_PROMPT);
         }
         if permission_mode == engine::plan::PLAN {
             instructions.push_str(engine::plan::PLAN_PROMPT);
@@ -259,8 +264,14 @@ impl AgentManager {
         let mut mcp_file = None;
         if let Some((config, allowed)) = tools.as_ref().and_then(|tools| tools.claude_code(id, &permission_mode)) {
             if vixen.is_some() {
-                // None of Claude Code's own tools, and no MCP servers but Vixen's.
-                command.args(["--tools", "", "--strict-mcp-config"]);
+                // None of Claude Code's own tools, but for its web search when Vixen has none, and
+                // no MCP servers but Vixen's.
+                if own_search {
+                    command.args(["--tools", OWN_SEARCH, "--settings", ASK_ABOUT_SEARCHES]);
+                } else {
+                    command.args(["--tools", ""]);
+                }
+                command.arg("--strict-mcp-config");
             } else {
                 allowed_tools.extend(allowed);
             }

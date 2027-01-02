@@ -211,6 +211,12 @@ pub struct VixenTools {
 }
 
 impl VixenTools {
+    /// Whether the agent searches the web with Claude Code's own WebSearch: Vixen's needs a
+    /// search service with a key. An agent never gets both.
+    pub fn searches_with_claude_code(&self) -> bool {
+        self.toolbox.search.is_none()
+    }
+
     /// The same tools, in the agent's new worktree.
     fn moved_to(&self, worktree: PathBuf) -> Self {
         Self {
@@ -976,7 +982,7 @@ pub struct AgentOptions {
     pub max_agents: Option<usize>,
     /// How the engine reaches each provider agents can use, by provider id. Claude Code isn't here.
     pub endpoints: HashMap<String, Endpoint>,
-    /// The web search service engine agents use, if one is set up with its key.
+    /// The web search service agents on Vixen's tools use, if one is set up with its key.
     pub search: Option<engine::Search>,
     /// Claude Code agents use Vixen's tools instead of their own.
     pub vixen_tools: bool,
@@ -2889,8 +2895,8 @@ impl AgentManager {
     }
 
     /// Answer a Task call of a Claude Code agent on Vixen's tools: a one-off Claude Code run
-    /// in its worktree with only the tools `mcp_config` reaches, all of them allowed. What it
-    /// costs is added to the agent's.
+    /// in its worktree with only the tools `mcp_config` reaches, and Claude Code's own WebSearch
+    /// when `allowed` names it, all of them allowed. What it costs is added to the agent's.
     pub async fn research(&self, id: &str, mcp_config: &str, allowed: &[String], model: Option<&str>, prompt: &str) -> Result<String, String> {
         self.within_total()?;
         let own = self.allowance(id).map(|(budget, spent)| budget - spent);
@@ -2909,9 +2915,10 @@ impl AgentManager {
         );
         // Kept until the session ends; see `mcp_file`.
         let mcp_file = mcp_file::McpConfigFile::write(&self.data_dir, id, mcp_config)?;
+        let own_tools = if allowed.iter().any(|name| name == OWN_SEARCH) { OWN_SEARCH } else { "" };
         let mut command = Command::new(&launch.claude);
         command
-            .args(["-p", "--output-format", "json", "--no-session-persistence", "--setting-sources", "", "--tools", "", "--strict-mcp-config", "--mcp-config"])
+            .args(["-p", "--output-format", "json", "--no-session-persistence", "--setting-sources", "", "--tools", own_tools, "--strict-mcp-config", "--mcp-config"])
             .arg(mcp_file.path());
         if !allowed.is_empty() {
             command.arg(format!("--allowedTools={}", allowed.join(",")));
@@ -3205,6 +3212,14 @@ Before you say you're done, read your own diff as a reviewer would, looking for 
 const VIXEN_TOOLS_PROMPT: &str = "\n\nYour tools for files, search, the web and commands are Vixen's, in the `vixen` MCP server: \
 Read, Write, Edit, Glob, Grep, WebFetch, Bash and Task work like Claude Code's tools of the same names. \
 Paths are relative to the folder you work in, and the file tools can't reach outside it.";
+/// Added to it for an agent that searches the web with Claude Code's own tool.
+const OWN_SEARCH_PROMPT: &str = " WebSearch is the one exception: it's Claude Code's own, not in that server. Read the pages it finds with WebFetch.";
+/// Claude Code's own web search, by the name its options and permission requests use.
+pub const OWN_SEARCH: &str = "WebSearch";
+/// Settings that make Claude Code ask Vixen about each search, also when the user's own settings
+/// allow it: an ask rule wins over an allow rule. Otherwise Vixen would never hear of it, and the
+/// project's rules and the permission mode wouldn't hold.
+const ASK_ABOUT_SEARCHES: &str = r#"{"permissions":{"ask":["WebSearch"]}}"#;
 
 fn check_permission_mode(mode: Option<&str>) -> Result<(), String> {
     match mode {
