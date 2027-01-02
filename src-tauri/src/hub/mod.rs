@@ -3,6 +3,7 @@
 
 mod browser;
 mod code;
+mod conversations;
 mod external;
 pub mod http;
 mod mail_api;

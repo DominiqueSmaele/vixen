@@ -162,6 +162,8 @@ impl AgentManager {
         let agent = Agent {
             id: fork_id.clone(),
             side_of: None,
+            // The user forked it, so it isn't for the agent that started the source to follow up on.
+            started_by: None,
             // A task of its own: a fork of a worker is out of its lead's team, so discarding or
             // archiving the lead, or the lead's own tools, can't take the fork with it.
             parent_id: None,
@@ -264,6 +266,7 @@ impl AgentManager {
             viewed: std::collections::BTreeMap::new(),
             subagents: Vec::new(),
             own_words: own_words.into_iter().filter(|(entry, _)| *entry < cut).collect(),
+            follow_ups: 0,
         };
         self.persist(&saved);
         let created = self.view(&saved, super::RunState::default());

@@ -63,6 +63,7 @@ pub mod shell_env;
 mod side;
 pub mod spending;
 mod stack;
+pub mod started;
 pub mod stream;
 pub mod subagents;
 mod sync;
@@ -285,6 +286,12 @@ pub struct Agent {
     /// None once it's kept as a task, and in agents saved before Vixen had them.
     #[serde(default)]
     pub side_of: Option<String>,
+    /// The agent that started it for the user with `task_start`, which may follow up on it. It's the
+    /// user's task all the same, unlike one with a parent. None for any other task, and in agents
+    /// saved before Vixen kept it.
+    #[serde(default)]
+    #[ts(skip)]
+    pub started_by: Option<String>,
     /// The task it was forked from, and from which of its messages.
     #[serde(default)]
     pub forked_from: Option<ForkedFrom>,
@@ -577,6 +584,8 @@ pub struct Picks {
     pub issue: Option<String>,
     /// The user's own words in the message, without what they pasted; None when nobody can tell.
     pub own_words: Option<String>,
+    /// The agent that starts it for the user, and wrote its message.
+    pub started_by: Option<String>,
 }
 
 /// The branches a new agent can start from.
@@ -705,6 +714,10 @@ struct Saved {
     /// be anyone's words.
     #[serde(default)]
     own_words: BTreeMap<usize, String>,
+    /// How many follow-ups it sent to tasks it started since the user last wrote to it. 0 in
+    /// agents saved before they could.
+    #[serde(default)]
+    follow_ups: u32,
 }
 
 /// An agent's app, running for a preview.
@@ -807,6 +820,9 @@ enum Sender {
     User,
     /// Vixen, or another agent through it.
     Vixen,
+    /// The agent that started the task, following up on it: only while the task waits for nothing
+    /// (`started::refusal`).
+    Task,
     /// Vixen, passing on a report or a review by itself: not to a task on hold.
     ByItself,
     /// Vixen, having a task the Claude limit stopped go on: only while it still waits.
@@ -1648,7 +1664,7 @@ impl AgentManager {
 
     /// Start an agent. Workers and reviewers come with the agent that started them.
     fn create_agent(self: &Arc<Self>, project_id: &str, prompt: &str, picks: Picks, parent: Option<&Agent>, role: Role, reports: bool) -> Result<AgentView, String> {
-        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images, files, existing, reads_issue, issue, own_words } = picks;
+        let Picks { choice, effort, permission_mode, base_branch, lead: _, after, stacked_on, images, files, existing, reads_issue, issue, own_words, started_by } = picks;
         // Built on another task: its branch, with its work so far committed, is where this one starts.
         let below = match stacked_on.filter(|id| !id.is_empty()) {
             Some(id) if role == Role::Solo || role == Role::Lead => Some(self.stack_base(&id, project_id)?),
@@ -1715,6 +1731,7 @@ impl AgentManager {
         let agent = Agent {
             id: new_id(),
             side_of: None,
+            started_by,
             parent_id: parent.map(|parent| parent.id.clone()),
             forked_from: None,
             session_fork: None,
@@ -1794,7 +1811,8 @@ impl AgentManager {
             return Err(taken);
         }
         let mut transcript = Transcript::default();
-        transcript.push(Entry::User { text: prompt.to_string(), images: stored.images, files: stored.files, typed_by_user: Some(parent.is_none()) });
+        let typed_by_user = parent.is_none() && agent.started_by.is_none();
+        transcript.push(Entry::User { text: prompt.to_string(), images: stored.images, files: stored.files, typed_by_user: Some(typed_by_user) });
         let saved = Saved {
             agent,
             transcript,
@@ -1805,6 +1823,7 @@ impl AgentManager {
             viewed: BTreeMap::new(),
             subagents: Vec::new(),
             own_words: own_words.as_deref().filter(|_| parent.is_none()).and_then(corrections::kept_words).map(|words| (0, words)).into_iter().collect(),
+            follow_ups: 0,
         };
         self.persist(&saved);
         let created = self.view(&saved, RunState::default());
@@ -2015,6 +2034,13 @@ impl AgentManager {
         }
         // Only what the user wrote is read as a command.
         let compact = commands::compact_instructions(text).filter(|_| by_user && along.is_empty());
+        // Looked at again as the turn starts; here, a refused one leaves no trace in the task.
+        if sender == Sender::Task {
+            let held = self.is_on_hold(id);
+            if let Some(refusal) = self.with_agent(id, |saved| started::refusal(saved, held))? {
+                return Err(refusal.into());
+            }
+        }
         let choice = self.with_agent(id, |saved| saved.agent.choice.clone())?;
         let runtime = self.options_of(id).runtime(choice.as_ref());
         if let Some(refusal) = compact.and_then(|instructions| commands::compact_refusal(runtime, instructions)) {
@@ -2054,8 +2080,9 @@ impl AgentManager {
             return self.hold_back(id, text);
         }
         self.within_total()?;
-        // A message while the check runs takes the turn over: the check runs again after it.
-        if self.stop_check(id, true) {
+        // A message while the check runs takes the turn over: the check runs again after it. An
+        // agent's follow-up doesn't: that turn isn't done.
+        if sender != Sender::Task && self.stop_check(id, true) {
             let _ = self.change(id, false, |saved| saved.agent.status = AgentStatus::Idle);
         }
         let status = self.with_agent(id, |saved| saved.agent.status)?;
@@ -2104,6 +2131,11 @@ impl AgentManager {
             if held && matches!(sender, Sender::AfterLimit | Sender::WithinTotal { .. } | Sender::ByItself | Sender::ContinueAll) {
                 return Err(hold::HELD);
             }
+            if sender == Sender::Task
+                && let Some(refusal) = started::refusal(saved, held)
+            {
+                return Err(refusal);
+            }
             if sender == Sender::Moved && !account_switch::take_off(&mut saved.agent) {
                 return Err(limits::NOT_WAITING);
             }
@@ -2143,6 +2175,7 @@ impl AgentManager {
             saved.agent.continuing = None;
             if by_user {
                 saved.agent.check.failures = 0;
+                saved.follow_ups = 0;
             }
             // At work, it may wait for its CLI's update, which gives it these itself. A command goes by itself.
             let keeps = !matches!(before, AgentStatus::Idle | AgentStatus::Failed) || compact.is_some();

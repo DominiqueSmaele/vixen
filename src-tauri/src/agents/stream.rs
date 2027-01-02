@@ -791,8 +791,13 @@ pub fn tool_summary(name: &str, input: &Value, worktree: &str) -> String {
         }
         "Glob" => field("pattern"),
         "WebFetch" | "browser_open" => field("url"),
-        "WebSearch" => field("query"),
+        "WebSearch" | "conversation_search" => field("query"),
         "Task" | "Agent" => field("description"),
+        "task_list" => "Tasks it started".to_string(),
+        "task_start" => field("task"),
+        "task_read" => "A task it started".to_string(),
+        "task_send" => field("message"),
+        "conversation_read" => "An earlier conversation".to_string(),
         "TodoWrite" => "Updated the task list".to_string(),
         "ExitPlanMode" => "Handed you its plan".to_string(),
         "browser_click" | "browser_hover" => element(input),
@@ -1243,6 +1248,10 @@ mod tests {
         assert_eq!(tool_summary("browser_size", &json!({"size": "phone"}), "/w"), "phone");
         assert_eq!(tool_summary("browser_size", &json!({"size": "phone", "width": 320}), "/w"), "phone, 320 wide");
         assert_eq!(tool_summary("browser_snapshot", &json!({}), "/w"), "browser_snapshot");
+        assert_eq!(tool_summary("task_start", &json!({"task": "Add search\nwith tests"}), "/w"), "Add search");
+        assert_eq!(tool_summary("mcp__vixen__task_send", &json!({"id": "a1", "message": "Add a test too\nplease"}), "/w"), "Add a test too");
+        assert_eq!(tool_summary("task_list", &json!({}), "/w"), "Tasks it started");
+        assert_eq!(tool_summary("conversation_search", &json!({"query": "billing migration"}), "/w"), "billing migration");
     }
 
     #[test]

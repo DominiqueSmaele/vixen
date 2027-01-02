@@ -157,7 +157,11 @@ pub(super) fn specs(hub: &Hub) -> Vec<Spec> {
 
 /// Tools Vixen's agents have that only make sense in a task.
 fn needs_task(name: &str) -> bool {
-    name == "dev_server" || team::DEFS.iter().any(|def| def.name == name) || super::tasks::is_task_tool(name) || worktree::is_worktree_tool(name)
+    name == "dev_server"
+        || team::DEFS.iter().any(|def| def.name == name)
+        || super::tasks::is_task_tool(name)
+        || super::conversations::is_conversation_tool(name)
+        || worktree::is_worktree_tool(name)
 }
 
 pub(super) async fn call(hub: &Hub, directory: Option<&str>, name: &str, input: &Value) -> Outcome {
@@ -469,7 +473,7 @@ mod tests {
 
     #[test]
     fn tools_that_need_a_task_say_so() {
-        for name in ["dev_server", "agent_spawn", "task_start", "Bash", "Write", "Task"] {
+        for name in ["dev_server", "agent_spawn", "task_start", "task_send", "conversation_search", "Bash", "Write", "Task"] {
             assert!(needs_task(name), "{name}");
         }
         for name in ["mail_list", "services", "code_map", "browser_open"] {
