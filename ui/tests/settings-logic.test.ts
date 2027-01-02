@@ -125,9 +125,10 @@ test('a group switches all its versions together and shows when only some are on
 test('the web search row says what agents can do with the chosen service', () => {
     const services = [searchService('brave', 'Brave Search'), searchService('tavily', 'Tavily', 'abcd')];
     expect(logic.webSearchOptions(services).map((option) => option.value)).toStrictEqual(['', 'brave', 'tavily']);
-    expect(logic.webSearchHelp('', services)).toMatch(/Pick a service/);
-    expect(logic.webSearchHelp('brave', services)).toMatch(/Paste your Brave Search key/);
-    expect(logic.webSearchHelp('tavily', services)).toMatch(/search with Tavily/);
+    expect(logic.webSearchOptions(services)[0]?.label, 'agents may search without a service, so it isn’t off').toBe('Agent’s own');
+    expect(logic.webSearchHelp('', services)).toMatch(/Claude Code searches by itself.*may need a service/);
+    expect(logic.webSearchHelp('brave', services)).toMatch(/Paste your Brave Search key.*their own search/);
+    expect(logic.webSearchHelp('tavily', services)).toMatch(/on Vixen’s tools search with Tavily/);
 });
 
 test('the browser row says what is happening and offers the one button that makes sense', () => {

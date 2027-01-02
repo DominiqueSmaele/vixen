@@ -430,6 +430,10 @@ test('a tool call without a result says what it is doing with its summary', () =
     expect(doing('mcp__vixen__Write', 'notes.md')).toBe('Writing notes.md…');
     expect(doing('Grep', 'Outbox in app')).toBe('Searching for Outbox in app…');
     expect(doing('WebSearch', 'tauri events')).toBe('Searching the web for tauri events…');
+    expect(doing('github_read', '#12')).toBe('Reading on GitHub: #12…');
+    expect(doing('github_search', 'login is:open')).toBe('Searching GitHub for login is:open…');
+    expect(doing('skills_search', '“release notes”')).toBe('Looking up skills “release notes”…');
+    expect(doing('mcp__vixen__skills_read', 'fix: scripts/run.sh')).toBe('Reading the skill fix: scripts/run.sh…');
     expect(doing('browser_open', 'http://127.0.0.1:8001/register')).toBe('Browsing http://127.0.0.1:8001/register…');
     expect(doing('browser_click', 'Sign up button')).toBe('Clicking Sign up button…');
     expect(doing('browser_hover', 'Products menu')).toBe('Hovering over Products menu…');
@@ -497,6 +501,7 @@ test('browser tools read as actions and their screenshots are collected', () => 
     const entries: Entry[] = [tool('browser_open'), tool('browser_click'), tool('browser_screenshot', '/data/attachments/a1/screenshot-1.jpg'), tool('Bash')];
     expect(logic.toolNames(entries, [0, 1, 2, 3])).toBe('Open page, Click, Screenshot, Bash');
     expect(logic.toolLabel('browser_type')).toBe('Type');
+    expect(logic.toolLabel('skills_read')).toBe('Read skill');
     expect(logic.toolLabel('mail_wait')).toBe('mail_wait');
     expect(logic.toolImages(entries, [0, 1, 2, 3])).toStrictEqual(['/data/attachments/a1/screenshot-1.jpg']);
 });

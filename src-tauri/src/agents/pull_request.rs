@@ -24,6 +24,10 @@ const MERGE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often Vixen looks whether `gh` is done, and how long it waits for its last output once it is.
 const ANSWER_POLL: Duration = Duration::from_millis(10);
 const LAST_OUTPUT: Duration = Duration::from_millis(500);
+/// The most bytes of an answer that are kept: a job's log can be larger than is good for the memory.
+const MAX_ANSWER: usize = 32 * 1024 * 1024;
+/// What `gh api` wants to be told before it gives an answer with colours in it.
+const ESCAPES: &str = "--allow-escape-sequences";
 /// Messages to the agent start with this; the conversation shows them as GitHub's.
 pub const PREFIX: &str = "[GitHub] ";
 const MAX_ITEMS: usize = 20;
@@ -143,9 +147,9 @@ fn tell(url: &str, news: Vec<News>, watch: &mut Watch) -> Option<String> {
     watch.seen.extend(fresh.iter().map(|item| item.key.clone()));
     let lines: Vec<String> = fresh.iter().take(MAX_ITEMS).map(|item| format!("- {}", item.line)).collect();
     let more = fresh.len().saturating_sub(MAX_ITEMS);
-    let more = if more > 0 { format!("\n- …and {more} more: see them with `gh pr view {url} --comments`.") } else { String::new() };
+    let more = if more > 0 { format!("\n- …and {more} more: read them with github_read, or `gh pr view {url} --comments`.") } else { String::new() };
     Some(format!(
-        "{PREFIX}News on your pull request {url}:\n{}{more}\n\nWork on what needs it: `gh pr checks` and `gh run view --log-failed` show why a check failed. Then say what you changed; the user pushes it to the pull request from Vixen.",
+        "{PREFIX}News on your pull request {url}:\n{}{more}\n\nWork on what needs it: github_read with the pull request's or a check's address shows why a check failed, or else `gh pr checks` and `gh run view --log-failed`. Then say what you changed; the user pushes it to the pull request from Vixen.",
         lines.join("\n")
     ))
 }
@@ -166,7 +170,7 @@ pub(super) fn introduce(order: u64, url: &str, view: &Value, inline: &Value, wat
         let lines: Vec<String> = news.iter().take(MAX_ITEMS).map(|item| format!("- {}", item.line)).collect();
         text.push_str(&format!("\n\nIts failed checks and comments so far, some of which may be dealt with already:\n{}", lines.join("\n")));
         if news.len() > MAX_ITEMS {
-            text.push_str(&format!("\n- …and {} more: see them with `gh pr view {url} --comments`.", news.len() - MAX_ITEMS));
+            text.push_str(&format!("\n- …and {} more: read them with github_read, or `gh pr view {url} --comments`.", news.len() - MAX_ITEMS));
         }
     }
     text
@@ -286,19 +290,46 @@ fn answer(gh: &Path, launch: &Launch, args: &[&str], patience: Duration) -> Resu
 
 /// What `gh` prints for `args`, or why it failed. It's stopped, with whatever it started, once it takes longer than `patience`.
 fn run(gh: &Path, launch: &Launch, args: &[&str], patience: Duration) -> Result<Vec<u8>, String> {
-    run_command(Command::new(gh).args(args), launch, patience)
+    run_command(Command::new(gh).args(args), launch, patience, Long::Refuse)
 }
 
 /// `run`, in `folder`: `gh` finds the repository from there.
 pub(super) fn run_in(folder: &Path, launch: &Launch, args: &[&str], patience: Duration) -> Result<Vec<u8>, String> {
-    run_command(Command::new(gh(launch)?).args(args).current_dir(folder), launch, patience)
+    run_command(Command::new(gh(launch)?).args(args).current_dir(folder), launch, patience, Long::Refuse)
 }
 
-fn run_command(command: &mut Command, launch: &Launch, patience: Duration) -> Result<Vec<u8>, String> {
+/// `run`, in `folder` if `gh` has to find the repository from there, with what to do when the answer is very long.
+pub(super) fn run_long(folder: Option<&Path>, launch: &Launch, args: &[&str], patience: Duration, long: Long) -> Result<Vec<u8>, String> {
+    let gh = gh(launch)?;
+    let until = Instant::now() + patience;
+    let ask = |more: &[&str]| {
+        let mut command = Command::new(&gh);
+        if let Some(folder) = folder {
+            command.current_dir(folder);
+        }
+        run_command(command.args(args).args(more), launch, until.saturating_duration_since(Instant::now()), long)
+    };
+    match ask(&[]) {
+        // A log with colours, which newer versions of gh only give when told to. Older ones don't know the option.
+        Err(error) if error.contains(ESCAPES) => ask(&[ESCAPES]),
+        answered => answered,
+    }
+}
+
+/// What becomes of an answer of more than `MAX_ANSWER`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Long {
+    /// It's an error: half an answer would pass for all of it.
+    Refuse,
+    /// Its end is kept, as of a log.
+    KeepEnd,
+}
+
+fn run_command(command: &mut Command, launch: &Launch, patience: Duration, long: Long) -> Result<Vec<u8>, String> {
     let failed = |e: std::io::Error| format!("Couldn't run gh: {e}");
     let mut child = command.env_clear().envs(launch.env.clone()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn().map_err(failed)?;
     // Read on threads of their own: an answer longer than a pipe holds would keep gh from ending.
-    let (stdout, stderr) = (collect(child.stdout.take()), collect(child.stderr.take()));
+    let (stdout, stderr) = (collect(child.stdout.take(), MAX_ANSWER), collect(child.stderr.take(), MAX_ANSWER));
     let deadline = Instant::now() + patience;
     let status = loop {
         match child.try_wait() {
@@ -312,22 +343,45 @@ fn run_command(command: &mut Command, launch: &Launch, patience: Duration) -> Re
             Err(error) => return Err(failed(error)),
         }
     };
-    let text = |output: mpsc::Receiver<Vec<u8>>| output.recv_timeout(LAST_OUTPUT).unwrap_or_default();
+    let text = |output: mpsc::Receiver<(Vec<u8>, bool)>| output.recv_timeout(LAST_OUTPUT).unwrap_or_default();
     if !status.success() {
-        return Err(String::from_utf8_lossy(&text(stderr)).trim().to_string());
+        return Err(String::from_utf8_lossy(&text(stderr).0).trim().to_string());
     }
-    Ok(text(stdout))
+    match text(stdout) {
+        (_, true) if long == Long::Refuse => Err("GitHub's answer is too long for Vixen to read.".into()),
+        (bytes, _) => Ok(bytes),
+    }
 }
 
-/// Everything `output` gives until it ends, read on a thread of its own.
-fn collect(output: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+/// The last `most` bytes `output` gives until it ends, read on a thread of its own, and whether
+/// there were more.
+fn collect(output: Option<impl Read + Send + 'static>, most: usize) -> mpsc::Receiver<(Vec<u8>, bool)> {
     let (done, result) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut bytes = Vec::new();
+        let (mut bytes, mut cut) = (Vec::new(), false);
+        let mut keep_last = |bytes: &mut Vec<u8>| {
+            if bytes.len() > most {
+                bytes.drain(..bytes.len() - most);
+                cut = true;
+            }
+        };
         if let Some(mut output) = output {
-            let _ = output.read_to_end(&mut bytes);
+            let mut piece = vec![0; 64 * 1024];
+            loop {
+                match output.read(&mut piece) {
+                    Ok(0) => break,
+                    Ok(read) => bytes.extend_from_slice(&piece[..read]),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+                // Only now and then, as it moves everything that's kept.
+                if bytes.len() > most.saturating_mul(2) {
+                    keep_last(&mut bytes);
+                }
+            }
         }
-        let _ = done.send(bytes);
+        keep_last(&mut bytes);
+        let _ = done.send((bytes, cut));
     });
     result
 }
@@ -605,6 +659,28 @@ mod tests {
         // More than a pipe holds.
         let long = answer(Path::new("/bin/sh"), &launch, &["-c", "printf '\"'; head -c 300000 /dev/zero | tr '\\0' x; printf '\"'"], Duration::from_secs(60)).unwrap();
         assert_eq!(long.as_str().unwrap().len(), 300_000);
+    }
+
+    #[test]
+    fn of_a_very_long_answer_only_the_end_is_kept_and_that_it_was_cut_is_known() {
+        let text = |text: &str, most: usize| collect(Some(std::io::Cursor::new(text.to_string().into_bytes())), most).recv().unwrap();
+        assert_eq!(text("0123456789", 4), (b"6789".to_vec(), true));
+        assert_eq!(text("0123", 4), (b"0123".to_vec(), false));
+        let long = format!("{}end", "x".repeat(300_000));
+        assert_eq!(text(&long, 5), (b"xxend".to_vec(), true));
+    }
+
+    #[test]
+    fn a_log_with_colours_is_asked_for_again_the_way_newer_versions_of_gh_want() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = std::env::temp_dir().join(format!("vixen-gh-colours-{}", std::process::id()));
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = "#!/bin/sh\nif [ \"$2\" = --allow-escape-sequences ]; then echo red; exit; fi\necho 'the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway' >&2\nexit 1\n";
+        std::fs::write(bin.join("gh"), script).unwrap();
+        std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let launch = Launch { claude: PathBuf::new(), env: vec![("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()))] };
+        assert_eq!(run_long(None, &launch, &["log"], Duration::from_secs(60), Long::KeepEnd), Ok(b"red\n".to_vec()));
+        let _ = std::fs::remove_dir_all(&bin);
     }
 
     #[test]

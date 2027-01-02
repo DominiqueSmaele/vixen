@@ -515,9 +515,13 @@ const TOOL_VERBS: Record<string, string> = {
     Glob: 'Searching for',
     WebFetch: 'Fetching',
     WebSearch: 'Searching the web for',
+    github_read: 'Reading on GitHub:',
+    github_search: 'Searching GitHub for',
     Task: 'Delegating',
     Agent: 'Delegating',
     TodoWrite: 'Updating the task list',
+    skills_search: 'Looking up skills',
+    skills_read: 'Reading the skill',
     browser_open: 'Browsing',
     browser_size: 'Resizing the page to',
     browser_snapshot: 'Reading the page',
@@ -797,8 +801,10 @@ function besideSources(families: Family[]): Family[] {
     return placed;
 }
 
-/** What the browser tools are called in the conversation. */
+/** What the skill and browser tools are called in the conversation. */
 const TOOL_LABELS: Record<string, string> = {
+    skills_search: 'Find skills',
+    skills_read: 'Read skill',
     browser_open: 'Open page',
     browser_size: 'Page size',
     browser_snapshot: 'Read page',
@@ -812,6 +818,8 @@ const TOOL_LABELS: Record<string, string> = {
     browser_accessibility: 'Accessibility',
     browser_console: 'Console',
     browser_close: 'Close tab',
+    github_read: 'Read GitHub',
+    github_search: 'Search GitHub',
 };
 
 /** A tool's name as the conversation shows it. */

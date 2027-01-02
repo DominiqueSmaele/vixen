@@ -1,8 +1,8 @@
 //! The tools Vixen gives its agents: the mail it caught, the services it runs, the agent's
-//! own app, and the map of its code. Engine agents call them directly; Claude Code agents
-//! through MCP.
+//! own app, the map of its code, and the skills for it. Engine agents call them directly;
+//! Claude Code agents through MCP.
 
-use super::{Hub, browser, code, conversations, requests, tasks, team, worktree};
+use super::{Hub, browser, code, conversations, github, requests, skills, tasks, team, worktree};
 use crate::agents::environment::MAIL_USER_PREFIX;
 use crate::engine::side;
 use crate::engine::tools::{Decision, Outcome, Spec, fail, html_to_text, ok};
@@ -152,11 +152,17 @@ pub fn specs(hub: &Hub, agent: &str) -> Vec<Spec> {
     if code::offered(hub) {
         specs.extend(code::specs());
     }
+    if skills::offered(hub, agent) {
+        specs.extend(skills::specs());
+    }
     if browser::offered(hub) {
         specs.extend(browser::specs());
     }
     if requests::offered(hub) {
         specs.extend(requests::specs());
+    }
+    if github::offered(hub, agent) {
+        specs.extend(github::specs());
     }
     if team::offered(hub, agent) {
         let models: Vec<String> = hub.agents().map(|agents| agents.offered_models().into_iter().map(|(name, _)| name).collect()).unwrap_or_default();
@@ -176,8 +182,11 @@ pub fn specs(hub: &Hub, agent: &str) -> Vec<Spec> {
 pub fn is_ours(hub: &Hub, agent: &str, name: &str) -> bool {
     DEFS.iter().any(|def| def.name == name)
         || (code::is_code_tool(name) && code::offered(hub))
+        || (skills::is_skill_tool(name) && skills::offered(hub, agent))
         || (browser::is_browser_tool(name) && browser::offered(hub))
         || (requests::is_request_tool(name) && requests::offered(hub))
+        // Without looking at the project's remote each time: a call says when there's none.
+        || (github::is_github_tool(name) && hub.agents().is_some())
         || (team::DEFS.iter().any(|def| def.name == name) && team::offered(hub, agent))
         || tasks::offered(hub, agent, name)
         || (conversations::is_conversation_tool(name) && conversations::offered(hub, agent))
@@ -188,17 +197,24 @@ pub fn is_ours(hub: &Hub, agent: &str, name: &str) -> bool {
 pub fn side_may_call(name: &str, input: &Value) -> bool {
     DEFS.iter().any(|def| def.name == name && def.read_only && !name.ends_with("_wait"))
         || code::is_code_tool(name)
+        || skills::is_skill_tool(name)
         || requests::is_request_tool(name)
         || tasks::DEFS.iter().chain(conversations::DEFS).any(|def| def.name == name && def.read_only)
+        || github::is_github_tool(name)
         || (name == "dev_server" && matches!(input["action"].as_str(), Some("status" | "logs")))
 }
 
 /// Looking runs straight away; changing things asks first in the ask-first mode, and while planning.
+/// Looking on GitHub reaches the web, so it asks when `WebFetch` does.
 pub fn decide(mode: &str, name: &str, input: &Value) -> Decision {
+    if github::is_github_tool(name) {
+        return crate::engine::tools::decide(mode, "WebFetch", input);
+    }
     let read_only = DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || team::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || browser::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || code::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
+        || skills::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || requests::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || tasks::DEFS.iter().chain(conversations::DEFS).any(|def| def.name == name && def.read_only)
         || (name == "dev_server" && matches!(input["action"].as_str(), Some("status" | "logs")));
@@ -213,14 +229,16 @@ pub fn instructions(hub: &Hub, agent: &str) -> String {
     } else {
         ""
     };
+    let github = if github::offered(hub, agent) { github::INSTRUCTIONS } else { "" };
+    let skills = skills::instructions(hub, agent);
     if hub.agents().is_some_and(|agents| agents.only_reads(agent)) {
-        return code.into();
+        return format!("{code}{github}{skills}");
     }
     let browser = if browser::offered(hub) { browser::INSTRUCTIONS } else { "" };
     let tasks = tasks::instructions(hub, agent);
     let requests = if requests::offered(hub) { requests::INSTRUCTIONS } else { "" };
     format!(
-        "{}{code}{browser}{requests}{team}{tasks}",
+        "{}{code}{browser}{requests}{github}{team}{tasks}{skills}",
         "\n\nVixen's own tools (for Claude Code they are the `vixen` MCP server):\n\
      - Mail the app sends is caught by Vixen, never delivered. Check it with mail_list, mail_read and mail_wait, for example to follow a verification or password reset link while testing.\n\
      - services lists Vixen's local MySQL, PostgreSQL, Redis and so on; service_start starts one if the app needs it.\n\
@@ -281,8 +299,10 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome 
         "services" | "service_start" | "service_stop" | "database_create" => service_call(hub, name, input).await,
         "dev_server" => dev_server(hub, &looks_at, text("action").as_deref().unwrap_or("status")).await,
         _ if code::is_code_tool(name) && code::offered(hub) => code::call(hub, agent, name, input, true).await,
+        _ if skills::is_skill_tool(name) && skills::offered(hub, agent) => skills::call(hub, agent, name, input).await,
         _ if browser::is_browser_tool(name) && browser::offered(hub) => browser::call(hub, agent, name, input).await,
         _ if requests::is_request_tool(name) && requests::offered(hub) => requests::call(hub, &looks_at, name, input),
+        _ if github::is_github_tool(name) => github::call(hub, agent, name, input).await,
         _ if team::DEFS.iter().any(|def| def.name == name) && team::offered(hub, agent) => match hub.agents() {
             Some(agents) => team::call(&agents, agent, name, input).await,
             None => Err("Vixen's agents aren't available.".to_string()),

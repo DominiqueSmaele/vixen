@@ -343,7 +343,8 @@ fn is_budget(value: &str) -> bool {
 pub const COMPACT_AT: &[&str] = &["100000", "150000", "200000", "300000", "400000", "600000", "800000"];
 /// Which model a Task subagent runs on: picked by the agent for each, or the agent's own.
 pub const SUBAGENT_MODELS: &[&str] = &["", "same"];
-/// Web search services for agents in Vixen's engine; empty is off.
+/// Web search services for agents on Vixen's tools. Empty is none: agents then search with what
+/// they run in, such as Claude Code's own search, if that can.
 pub const WEB_SEARCH: &[&str] = &["", "brave", "tavily"];
 
 /// The Keychain account of the Linear API key, for tasks started from Linear issues.
@@ -494,7 +495,7 @@ pub struct Preferences {
     pub worktree_when_needed: bool,
     /// How hard agents think: one of `EFFORTS`.
     pub effort: String,
-    /// The web search service engine agents use: one of `WEB_SEARCH`.
+    /// The web search service agents on Vixen's tools use: one of `WEB_SEARCH`.
     pub web_search: String,
     /// Added to every agent's system prompt.
     pub instructions: String,

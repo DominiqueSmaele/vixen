@@ -231,17 +231,17 @@ function codingAgentsHelp(on: boolean, clients: ClientStatus[]): string {
     return 'None of Claude Code, Codex or Cursor is installed.';
 }
 
-/** The web search menu: off, then each service. */
+/** The web search menu: what the agent has of its own, then each service. Not “Off”: Claude searches without a service too. */
 function webSearchOptions(services: SearchService[]) {
-    return [{ value: '', label: 'Off' }, ...services.map((service) => ({ value: service.id, label: service.name }))];
+    return [{ value: '', label: 'Agent’s own' }, ...services.map((service) => ({ value: service.id, label: service.name }))];
 }
 
 /** What the web search row says, for the chosen service and whether it has a key. */
 function webSearchHelp(chosen: string, services: SearchService[]): string {
     const service = services.find((candidate) => candidate.id === chosen);
-    if (!service) return 'Pick a service to let agents search the web.';
-    if (!service.key_hint) return `Paste your ${service.name} key to turn search on.`;
-    return `Agents search with ${service.name}.`;
+    if (!service) return 'Claude Code searches by itself. Other models may need a service.';
+    if (!service.key_hint) return `Paste your ${service.name} key. Until then, agents use their own search.`;
+    return `Agents on Vixen’s tools search with ${service.name}.`;
 }
 
 /** Where notifications can also go: the phone apps Vixen sends through. */
