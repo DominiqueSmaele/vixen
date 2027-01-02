@@ -16,6 +16,8 @@ struct PretendMac {
     trusted: AtomicBool,
     /// The user says no when macOS asks.
     says_no: AtomicBool,
+    /// macOS saves the trust, but doesn't accept what the certificate signs.
+    unaccepted: AtomicBool,
     /// The Keychain can't be written.
     locked: AtomicBool,
     /// An older macOS, which doesn't find names under `.localhost`.
@@ -66,7 +68,7 @@ impl System for PretendMac {
 
     fn accepts(&self, certificate: &Path, _name: &str) -> bool {
         assert!(std::fs::read_to_string(certificate).unwrap().starts_with("-----BEGIN CERTIFICATE"));
-        self.trusted.load(Ordering::SeqCst)
+        self.trusted.load(Ordering::SeqCst) && !self.unaccepted.load(Ordering::SeqCst)
     }
 
     fn trust(&self, _certificate: &Path, _fingerprint: &str) -> Result<(), String> {
@@ -538,6 +540,33 @@ async fn apps_get_https_addresses_only_once_the_certificate_is_trusted_and_lose_
     assert_eq!(vixen.told(), ["plain"]);
     assert!(!mac.trusted.load(Ordering::SeqCst) && mac.keys.lock().unwrap().is_empty() && !folder.0.exists(), "nothing stays behind");
     assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+}
+
+#[tokio::test]
+async fn a_trust_that_does_not_work_is_said_and_still_taken_away() {
+    let fixture = Fixture::new("unaccepted");
+    let Fixture { mac, vixen, https, folder } = &fixture;
+    let port = unused_port();
+    https.switch(chosen(true, port), false).await.unwrap();
+    mac.unaccepted.store(true, Ordering::SeqCst);
+    assert!(https.trust().await.unwrap_err().contains("still doesn't accept"));
+    assert_eq!(https.status().state, LocalHttpsState::NeedsTrust);
+    assert!(vixen.told().is_empty(), "apps keep their plain addresses");
+
+    // Refused the second time, what the first left is still known.
+    mac.says_no.store(true, Ordering::SeqCst);
+    assert!(https.trust().await.is_err());
+    assert!(https.status().trusted);
+
+    mac.says_no.store(false, Ordering::SeqCst);
+    https.switch(chosen(false, port), false).await.unwrap();
+    assert!(!mac.trusted.load(Ordering::SeqCst) && !folder.0.exists(), "nothing stays behind");
+}
+
+#[test]
+fn the_default_keychain_is_read_from_what_macos_prints() {
+    assert_eq!(authority::keychain_in("    \"/Users/ann lee/Library/Keychains/login.keychain-db\"\n").as_deref(), Some("/Users/ann lee/Library/Keychains/login.keychain-db"));
+    assert_eq!(authority::keychain_in("\n"), None);
 }
 
 #[tokio::test]
