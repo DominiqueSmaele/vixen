@@ -430,6 +430,8 @@ test('a tool call without a result says what it is doing with its summary', () =
     expect(doing('mcp__vixen__Write', 'notes.md')).toBe('Writing notes.md…');
     expect(doing('Grep', 'Outbox in app')).toBe('Searching for Outbox in app…');
     expect(doing('WebSearch', 'tauri events')).toBe('Searching the web for tauri events…');
+    expect(doing('github_read', '#12')).toBe('Reading on GitHub: #12…');
+    expect(doing('github_search', 'login is:open')).toBe('Searching GitHub for login is:open…');
     expect(doing('skills_search', '“release notes”')).toBe('Looking up skills “release notes”…');
     expect(doing('mcp__vixen__skills_read', 'fix: scripts/run.sh')).toBe('Reading the skill fix: scripts/run.sh…');
     expect(doing('browser_open', 'http://127.0.0.1:8001/register')).toBe('Browsing http://127.0.0.1:8001/register…');

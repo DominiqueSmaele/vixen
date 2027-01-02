@@ -156,7 +156,7 @@ pub(super) fn check_key(head: &str, name: &str) -> String {
 
 impl PullRequestStatus {
     /// What `gh pr view --json …` says of the pull request at `url`.
-    fn read(url: &str, view: &Value) -> Self {
+    pub(super) fn read(url: &str, view: &Value) -> Self {
         let text = |key: &str| view[key].as_str().unwrap_or_default().to_string();
         let mut checks: Vec<PullRequestCheck> = checks_of(view)
             .iter()
@@ -327,7 +327,7 @@ impl Watch {
                     .collect();
                 Ok((
                     format!(
-                        "{PREFIX}Checks failed on your pull request {url}, at commit {at}:\n{}\n\n`gh pr checks` and `gh run view --log-failed` show why. Fix what \
+                        "{PREFIX}Checks failed on your pull request {url}, at commit {at}:\n{}\n\ngithub_read with a check's address shows why, or else `gh pr checks` and `gh run view --log-failed`. Fix what \
                          they report and run the tests. Then commit, push your branch to the pull request without forcing it, and say what you changed.",
                         lines.join("\n")
                     ),

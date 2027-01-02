@@ -791,7 +791,8 @@ pub fn tool_summary(name: &str, input: &Value, worktree: &str) -> String {
         }
         "Glob" => field("pattern"),
         "WebFetch" | "browser_open" => field("url"),
-        "WebSearch" => field("query"),
+        "WebSearch" | "github_search" => field("query"),
+        "github_read" => github_target(input),
         "Task" | "Agent" => field("description"),
         "TodoWrite" => "Updated the task list".to_string(),
         "ExitPlanMode" => "Handed you its plan".to_string(),
@@ -824,6 +825,19 @@ pub fn tool_summary(name: &str, input: &Value, worktree: &str) -> String {
     if summary.is_empty() { name.to_string() } else { summary }
 }
 
+/// What is read on GitHub, as in `#12`, `run 130` or `acme/app/pull/7`.
+fn github_target(input: &Value) -> String {
+    let target = input["target"].as_u64().map_or_else(|| input["target"].as_str().unwrap_or_default().trim().to_string(), |number| number.to_string());
+    let number = target.trim_start_matches('#');
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return target.strip_prefix("https://github.com/").unwrap_or(&target).to_string();
+    }
+    match input["kind"].as_str() {
+        Some(kind @ ("run" | "job")) => format!("{kind} {number}"),
+        _ => format!("#{number}"),
+    }
+}
+
 /// What a browser action acted on: the agent's description of it, or its ref.
 fn element(input: &Value) -> String {
     let described = input["element"].as_str().map(str::trim).filter(|element| !element.is_empty());
@@ -850,6 +864,17 @@ mod tests {
     const TOOL_RESULT: &str =
         r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"?? b.txt","is_error":false}]},"parent_tool_use_id":null}"#;
     const RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":2529,"total_cost_usd":0.0053,"usage":{"input_tokens":3,"cache_read_input_tokens":12000,"cache_creation_input_tokens":800,"output_tokens":95},"result":"Created b.txt","session_id":"f04eb1eb-fbf2"}"#;
+
+    #[test]
+    fn a_call_to_github_shows_what_is_read_or_searched_for() {
+        let read = |input: Value| tool_summary("mcp__vixen__github_read", &input, "/w");
+        assert_eq!(read(json!({"target": "12"})), "#12");
+        assert_eq!(read(json!({"target": 12, "kind": "pull_request"})), "#12");
+        assert_eq!(read(json!({"target": "130", "kind": "run"})), "run 130");
+        assert_eq!(read(json!({"target": "https://github.com/acme/app/pull/7"})), "acme/app/pull/7");
+        assert_eq!(read(json!({})), "github_read");
+        assert_eq!(tool_summary("github_search", &json!({"query": "login is:open"}), "/w"), "login is:open");
+    }
 
     #[test]
     fn parses_plan_usage_from_rate_limit_events() {
