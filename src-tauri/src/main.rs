@@ -1238,6 +1238,12 @@ fn approve_plan(manager: State<Arc<AgentManager>>, id: String, request_id: Strin
     manager.approve_plan(&id, &request_id, &mode, plan)
 }
 
+/// Answer a question an agent asked: the options picked, what the user wrote, or both.
+#[tauri::command]
+fn answer_question(manager: State<Arc<AgentManager>>, id: String, request_id: String, picked: Vec<String>, text: String) -> Result<(), String> {
+    manager.answer_question(&id, &request_id, agents::question::QuestionAnswer { picked, text })
+}
+
 /// Keep an agent planning, telling it what should change in its plan.
 #[tauri::command]
 fn revise_plan(manager: State<Arc<AgentManager>>, id: String, request_id: String, feedback: String) -> Result<(), String> {
@@ -2755,6 +2761,7 @@ fn main() {
             chat_commands,
             answer_permission,
             approve_plan,
+            answer_question,
             revise_plan,
             restore_checkpoint,
             rate_reply,

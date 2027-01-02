@@ -503,6 +503,11 @@ impl AgentManager {
             if self.answer_side(id, request_id, tool_name, input) {
                 return;
             }
+            // The card the call itself puts up is the only thing to answer.
+            if tool_name.strip_prefix("mcp__vixen__").unwrap_or(tool_name) == super::question::ASK_USER {
+                self.write(id, Input::Permission { request_id: request_id.clone(), allow: true, input: input.clone() });
+                return;
+            }
             // Before looking: an agent that plans changes nothing, so it sets up no worktree.
             if self.answer_while_planning(id, request_id, tool_name, input) {
                 return;
@@ -621,6 +626,8 @@ impl AgentManager {
                     // Once its turn ended, the agent no longer waits for what it asked, as when the
                     // user stopped it mid-question: only a plan's answer still reaches it, as a new message.
                     expired = saved.transcript.expire_permissions_but_plans();
+                    // In the same step, so none asked meanwhile is left waiting.
+                    self.forget_questions(id);
                     if saved.transcript.pending_permissions() > 0 {
                         check = None;
                     }
@@ -751,6 +758,7 @@ impl AgentManager {
             self.emit_agent(id);
             return;
         }
+        self.forget_questions(id);
         self.count_unfinished_turn(id);
         self.stopping.lock().unwrap().remove(id);
         let busy = self

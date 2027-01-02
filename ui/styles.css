@@ -5792,6 +5792,77 @@ button.thought-row:hover {
     flex: 1;
 }
 
+.question-options {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 10px;
+}
+
+.question-option {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    width: 100%;
+    padding: 8px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    color: inherit;
+    font: inherit;
+    text-align: left;
+}
+
+.question-option:not(:disabled):hover,
+.question-option.picked {
+    border-color: var(--accent);
+}
+
+.question-option-text {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.question-option-text > span {
+    color: var(--muted);
+}
+
+.question-mark {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 16px;
+    height: 16px;
+    margin-top: 2px;
+    border: 1px solid var(--muted);
+    border-radius: 50%;
+    color: var(--accent);
+}
+
+.question-mark.several {
+    border-radius: 4px;
+}
+
+.question-option.picked .question-mark {
+    border-color: var(--accent);
+}
+
+.question-mark svg {
+    width: 11px;
+    height: 11px;
+}
+
+.question-written {
+    margin: 10px 0 0;
+    padding: 6px 10px;
+    border-left: 2px solid var(--accent);
+    white-space: pre-wrap;
+}
+
+.question-hint,
 .plan-mode-label {
     color: var(--muted);
     font-size: calc(12px * var(--text-scale));

@@ -987,6 +987,45 @@ function plan(fields: Partial<logic.PermissionEntry> = {}): logic.PermissionEntr
     return { kind: 'permission', request_id: 'plan-1', tool_name: 'ExitPlanMode', summary: '', input: { plan: '1. Add shout()' }, decision: null, ...fields };
 }
 
+function question(fields: Partial<logic.PermissionEntry> = {}): logic.PermissionEntry {
+    const input: logic.PermissionEntry['input'] = { question: 'Which colour?', options: [{ label: 'Red' }, { label: 'Blue', description: 'As the logo' }], multiple: false };
+    return { kind: 'permission', request_id: 'q1', tool_name: 'ask_user', summary: 'Which colour?', input, decision: null, ...fields };
+}
+
+test('a question is a permission card for ask_user, with its options', () => {
+    expect(logic.isQuestion(question())).toBe(true);
+    expect(logic.isQuestion(permission())).toBe(false);
+    expect(logic.isPlan(question())).toBe(false);
+    expect(logic.questionOf(question().input)).toStrictEqual({
+        question: 'Which colour?',
+        options: [
+            { label: 'Red', description: '' },
+            { label: 'Blue', description: 'As the logo' },
+        ],
+        multiple: false,
+    });
+    expect(logic.questionOf(null)).toStrictEqual({ question: '', options: [], multiple: false });
+    expect(logic.questionOf({ question: 3, options: ['Red', null, { label: 1 }] })).toStrictEqual({ question: '', options: [], multiple: false });
+});
+
+test('picking an option replaces the one before, unless several can be picked', () => {
+    const one = logic.questionOf(question().input);
+    expect(logic.togglePicked(one, ['Red'], 'Blue')).toStrictEqual(['Blue']);
+    expect(logic.togglePicked(one, ['Blue'], 'Blue')).toStrictEqual([]);
+    expect(logic.togglePicked({ ...one, multiple: true }, ['Red'], 'Blue')).toStrictEqual(['Red', 'Blue']);
+    expect(logic.hasAnswer({ picked: [], text: '  ' })).toBe(false);
+    expect(logic.hasAnswer({ picked: ['Red'], text: '' })).toBe(true);
+    expect(logic.hasAnswer({ picked: [], text: 'Green' })).toBe(true);
+});
+
+test('a question says how it ended, and the status line what it waits for', () => {
+    expect(logic.questionOutcome(question())).toBeNull();
+    expect(logic.questionOutcome(question({ decision: true, answer: { picked: ['Blue'], text: '' } }))?.label).toBe('Answered');
+    expect(logic.questionOutcome(question({ decision: false }))?.label).toBe('Not answered');
+    expect(logic.activity([question()], 'needs_you')?.verb).toBe('Waiting for your answer above');
+    expect(logic.activity([permission(), question({ decision: true })], 'needs_you')?.verb).toBe('Waiting for your approval above');
+});
+
 test('a plan is a permission card for ExitPlanMode, and its text is the plan', () => {
     expect(logic.isPlan(plan())).toBe(true);
     expect(logic.isPlan(permission())).toBe(false);

@@ -7,6 +7,7 @@ mod external;
 pub mod http;
 mod mail_api;
 mod pane;
+mod questions;
 mod requests;
 mod steer;
 mod tasks;

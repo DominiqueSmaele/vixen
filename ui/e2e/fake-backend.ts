@@ -966,6 +966,7 @@ const browserStatus = (): BrowserStatus => ({ version: scenario.noBrowser ? null
 const quiet = new Set([
     'answer_permission',
     'approve_plan',
+    'answer_question',
     'revise_plan',
     'report_window_error',
     'finish_setup',

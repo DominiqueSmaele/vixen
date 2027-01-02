@@ -292,6 +292,9 @@ impl AgentManager {
         if ends_plan_call {
             self.forget_plans(id);
         }
+        if let Event::ToolResult { tool_use_id, is_error: true, .. } = &event {
+            self.forget_question_of(id, tool_use_id);
+        }
         self.handle_event(id, event);
     }
 

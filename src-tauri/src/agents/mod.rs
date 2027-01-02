@@ -51,6 +51,7 @@ mod projects;
 pub mod pull_request;
 mod pull_request_follow;
 pub mod pull_request_status;
+pub mod question;
 mod queue;
 mod ratings;
 mod redo;
@@ -854,6 +855,9 @@ pub struct AgentManager {
     /// Plans coding CLI agents handed over on Vixen's hub, waiting for the user: the agent
     /// and where its answer goes, by request id.
     plans: Mutex<HashMap<String, (String, tokio::sync::oneshot::Sender<Input>)>>,
+    /// Questions agents asked on Vixen's hub, waiting for the user: the agent and where its
+    /// answer goes, by request id. Taken after `agents` or on its own, never before it.
+    questions: Mutex<HashMap<String, (String, tokio::sync::oneshot::Sender<question::QuestionAnswer>)>>,
     options: Mutex<AgentOptions>,
     /// The Claude plan's session and weekly usage, as last reported by any agent.
     usage: plan_usage::PlanUsage,
@@ -1248,6 +1252,7 @@ impl AgentManager {
             killed: Mutex::new(std::collections::HashSet::new()),
             written: Mutex::new(HashMap::new()),
             plans: Mutex::new(HashMap::new()),
+            questions: Mutex::new(HashMap::new()),
             options: Mutex::new(AgentOptions::default()),
             accounts,
             limits: Mutex::default(),
@@ -2270,6 +2275,9 @@ impl AgentManager {
             }
             return self.approve_plan(id, request_id, &self.default_mode_after_plan(id), None);
         }
+        if self.with_agent(id, |saved| saved.transcript.pending_question(request_id).is_some())? {
+            return Err("This is a question. Pick an option or write an answer.".into());
+        }
         let ((index, input), back_to_work) = self
             .update(id, |saved| {
                 let decided = saved.transcript.decide(request_id, allow);
@@ -2960,6 +2968,9 @@ impl AgentManager {
     }
 
     fn write(&self, id: &str, input: Input) {
+        if matches!(input, Input::Interrupt) {
+            self.forget_questions(id);
+        }
         // A plan handed over on the hub hears its answer there.
         let Err(input) = self.answer_plan(id, input) else { return };
         if let Some(process) = self.running.lock().unwrap().get(id) {
@@ -2978,6 +2989,7 @@ impl AgentManager {
     fn kill(&self, id: &str) {
         self.coding_tools.stop_waiting(id);
         self.forget_plans(id);
+        self.forget_questions(id);
         self.stop_check(id, true);
         if let Some(process) = self.take_process(id) {
             self.end_process(id, process);

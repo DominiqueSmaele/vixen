@@ -121,6 +121,8 @@ type AgentState = {
     diffComments: Record<string, DiffComment[]>;
     commentDrafts: Record<string, CommentDraft>;
     planDrafts: Record<string, PlanDraft>;
+    /** Answers being given to agents' questions, by agent and request, so a re-render keeps them. */
+    questionDrafts: Record<string, Agents.QuestionDraft>;
     attachments: Record<string, Attachments.WaitingAttachment[]>;
     imageUrls: Record<string, string>;
     view: 'chat' | 'changes' | 'compare';
@@ -197,6 +199,7 @@ const agentState: AgentState = {
     commentDrafts: {},
     /** The answers being written on plan cards, by their requests, until sent. */
     planDrafts: {},
+    questionDrafts: {},
     /** Images and files pasted, dropped or picked for a composer, by the drafts' keys, until sent. */
     attachments: {},
     /** Attached images in the conversation, as data URLs, by their paths. */
@@ -335,6 +338,7 @@ const agentIcons = {
     chevron: '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
     refresh: '<svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7L20 8.6"/><path d="M20 4v4.6h-4.6"/></svg>',
     repeat: '<svg viewBox="0 0 24 24"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/></svg>',
+    question: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .8-1 1.7M12 16.5h.01"/></svg>',
     template: '<svg viewBox="0 0 24 24"><path d="M6 3h12v18l-6-4-6 4z"/></svg>',
     thumbsUp:
         '<svg viewBox="0 0 24 24"><path d="M7 10v11"/><path d="M15 5.9 14 10h5.8a2 2 0 0 1 2 2.6l-2.4 7a2 2 0 0 1-1.9 1.4H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h2.8a2 2 0 0 0 1.8-1.1L12 2a3.1 3.1 0 0 1 3 3.9Z"/></svg>',
@@ -996,8 +1000,10 @@ function statusLineHtml(agent: AgentView): string {
             const count = `<span class="status-count">${tools ? `· ${tools} tool ${tools === 1 ? 'call' : 'calls'}` : ''}</span>`;
             return `<div class="status-line"><span class="spinner"></span><span class="status-activity">${doing ? activityHtml(doing) : 'Working…'}</span><span class="status-elapsed" id="status-elapsed"></span>${count}<button class="link-button" data-action="stop">Stop</button></div>`;
         }
-        case 'needs_you':
-            return `<div class="status-line attention">${agentIcons.shield} Waiting for your approval above<button class="link-button" data-action="stop">Stop</button></div>`;
+        case 'needs_you': {
+            const waits = Agents.activity(agentState.transcripts[agent.id] ?? [], agent.status)?.verb ?? '';
+            return `<div class="status-line attention">${agentIcons.shield} ${escapeHtml(waits)}<button class="link-button" data-action="stop">Stop</button></div>`;
+        }
         case 'failed':
             return `<div class="status-line error">${agentIcons.alert} The agent stopped with an error.<button class="link-button" data-action="continue">Try again</button></div>`;
         default:
@@ -2514,6 +2520,7 @@ function entryHtml(entry: Entry | undefined, index: number, agent: AgentView): s
         }
         case 'permission': {
             if (Agents.isPlan(entry)) return planCardHtml(entry, agent);
+            if (Agents.isQuestion(entry)) return questionCardHtml(entry, agent);
             const decided = entry.decision != null;
             return `
                 <div class="block permission ${decided ? 'decided' : ''}">
@@ -2671,6 +2678,69 @@ function planCardHtml(entry: Agents.PermissionEntry, agent: AgentView): string {
         </div>`;
 }
 
+/** The answer being given to an agent's question. */
+function questionDraft(agentId: string, requestId: string): Agents.QuestionDraft {
+    const key = planDraftKey(agentId, requestId);
+    agentState.questionDrafts[key] ??= { picked: [], text: '' };
+    return agentState.questionDrafts[key];
+}
+
+/**
+ * A question the agent asked: the options to pick from, and a box for the user's own words or a
+ * note with their pick. Once it's answered, the card shows what they picked and wrote.
+ */
+function questionCardHtml(entry: Agents.PermissionEntry, agent: AgentView): string {
+    const outcome = Agents.questionOutcome(entry);
+    const question = Agents.questionOf(entry.input);
+    const request = escapeHtml(entry.request_id);
+    // An archived task's question can only be read: the agent that asked has stopped.
+    const closed = outcome !== null || !!agent.archived;
+    const draft = closed ? { picked: entry.answer?.picked ?? [], text: entry.answer?.text ?? '' } : questionDraft(agent.id, entry.request_id);
+    const options = question.options
+        .map((option) => {
+            const picked = draft.picked.includes(option.label);
+            return `
+                <button type="button" class="question-option ${picked ? 'picked' : ''}" data-question-option="${escapeHtml(option.label)}" data-question-request="${request}" aria-pressed="${picked}" ${closed ? 'disabled' : ''}>
+                    <span class="question-mark ${question.multiple ? 'several' : ''}">${picked ? agentIcons.check : ''}</span>
+                    <span class="question-option-text">
+                        <strong>${escapeHtml(option.label)}</strong>
+                        ${option.description ? `<span>${escapeHtml(option.description)}</span>` : ''}
+                    </span>
+                </button>`;
+        })
+        .join('');
+    const answer = closed
+        ? draft.text && `<blockquote class="question-written">${escapeHtml(draft.text)}</blockquote>`
+        : `<div class="plan-answer">
+               <textarea class="input plan-feedback" data-question-text="${request}" rows="1" placeholder="${question.options.length ? 'Something else, or a note' : 'Your answer'}" aria-label="Your answer">${escapeHtml(draft.text)}</textarea>
+               <div class="plan-actions">
+                   <span class="question-hint">${question.multiple ? 'Pick one or more.' : ''}</span>
+                   <span class="plan-spacer"></span>
+                   <button type="button" class="button button-primary" data-question-send="${request}" ${Agents.hasAnswer(draft) ? '' : 'disabled'}>Send Answer</button>
+               </div>
+           </div>`;
+    return `
+        <div class="block permission plan-card question-card ${closed ? 'decided' : ''}">
+            <div class="permission-head">
+                <span class="permission-icon">${agentIcons.question}</span>
+                <span><strong>Question</strong></span>
+                ${outcome ? `<span class="plan-outcome ${outcome.tone}">${outcome.label}</span>` : ''}
+            </div>
+            <div class="question-text markdown">${Agents.renderMarkdown(question.question)}</div>
+            ${options ? `<div class="question-options" role="group" aria-label="Options">${options}</div>` : ''}
+            ${answer}
+        </div>`;
+}
+
+/** Send the answer given on a question's card; without one yet, gives false. */
+async function sendAnswer(agent: AgentView, requestId: string): Promise<boolean> {
+    const draft = questionDraft(agent.id, requestId);
+    if (!Agents.hasAnswer(draft)) return false;
+    await call('answer_question', { id: agent.id, requestId, picked: draft.picked, text: draft.text });
+    delete agentState.questionDrafts[planDraftKey(agent.id, requestId)];
+    return true;
+}
+
 /** Questions answered, as an agent's id and the request's: their buttons may show until the agent's next update. */
 const answered = new Set<string>();
 
@@ -2706,9 +2776,10 @@ async function revisePlan(agent: AgentView, requestId: string): Promise<boolean>
     return true;
 }
 
-/** How to find a plan's text box again after a re-render, or null for any other box. */
+/** How to find a plan's or question's text box again after a re-render, or null for any other box. */
 function planBoxSelector(box: HTMLTextAreaElement): string | null {
-    const { planEdit, planFeedback } = box.dataset;
+    const { planEdit, planFeedback, questionText } = box.dataset;
+    if (questionText !== undefined) return `[data-question-text="${CSS.escape(questionText)}"]`;
     if (planEdit !== undefined) return `[data-plan-edit="${CSS.escape(planEdit)}"]`;
     if (planFeedback !== undefined) return `[data-plan-feedback="${CSS.escape(planFeedback)}"]`;
     return null;
@@ -4786,6 +4857,23 @@ function bindAgentEvents(): void {
             void answer(requestId, () => approvePlan(agent, requestId));
             return;
         }
+        if (target.dataset.questionOption !== undefined && target.dataset.questionRequest && agent) {
+            const requestId = target.dataset.questionRequest;
+            const entry = (agentState.transcripts[agent.id] ?? []).find((item) => Agents.isQuestion(item) && item.request_id === requestId);
+            if (entry?.kind !== 'permission') return;
+            const draft = questionDraft(agent.id, requestId);
+            draft.picked = Agents.togglePicked(Agents.questionOf(entry.input), draft.picked, target.dataset.questionOption);
+            const label = target.dataset.questionOption;
+            renderTranscript();
+            // The option was drawn again: the keyboard stays on it.
+            $(`[data-question-request="${CSS.escape(requestId)}"][data-question-option="${CSS.escape(label)}"]`)?.focus();
+            return;
+        }
+        if (target.dataset.questionSend && agent) {
+            const requestId = target.dataset.questionSend;
+            void answer(requestId, () => sendAnswer(agent, requestId));
+            return;
+        }
         if (target.dataset.planRevise && agent) {
             const requestId = target.dataset.planRevise;
             void answer(requestId, () => revisePlan(agent, requestId));
@@ -4899,6 +4987,12 @@ function bindAgentEvents(): void {
             if (agent) void answerOnce(`${agent.id}:${requestId}`, () => revisePlan(agent, requestId));
             return;
         }
+        if (target.dataset.questionText !== undefined) {
+            const agent = selectedAgent();
+            const requestId = target.dataset.questionText;
+            if (agent) void answerOnce(`${agent.id}:${requestId}`, () => sendAnswer(agent, requestId));
+            return;
+        }
         if (target.id === 'comment-input') handleAction('add-comment', selectedAgent());
         else closest<HTMLFormElement>(event, 'form')?.requestSubmit();
     });
@@ -4945,6 +5039,15 @@ function bindAgentEvents(): void {
             const draft = planDraft(agent.id, planEdit ?? planFeedback ?? '');
             if (planEdit !== undefined) draft.edit = target.value;
             else draft.feedback = target.value;
+            return;
+        }
+        if (target.dataset.questionText !== undefined) {
+            const agent = selectedAgent();
+            if (!agent) return;
+            const draft = questionDraft(agent.id, target.dataset.questionText);
+            draft.text = target.value;
+            const send = $<HTMLButtonElement>(`[data-question-send="${CSS.escape(target.dataset.questionText)}"]`);
+            if (send) send.disabled = !Agents.hasAnswer(draft);
             return;
         }
         if (target.id === 'comment-input') {

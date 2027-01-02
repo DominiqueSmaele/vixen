@@ -2,7 +2,7 @@
 //! own app, and the map of its code. Engine agents call them directly; Claude Code agents
 //! through MCP.
 
-use super::{Hub, browser, code, requests, tasks, team, worktree};
+use super::{Hub, browser, code, questions, requests, tasks, team, worktree};
 use crate::agents::environment::MAIL_USER_PREFIX;
 use crate::engine::side;
 use crate::engine::tools::{Decision, Outcome, Spec, fail, html_to_text, ok};
@@ -165,6 +165,9 @@ pub fn specs(hub: &Hub, agent: &str) -> Vec<Spec> {
     if tasks::offered(hub, agent) {
         specs.extend(tasks::specs());
     }
+    if questions::offered(hub, agent) {
+        specs.extend(questions::specs());
+    }
     if hub.agents().is_some_and(|agents| agents.only_reads(agent)) {
         // These two look or change by what they're given: each call is judged by itself.
         specs.retain(|spec| matches!(spec.name.as_str(), "Bash" | "dev_server") || side::refusal(&spec.name, &json!({})).is_none());
@@ -179,6 +182,7 @@ pub fn is_ours(hub: &Hub, agent: &str, name: &str) -> bool {
         || (requests::is_request_tool(name) && requests::offered(hub))
         || (team::DEFS.iter().any(|def| def.name == name) && team::offered(hub, agent))
         || (tasks::is_task_tool(name) && tasks::offered(hub, agent))
+        || (questions::is_question_tool(name) && questions::offered(hub, agent))
 }
 
 /// Whether a side conversation may call Vixen's tool `name`: those that only look, but for
@@ -197,6 +201,7 @@ pub fn decide(mode: &str, name: &str, input: &Value) -> Decision {
         || browser::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || code::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || requests::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
+        || questions::DEFS.iter().find(|def| def.name == name).is_some_and(|def| def.read_only)
         || (name == "dev_server" && matches!(input["action"].as_str(), Some("status" | "logs")));
     if read_only || !matches!(mode, "default" | crate::engine::plan::PLAN) { Decision::Allow } else { Decision::Ask }
 }
@@ -215,8 +220,9 @@ pub fn instructions(hub: &Hub, agent: &str) -> String {
     let browser = if browser::offered(hub) { browser::INSTRUCTIONS } else { "" };
     let tasks = if tasks::offered(hub, agent) { tasks::INSTRUCTIONS } else { "" };
     let requests = if requests::offered(hub) { requests::INSTRUCTIONS } else { "" };
+    let questions = if questions::offered(hub, agent) { questions::INSTRUCTIONS } else { "" };
     format!(
-        "{}{code}{browser}{requests}{team}{tasks}",
+        "{}{code}{browser}{requests}{team}{tasks}{questions}",
         "\n\nVixen's own tools (for Claude Code they are the `vixen` MCP server):\n\
      - Mail the app sends is caught by Vixen, never delivered. Check it with mail_list, mail_read and mail_wait, for example to follow a verification or password reset link while testing.\n\
      - services lists Vixen's local MySQL, PostgreSQL, Redis and so on; service_start starts one if the app needs it.\n\
@@ -285,6 +291,10 @@ pub async fn call(hub: &Hub, agent: &str, name: &str, input: &Value) -> Outcome 
         },
         _ if tasks::is_task_tool(name) && tasks::offered(hub, agent) => match hub.agents() {
             Some(agents) => tasks::call(&agents, agent, input),
+            None => Err("Vixen's agents aren't available.".to_string()),
+        },
+        _ if questions::is_question_tool(name) && questions::offered(hub, agent) => match hub.agents() {
+            Some(agents) => agents.ask_user(agent, input).await,
             None => Err("Vixen's agents aren't available.".to_string()),
         },
         _ => Err(format!("There is no Vixen tool called {name}.")),

@@ -31,6 +31,7 @@ mod outside_agents;
 mod project_defaults;
 mod pull_request_follow;
 mod pull_request_status;
+mod questions;
 mod races;
 mod redo;
 mod rewritten;
@@ -5921,7 +5922,7 @@ fn agents_that_were_busy_when_vixen_quit_come_back_idle_or_failed() {
     let saved = |id: &str, status: AgentStatus| {
         let now = Stamp::now();
         let mut transcript = Transcript::default();
-        transcript.push(Entry::Permission { request_id: "r".into(), tool_name: "Bash".into(), summary: "ls".into(), input: json!({}), decision: None, review: None });
+        transcript.push(Entry::Permission { request_id: "r".into(), tool_name: "Bash".into(), summary: "ls".into(), input: json!({}), decision: None, review: None, answer: None });
         let saved = Saved {
             agent: Agent {
                 reads_issue: tickets::Reading::default(),
