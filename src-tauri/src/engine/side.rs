@@ -35,6 +35,8 @@ mod tests {
             ("mail_list", json!({})),
             ("mcp__vixen__code_search", json!({ "question": "refund" })),
             ("dev_server", json!({ "action": "logs" })),
+            ("skills_search", json!({})),
+            ("mcp__vixen__skills_read", json!({ "name": "fix" })),
         ] {
             assert_eq!(refusal(name, &input), None, "{name}");
         }
