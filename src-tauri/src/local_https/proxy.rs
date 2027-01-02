@@ -73,8 +73,7 @@ impl Certificates {
         // Made once when several ask at the same time; one that fails is tried again by the next.
         let made = cell.get_or_try_init(|| async move {
             tokio::task::spawn_blocking(move || {
-                let certificate = certificates.authority.sign(&name, &certificates.key)?;
-                let identity = native_tls::Identity::from_pkcs8(certificate.as_bytes(), certificates.key.as_bytes()).map_err(|e| e.to_string())?;
+                let identity = certificates.authority.identity(&name, &certificates.key)?;
                 native_tls::TlsAcceptor::new(identity).map(tokio_native_tls::TlsAcceptor::from).map_err(|e| e.to_string())
             })
             .await
@@ -299,14 +298,15 @@ async fn pass_on(mut request: Request<Incoming>, serving: &Serving, task: Option
     let Some(host) = host_of(&request).map(str::to_string) else { return page(StatusCode::BAD_REQUEST, "Vixen can’t tell which app this is for", "", false) };
     let found = Route::of(&host, serving.ending).and_then(|route| Some((serving.host.app(&route.task)?, route)));
     let Some((app, route)) = found.filter(|_| request.method() != Method::CONNECT) else {
-        return page(StatusCode::NOT_FOUND, "No task has this address", "The task may be archived or merged.", false);
+        return page(StatusCode::NOT_FOUND, "No app has this address", "Its task may be archived or merged, or its project removed.", false);
     };
     if task != Some(route.task.as_str()) {
         return page(StatusCode::MISDIRECTED_REQUEST, "This address needs a connection of its own", "Load the page again.", false);
     }
-    let App { title, running } = app;
+    let App { title, help, running } = app;
     let Some(running) = running else {
-        return page(StatusCode::SERVICE_UNAVAILABLE, &format!("“{title}” isn’t running"), "Open the task in Vixen, click App and choose Preview in Your Browser.", false);
+        // It shows up by itself once the app runs.
+        return page(StatusCode::SERVICE_UNAVAILABLE, &format!("“{title}” isn’t running"), help, true);
     };
     let port = if route.second { serving.second_port(&running).await } else { Some(running.port) };
     let Some(port) = port else {
@@ -409,7 +409,7 @@ fn to_https(request: &Request<Incoming>, serving: &Serving) -> Response<Body> {
     let path = request.uri().path_and_query().map_or("/", |path| path.as_str());
     let port = if serving.low { String::new() } else { format!(":{}", serving.port) };
     let Some(to) = route.and_then(|_| HeaderValue::from_str(&format!("https://{name}{port}{path}")).ok()) else {
-        return page(StatusCode::NOT_FOUND, "No task has this address", "The task may be archived or merged.", false);
+        return page(StatusCode::NOT_FOUND, "No app has this address", "Its task may be archived or merged, or its project removed.", false);
     };
     let mut answer = Response::new(empty());
     // Keeps the method and what a form sent, and isn't remembered by the browser.

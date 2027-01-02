@@ -47,6 +47,7 @@ mod mcp_file;
 mod merging;
 mod plan;
 mod plan_usage;
+pub mod project_app;
 mod project_defaults;
 mod projects;
 pub mod pull_request;
@@ -242,6 +243,10 @@ pub struct Project {
     /// How its worktrees are set up and its app is run.
     #[serde(default)]
     pub settings: ProjectSettings,
+    /// How its own app runs from the checkout.
+    #[serde(default)]
+    #[ts(skip)]
+    pub app: project_app::AppSettings,
     /// The scratch project behind chats started with No project, in Vixen's data folder.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
@@ -916,6 +921,14 @@ pub struct AgentManager {
     https: Mutex<Option<crate::local_https::Address>>,
     /// Held while one task's address changes, in its `.env` and here. Taken before every other lock.
     settling_addresses: Mutex<()>,
+    /// How projects' own apps stand, by project. Taken while `dev` is held, never before it.
+    app_standings: Mutex<HashMap<String, project_app::Standing>>,
+    /// Held while a project's app starts or moves to another address, so that happens one at a time.
+    starting_project_app: tokio::sync::Mutex<()>,
+    /// Vixen has started far enough for projects' apps to run by themselves.
+    keeps_apps_on: AtomicBool,
+    /// Vixen quits: no app starts any more.
+    quitting: AtomicBool,
     /// Files that wait for the message they were attached to. Never locked while files are written.
     waiting_files: attachments::WaitingFiles,
     /// Agents' shells in the built-in terminal. Never locked while `agents` is wanted.
@@ -1303,6 +1316,10 @@ impl AgentManager {
             dev: Mutex::new(HashMap::new()),
             dev_logs: Mutex::default(),
             dev_ending: Arc::default(),
+            app_standings: Mutex::default(),
+            starting_project_app: tokio::sync::Mutex::default(),
+            keeps_apps_on: AtomicBool::new(false),
+            quitting: AtomicBool::new(false),
             dev_stopped: Mutex::new(std::collections::HashSet::new()),
             https: Mutex::default(),
             settling_addresses: Mutex::default(),
@@ -1541,11 +1558,14 @@ impl AgentManager {
             base_branch: git::current_branch(&path)?,
             path,
             settings: ProjectSettings::default(),
+            app: project_app::AppSettings::default(),
             scratch: false,
             dismissed_instructions: Vec::new(),
         };
         projects.push(project.clone());
         self.save_projects(&projects);
+        drop(projects);
+        self.tell_project_apps();
         Ok(project)
     }
 
@@ -1561,6 +1581,7 @@ impl AgentManager {
         self.save_projects(&projects);
         drop(projects);
         self.tell_start_snapshots();
+        self.forget_project_app(id);
         self.code_maps.forget(id);
         Ok(())
     }
@@ -1583,6 +1604,8 @@ impl AgentManager {
         project.name = name;
         let saved = project.clone();
         self.save_projects(&projects);
+        drop(projects);
+        self.tell_project_apps();
         Ok(saved)
     }
 
@@ -1605,6 +1628,7 @@ impl AgentManager {
             saved
         };
         self.tell_start_snapshots();
+        self.tell_project_apps();
         // On another model, a waiting task may no longer wait for the Claude limit.
         self.start_queued();
         Ok(saved)
@@ -2524,9 +2548,15 @@ impl AgentManager {
             .filter(|project| !project.scratch)
             .map(|project| {
                 let env_file = project.path.join(".env");
-                let app_url = std::fs::read_to_string(&env_file)
-                    .map_err(|_| "It has no .env, so Vixen doesn't know where its app answers.".to_string())
-                    .and_then(|text| environment::local_app_url(&text));
+                // The app Vixen runs now, or else the one its `.env` says the user runs.
+                let app_url = self.running_app_url(project).map_or_else(
+                    || {
+                        std::fs::read_to_string(&env_file)
+                            .map_err(|_| "It has no .env, so Vixen doesn't know where its app answers.".to_string())
+                            .and_then(|text| environment::local_app_url(&text))
+                    },
+                    Ok,
+                );
                 crate::webhooks::Target {
                     id: format!("project:{}", project.id),
                     label: project.name.clone(),
@@ -2561,6 +2591,7 @@ impl AgentManager {
 
     /// Stop every agent process; used when Vixen quits.
     pub fn stop_all(&self) {
+        self.quitting.store(true, Ordering::SeqCst);
         let ids: Vec<String> = self.running.lock().unwrap().keys().cloned().collect();
         for id in ids {
             self.kill(&id);

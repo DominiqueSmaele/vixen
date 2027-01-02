@@ -1,4 +1,4 @@
-// The Requests view: what the tasks' apps did on each request, with its queries, log lines,
+// The Requests view: what the apps of tasks and projects did on each request, with its queries, log lines,
 // dumps, jobs and HTTP calls, and what stands out in them. Vixen records it while runtime context
 // is on, which can be switched on from here too. The list follows `requests-changed`.
 
@@ -6,6 +6,7 @@ import { agentState, selectAgent } from './agents.ts';
 import { call, closest, copyText, escapeHtml, listen, need, pageCovered, relativeTime, showDialog, state } from './app.ts';
 import { ContextMenu } from './context-menu.ts';
 import { prettyJson } from './json-logic.ts';
+import { projectOf } from './project-apps-logic.ts';
 import * as Logic from './requests-logic.ts';
 import type { Preferences } from './rust/Preferences.ts';
 import type { RequestDetail } from './rust/RequestDetail.ts';
@@ -39,7 +40,10 @@ const press = { down: false, redraw: false };
 const ICON = '<svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>';
 const COPY = '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4V6a2 2 0 0 1 2-2h9v1"/></svg>';
 
+/** The task or project whose app it was. */
 function titleOf(agentId: string): string {
+    const project = projectOf(agentId);
+    if (project !== null) return agentState.projects.find((candidate) => candidate.id === project)?.name ?? '';
     return agentState.agents.find((agent) => agent.id === agentId)?.title ?? '';
 }
 
@@ -249,7 +253,7 @@ function introHtml(): string {
         ? ['See what your apps do', 'Each request’s queries, logs, dumps, jobs and HTTP calls.']
         : view.requests.length
           ? ['Pick a request', 'See its queries, logs, dumps, jobs and HTTP calls.']
-          : ['No requests yet', 'Open a page of a task’s app. Restart apps already running.'];
+          : ['No requests yet', 'Open an app Vixen runs. Restart ones already running.'];
     const button = view.on ? '' : '<button type="button" class="button button-primary" data-requests-on>Switch On</button>';
     return `
         <div class="webhook-addresses">
@@ -287,7 +291,7 @@ function renderDetail(): void {
     ].filter(Boolean);
     container.innerHTML = `
         <div class="detail-header" data-tauri-drag-region>
-            ${title ? `<div class="detail-actions"><button type="button" class="button" data-request-task="${escapeHtml(request.agent_id)}" title="${escapeHtml(title)}">Open Task</button></div>` : ''}
+            ${title && projectOf(request.agent_id) === null ? `<div class="detail-actions"><button type="button" class="button" data-request-task="${escapeHtml(request.agent_id)}" title="${escapeHtml(title)}">Open Task</button></div>` : ''}
             <h2 class="detail-subject webhook-title"><span class="webhook-method">${escapeHtml(Logic.methodLabel(request))}</span>${escapeHtml(request.url)}</h2>
             <div class="webhook-facts">${facts.join('')}</div>
         </div>
@@ -375,7 +379,7 @@ ContextMenu.register('[data-request-id]', (item) => {
     if (!request) return [];
     return [
         { label: 'Open', hidden: request.id === view.selectedId, run: () => select(request.id) },
-        { label: 'Open Task', hidden: !titleOf(request.agent_id), run: () => selectAgent(request.agent_id) },
+        { label: 'Open Task', hidden: !titleOf(request.agent_id) || projectOf(request.agent_id) !== null, run: () => selectAgent(request.agent_id) },
         ContextMenu.SEPARATOR,
         { label: request.kind === 'job' ? 'Copy Name' : 'Copy Path', run: () => copyText(request.url) },
         ContextMenu.SEPARATOR,

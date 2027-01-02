@@ -1,4 +1,4 @@
-//! HTTPS addresses for tasks' apps on this Mac, such as <https://fix-login.localhost:8443>, each
+//! HTTPS addresses for the apps of tasks and projects on this Mac, such as <https://fix-login.localhost:8443>, each
 //! next to the app's plain <http://127.0.0.1:8100>. Off until the user switches them on.
 //!
 //! What must always hold:
@@ -118,10 +118,12 @@ impl Address {
     }
 }
 
-/// A task's app, as the proxy finds it.
+/// The app of a task or project, as the proxy finds it.
 pub struct App {
-    /// The task's title, for the page shown while the app doesn't run.
+    /// The task's title or the project's name, for the page shown while the app doesn't run.
     pub title: String,
+    /// What to do on that page, in a sentence or two.
+    pub help: &'static str,
     /// Where it runs; None unless Vixen runs it now.
     pub running: Option<Running>,
 }
@@ -137,9 +139,9 @@ pub struct Running {
 
 /// What the addresses need from the rest of Vixen.
 pub trait Host: Send + Sync + 'static {
-    /// The app of the open task called `name`.
+    /// The app of the open task or the project called `name`.
     fn app(&self, name: &str) -> Option<App>;
-    /// Whether a task's app has `port`.
+    /// Whether a task's or project's app has `port`.
     fn is_an_apps(&self, port: u16) -> bool;
     /// Give tasks' apps HTTPS addresses, or their plain ones back. Returns once all have them.
     fn use_addresses(&self, address: Option<&Address>);
@@ -340,7 +342,7 @@ impl LocalHttps {
         let port = place.port;
         // Also while that app is stopped: it couldn't start any more.
         if self.host.is_an_apps(port) {
-            return Err(format!("A task’s app has port {port}, so apps keep their plain addresses. Choose another port."));
+            return Err(format!("One of your apps has port {port}, so apps keep their plain addresses. Choose another port."));
         }
         let (dir, system) = (self.dir.clone(), self.system.clone());
         let certificates = blocking(move || Certificates::new(Authority::open(&dir, system.as_ref())?)).await?;

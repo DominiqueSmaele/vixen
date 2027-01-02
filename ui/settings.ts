@@ -67,6 +67,7 @@ import { checkResult } from './updates-logic.ts';
 import { refreshUpdateStatus, restartToUpdate, updateState } from './updates.ts';
 import { claudeAccountsHtml, refreshSignIns } from './claude-accounts.ts';
 import { localHttpsSectionHtml, refreshLocalHttps } from './local-https.ts';
+import { projectAppsSectionHtml, refreshProjectApps } from './project-apps.ts';
 import { takeWebhooksKept, webhooksSectionHtml } from './webhooks.ts';
 
 type SettingsState = {
@@ -169,6 +170,7 @@ const settingsIcons = {
         look: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M12 7h6.9M12 12h8.5M12 17h6.9"/></svg>',
         general: '<svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>',
         agents: '<svg viewBox="0 0 24 24"><path d="M12 3v3"/><rect x="4" y="7" width="16" height="13" rx="4"/><circle cx="9.5" cy="13.5" r="1.2"/><circle cx="14.5" cy="13.5" r="1.2"/></svg>',
+        apps: '<svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="3"/><path d="M3.5 9.5h17M6.8 7.3h.01M9.3 7.3h.01"/></svg>',
         git: '<svg viewBox="0 0 24 24"><circle cx="7" cy="6" r="2.2"/><circle cx="7" cy="18" r="2.2"/><circle cx="17" cy="8" r="2.2"/><path d="M7 8.2v7.6M17 10.2c0 3.8-5 3-9.2 5.8"/></svg>',
         schedules: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>',
         providers:
@@ -652,7 +654,6 @@ function agentsSectionHtml(view: SettingsView): string {
                     { words: 'sleep caffeinate' },
                 ),
         ) +
-        localHttpsSectionHtml() +
         sectionHtml(
             'Limits',
             rowHtml('Agents at once', escapeHtml(Settings.maxAgentsHelp(preferences.max_agents)), dropdownHtml('max_agents', preferences.max_agents ?? '', Settings.maxAgents), {
@@ -1666,6 +1667,8 @@ function sectionContentHtml(view: SettingsView, section: string): string {
             return lookSectionHtml(view);
         case 'agents':
             return agentsSectionHtml(view);
+        case 'apps':
+            return projectAppsSectionHtml() + localHttpsSectionHtml();
         case 'git':
             return gitSectionHtml(view);
         case 'schedules':
@@ -1847,7 +1850,10 @@ function showSection(id: string, provider = ''): void {
     renderSettings();
     $('#view-settings .page-body')?.scrollTo({ top: 0 });
     if (settingsState.section === 'storage') refreshStorage();
-    if (settingsState.section === 'agents') void refreshLocalHttps().catch(() => {});
+    if (settingsState.section === 'apps') {
+        void refreshLocalHttps().catch(() => {});
+        void refreshProjectApps();
+    }
 }
 
 /** Tell the other views that the models they can offer, or the shortcuts, may have changed. */

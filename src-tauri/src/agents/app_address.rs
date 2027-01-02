@@ -1,10 +1,11 @@
-//! Where tasks' apps answer: on their own port, and at an HTTPS address of their own while those
+//! Where the apps of tasks and projects answer: on their own port, and at an HTTPS address of their own while those
 //! are switched on (`crate::local_https`). `AgentEnv::url` is the one in use, and everything that
 //! names it asks there. Moving a task from one to the other changes its `.env` and what's saved
 //! about it together; an app that runs meanwhile keeps the address it was started with.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::environment::AgentEnv;
 use super::stream::Entry;
@@ -13,11 +14,13 @@ use crate::local_https::{Address, App, Running, proxy::SECOND};
 
 /// The longest name, before a number that tells it from another task's. DNS allows 63.
 const LONGEST_NAME: usize = 40;
-/// How far a task's second port is from its first.
+/// Names Vite's dev server answers to besides its own, for tools that start it.
+const VITE_HOSTS: &str = "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS";
+/// How far an app's second port is from its first.
 pub(super) const SECOND_PORT: u16 = 1000;
 
-/// The name a task's address starts with: `slug` as a part of a host name, and not one of `taken`.
-fn free_name(slug: &str, taken: &HashSet<String>) -> String {
+/// The name an address starts with: `slug` as a part of a host name, and not one of `taken`.
+pub(super) fn free_name(slug: &str, taken: &HashSet<String>) -> String {
     let mut name = String::new();
     for c in slug.to_ascii_lowercase().chars() {
         if c.is_ascii_alphanumeric() {
@@ -77,13 +80,17 @@ pub(super) fn prompt(env: &AgentEnv, worktree: &Path) -> String {
 }
 
 impl AgentManager {
-    /// Give every task its HTTPS address, or its plain one back with None.
-    pub fn use_https(&self, address: Option<&Address>) {
+    /// Give every task and project its HTTPS address, or its plain one back with None.
+    pub fn use_https(self: &Arc<Self>, address: Option<&Address>) {
         *self.https.lock().unwrap() = address.cloned();
+        // Before the tasks: a project comes first when both want a name.
+        self.name_project_apps();
         let ids: Vec<String> = self.agents.lock().unwrap().values().filter(|saved| saved.agent.env.port.is_some()).map(|saved| saved.agent.id.clone()).collect();
         for id in ids {
             self.settle_address(&id);
         }
+        self.tell_project_apps();
+        self.run_wanted_project_apps();
     }
 
     /// Bring the task `id`'s `.env` and what's saved about it in line with whether HTTPS addresses
@@ -158,6 +165,8 @@ impl AgentManager {
     /// it was saved. None for one without an app. Chosen and held under one lock, so two tasks set
     /// up at once never get the same name.
     fn named(&self, id: &str, needs_name: bool) -> Option<(PathBuf, AgentEnv, AgentEnv)> {
+        // No project gets another name meanwhile: that needs the lock the caller holds too.
+        let projects: Vec<String> = self.projects.lock().unwrap().iter().filter_map(|project| project.app.name.clone()).collect();
         let mut agents = self.agents.lock().unwrap();
         let agent = &agents.get(id)?.agent;
         // One being set up is settled once its worktree is there.
@@ -165,7 +174,7 @@ impl AgentManager {
             return None;
         }
         if needs_name && agent.env.name.is_none() {
-            let taken: HashSet<String> = agents.values().filter_map(|saved| saved.agent.env.name.clone()).collect();
+            let taken: HashSet<String> = agents.values().filter_map(|saved| saved.agent.env.name.clone()).chain(projects).collect();
             let name = free_name(branches::slug(&agent.branch), &taken);
             agents.get_mut(id)?.agent.env.name = Some(name);
         }
@@ -173,20 +182,26 @@ impl AgentManager {
         Some((agent.worktree.clone(), agent.env.clone(), agent.env.clone()))
     }
 
-    /// The app of the open task whose address starts with `name`.
+    /// The app of the open task or the project whose address starts with `name`.
     pub fn app_named(&self, name: &str) -> Option<App> {
+        self.task_app_named(name).or_else(|| self.project_app_named(name))
+    }
+
+    fn task_app_named(&self, name: &str) -> Option<App> {
         let (id, title, port) = {
             let agents = self.agents.lock().unwrap();
             let agent = &agents.values().find(|saved| saved.agent.archived.is_none() && saved.agent.env.name.as_deref() == Some(name))?.agent;
             (agent.id.clone(), agent.title.clone(), agent.env.port?)
         };
         let running = self.dev.lock().unwrap().get(&id).map(|server| Running { port, second_port: port + SECOND_PORT, group: server.pid });
-        Some(App { title, running })
+        Some(App { title, running, help: "Open the task in Vixen, click App and choose Preview in Your Browser." })
     }
 
-    /// Whether a task's app has `port`, as its own or its second one.
+    /// Whether a task's or project's app has `port`, as its own or its second one.
     pub fn is_an_apps_port(&self, port: u16) -> bool {
-        self.agents.lock().unwrap().values().filter_map(|saved| saved.agent.env.port).any(|own| port == own || port == own + SECOND_PORT)
+        let mut ports: Vec<u16> = self.agents.lock().unwrap().values().filter_map(|saved| saved.agent.env.port).collect();
+        ports.extend(self.projects.lock().unwrap().iter().filter_map(|project| project.app.port));
+        ports.into_iter().any(|own| port == own || port == own.saturating_add(SECOND_PORT))
     }
 
     /// What programs of task `id` need to accept its HTTPS address, beside the variables they have
@@ -195,24 +210,34 @@ impl AgentManager {
         let Ok(agent) = self.agent(id) else { return Vec::new() };
         let owner = agent.parent_id.as_deref().filter(|_| agent.role == Role::Reviewer).and_then(|author| self.agent(author).ok()).unwrap_or(agent);
         let Some(address) = self.https.lock().unwrap().clone().filter(|_| owner.env.https_url.is_some()) else { return Vec::new() };
-        let set = |key: &str| known.iter().find(|(known, value)| known == key && !value.is_empty()).map(|(_, value)| value.as_str());
-        let (certificate, folder) = (address.certificate.display().to_string(), address.certificates.display().to_string());
-        let mut variables = vec![("VIXEN_CA_FILE".to_string(), certificate.clone())];
-        if let Some(name) = &owner.env.name {
-            variables.push(("VIXEN_VITE_URL".into(), address.url(&format!("{SECOND}.{name}"))));
-        }
-        if set("NODE_EXTRA_CA_CERTS").is_none() {
-            variables.push(("NODE_EXTRA_CA_CERTS".into(), certificate));
-        }
-        // OpenSSL looks in these folders beside its usual file: curl, Python and Ruby from Homebrew.
-        let folders = match set("SSL_CERT_DIR") {
-            Some(folders) if folders.split(':').any(|known| known == folder) => folders.to_string(),
-            Some(folders) => format!("{folders}:{folder}"),
-            None => folder,
-        };
-        variables.push(("SSL_CERT_DIR".into(), folders));
-        variables
+        address_variables(&address, owner.env.name.as_deref(), known)
     }
+}
+
+/// What programs need to work with the app called `name` at its HTTPS address, beside the
+/// variables in `known`, whose certificates are added to and never replaced.
+pub(super) fn address_variables(address: &Address, name: Option<&str>, known: &[(String, String)]) -> Vec<(String, String)> {
+    let set = |key: &str| known.iter().find(|(known, value)| known == key && !value.is_empty()).map(|(_, value)| value.as_str());
+    let (certificate, folder) = (address.certificate.display().to_string(), address.certificates.display().to_string());
+    let mut variables = vec![("VIXEN_CA_FILE".to_string(), certificate.clone())];
+    if let Some(name) = name {
+        variables.push(("VIXEN_VITE_URL".into(), address.url(&format!("{SECOND}.{name}"))));
+        // Vite refuses names it doesn't know. The dot takes in every name under it too.
+        if set(VITE_HOSTS).is_none() {
+            variables.push((VITE_HOSTS.into(), format!(".{name}{}", address.ending)));
+        }
+    }
+    if set("NODE_EXTRA_CA_CERTS").is_none() {
+        variables.push(("NODE_EXTRA_CA_CERTS".into(), certificate));
+    }
+    // OpenSSL looks in these folders beside its usual file: curl, Python and Ruby from Homebrew.
+    let folders = match set("SSL_CERT_DIR") {
+        Some(folders) if folders.split(':').any(|known| known == folder) => folders.to_string(),
+        Some(folders) => format!("{folders}:{folder}"),
+        None => folder,
+    };
+    variables.push(("SSL_CERT_DIR".into(), folders));
+    variables
 }
 
 #[cfg(test)]

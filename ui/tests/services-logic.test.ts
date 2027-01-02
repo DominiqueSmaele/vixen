@@ -46,3 +46,13 @@ test('the page counts how many of the installed services run, and Start all leav
     expect([running, failed, missing].filter(logic.canStart)).toEqual([failed]);
     expect([running, failed, missing].filter(logic.isOn)).toEqual([running]);
 });
+
+test('the arrow keys go round the tabs, and an unknown tab opens the first', () => {
+    expect([logic.nextTab('services', 'ArrowRight'), logic.nextTab('services', 'ArrowLeft'), logic.nextTab('languages', 'ArrowRight')]).toEqual([
+        'languages',
+        'languages',
+        'services',
+    ]);
+    expect(logic.nextTab('services', 'Enter')).toBeNull();
+    expect([logic.tabOrDefault('languages'), logic.tabOrDefault('gone'), logic.tabOrDefault(null)]).toEqual(['languages', 'services', 'services']);
+});

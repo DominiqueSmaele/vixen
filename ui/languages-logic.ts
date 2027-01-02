@@ -56,6 +56,14 @@ function versionsToShow(language: LanguageView, open: boolean): { shown: Version
     return { shown, hidden: language.versions.length - shown.length };
 }
 
+/** How a language stands, under its name. */
+function languageSummary(language: LanguageView): string {
+    const count = language.versions.length;
+    if (!count) return 'Not installed';
+    const updates = language.versions.filter((version) => version.update).length;
+    return `${count} ${count === 1 ? 'version' : 'versions'}${updates ? ` · ${updates} to update` : ''}`;
+}
+
 /** What an update button says. One that moves to another line says where to. */
 function updateLabel(version: VersionView): string {
     return version.moves_to ? `Update to ${version.moves_to}` : 'Update';
@@ -135,6 +143,7 @@ export {
     isBusy,
     isMissing,
     jobText,
+    languageSummary,
     PHP_LIMITS,
     phpPlaceholder,
     phpSettings,

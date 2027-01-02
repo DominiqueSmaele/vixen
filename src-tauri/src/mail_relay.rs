@@ -418,6 +418,7 @@ mod tests {
 
     /// A certificate for localhost and 127.0.0.1 that a test server made itself, as a local or
     /// company mail server does. Made with the `openssl` every Mac has, in `dir`.
+    #[expect(clippy::disallowed_methods, reason = "a test is over long before its keychain locks")]
     fn own_certificate(dir: &std::path::Path) -> (native_tls::Certificate, native_tls::Identity) {
         std::fs::create_dir_all(dir).unwrap();
         let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));

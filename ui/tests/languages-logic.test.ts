@@ -101,3 +101,9 @@ test('saving leaves Xdebug as PHP’s own files have it unless its switch was us
     expect(Logic.phpSettings({}, false, php('own')).xdebug).toBe(false);
     expect(Logic.phpSettings({}, true, php('added', false)).xdebug).toBe(true);
 });
+
+test('a language says how many versions it has, and how many have an update', () => {
+    const version = languageVersion();
+    const summary = (...versions: (typeof version)[]) => Logic.languageSummary(language('php', 'PHP', { versions }));
+    expect([summary(), summary(version), summary(version, { ...version, update: '8.3.2' })]).toEqual(['Not installed', '1 version', '2 versions · 1 to update']);
+});

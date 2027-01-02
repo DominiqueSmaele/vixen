@@ -70,6 +70,7 @@ impl AgentManager {
             path: self.data_dir.join(SCRATCH_FOLDER),
             base_branch: FIRST_BRANCH.into(),
             settings: ProjectSettings::default(),
+            app: super::project_app::AppSettings::default(),
             scratch: true,
             dismissed_instructions: Vec::new(),
         }

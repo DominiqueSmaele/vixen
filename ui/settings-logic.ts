@@ -450,6 +450,7 @@ const sections = [
     { id: 'general', label: 'General' },
     { id: 'look', label: 'Appearance' },
     { id: 'agents', label: 'Agents' },
+    { id: 'apps', label: 'Project apps' },
     { id: 'git', label: 'Git' },
     { id: 'schedules', label: 'Automations' },
     { id: 'providers', label: 'AI providers' },

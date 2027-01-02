@@ -1,2 +1,5 @@
 # Names that are fine in doc comments without backticks.
 doc-valid-idents = ["OpenRouter", "OpenAI", "GitHub", "MySQL", "PostgreSQL", "MariaDB", "MongoDB", "TablePlus", "macOS", "JavaScript", "TypeScript", "Laravel", "WebFetch", "WebSearch", "..", "SQLite", "DeepSeek", "OAuth"]
+disallowed-methods = [
+    { path = "native_tls::Identity::from_pkcs8", reason = "its keychain locks after five minutes, and macOS then asks the user for a password nobody knows; use from_pkcs12, as Authority::identity does" },
+]
