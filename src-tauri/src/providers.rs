@@ -79,8 +79,8 @@ pub struct Kind {
     pub chat_path: &'static str,
     /// The base URL has to be filled in.
     pub needs_base_url: bool,
-    /// Always there, always first, and can't be removed: a coding CLI that runs agents with
-    /// its own sign-in, such as Claude Code itself.
+    /// A coding CLI that runs agents with its own sign-in, such as Claude Code itself. There
+    /// from the start and always first; each but Claude Code can be removed and added again.
     pub builtin: bool,
     pub seeds: &'static [Seed],
 }
@@ -121,6 +121,38 @@ pub const GEMINI_CLI: &str = "gemini_cli";
 /// or another built-in CLI's. Their ids are their kinds' ids.
 pub fn is_builtin(id: &str) -> bool {
     is_claude_code(id) || kind(id).is_some_and(|kind| kind.builtin)
+}
+
+/// The built-in coding CLIs the user removed: those `providers` lacks. Never Claude Code, which
+/// agents fall back to.
+pub fn removed_clis(providers: &[Provider]) -> Vec<String> {
+    KINDS.iter().filter(|kind| kind.builtin && !is_claude_code(kind.id) && !providers.iter().any(|provider| provider.id == kind.id)).map(|kind| kind.id.to_string()).collect()
+}
+
+/// Add a provider of `kind`: a built-in CLI that was removed back in its own place, any other
+/// at the end under `new_id`.
+pub fn add(providers: &mut Vec<Provider>, kind: &Kind, new_id: String) -> Result<(), String> {
+    if !kind.builtin {
+        let provider = Provider::new(new_id, kind, providers);
+        providers.push(provider);
+        return Ok(());
+    }
+    if providers.iter().any(|provider| provider.id == kind.id) {
+        return Err(format!("{} is already there.", kind.name));
+    }
+    let before = KINDS.iter().take_while(|other| other.id != kind.id).filter(|other| providers.iter().any(|provider| other.builtin && provider.id == other.id)).count();
+    providers.insert(before, Provider::builtin(kind));
+    Ok(())
+}
+
+/// Remove the provider `id`. Claude Code stays: it's what agents fall back to.
+pub fn remove(providers: &mut Vec<Provider>, id: &str) -> Result<(), String> {
+    if is_claude_code(id) {
+        return Err("Claude Code can't be removed: agents fall back to it when another provider is gone.".into());
+    }
+    let at = providers.iter().position(|provider| provider.id == id).ok_or("That provider no longer exists.")?;
+    providers.remove(at);
+    Ok(())
 }
 
 macro_rules! seeds {
@@ -469,7 +501,6 @@ impl Provider {
     }
 
     /// The built-in Claude Code provider, as a fresh config gets it.
-    #[cfg(test)]
     pub fn claude_code() -> Self {
         Self::builtin(kind(CLAUDE_CODE).expect("Claude Code kind"))
     }
@@ -912,6 +943,25 @@ mod tests {
         claude.models.retain(|id| id != "claude-opus-5-6");
         assert!(!claude.add_missing_seeds());
         assert!(!claude.models.contains(&"claude-opus-5-6".to_string()), "nor does a version come back on the next start");
+    }
+
+    #[test]
+    fn a_removed_cli_can_be_added_back_in_its_own_place_but_claude_code_stays() {
+        let ids = |providers: &[Provider]| providers.iter().map(|provider| provider.id.clone()).collect::<Vec<_>>();
+        let mut all: Vec<Provider> = KINDS.iter().filter(|kind| kind.builtin).map(Provider::builtin).collect();
+        add(&mut all, kind("openrouter").unwrap(), "or".into()).unwrap();
+        assert!(removed_clis(&all).is_empty());
+
+        remove(&mut all, CODEX).unwrap();
+        remove(&mut all, GEMINI_CLI).unwrap();
+        assert_eq!((ids(&all), removed_clis(&all)), (vec![CLAUDE_CODE.to_string(), "or".into()], vec![CODEX.to_string(), GEMINI_CLI.into()]));
+        assert!(remove(&mut all, CODEX).is_err(), "it's gone already");
+        assert!(remove(&mut all, CLAUDE_CODE).is_err() && remove(&mut all, "").is_err());
+
+        add(&mut all, kind(GEMINI_CLI).unwrap(), "unused".into()).unwrap();
+        add(&mut all, kind(CODEX).unwrap(), "unused".into()).unwrap();
+        assert_eq!(ids(&all), [CLAUDE_CODE, CODEX, GEMINI_CLI, "or"]);
+        assert_eq!(add(&mut all, kind(CODEX).unwrap(), "unused".into()).unwrap_err(), "Codex is already there.");
     }
 
     #[test]

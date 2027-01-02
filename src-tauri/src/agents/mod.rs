@@ -1044,6 +1044,9 @@ pub struct AgentOptions {
     /// Every model switched on in Settings, of the providers that can run agents: what a lead
     /// may start a worker on.
     pub models: Vec<ModelChoice>,
+    /// Built-in coding CLIs the user removed in Settings. Nothing new starts on them, but tasks
+    /// that already run on one go on: their conversation can't move to another.
+    pub removed_clis: Vec<String>,
     /// Delete folders no task owns, when nothing in them would be lost.
     pub clear_leftover_folders: bool,
     /// Agents get the code map's tools, and Vixen keeps a map of each project's code.
@@ -1109,6 +1112,7 @@ impl Default for AgentOptions {
             subagents_pick_model: true,
             reviewer: None,
             models: Vec::new(),
+            removed_clis: Vec::new(),
             clear_leftover_folders: true,
             code_map: true,
             pull_base: false,
@@ -1179,6 +1183,15 @@ impl AgentOptions {
 
     /// Refuse a pick the composer couldn't have offered.
     pub fn check(&self, choice: &ModelChoice) -> Result<(), String> {
+        if self.removed_clis.contains(&choice.provider) {
+            return Err("That provider was removed. Add it again on the Settings page.".into());
+        }
+        self.check_inherited(choice)
+    }
+
+    /// `check` for what an agent takes over from its parent: a task on a CLI that was removed
+    /// since still gets its workers and reviews on it.
+    fn check_inherited(&self, choice: &ModelChoice) -> Result<(), String> {
         if crate::providers::is_builtin(&choice.provider) {
             // Empty is the CLI's own default.
             return if choice.model.is_empty() { Ok(()) } else { crate::providers::validate_model_id(&choice.model) };
@@ -1322,12 +1335,39 @@ impl AgentManager {
         let _ = self.tools.set(tools);
     }
 
+    /// Tasks without a pick of their own follow the default, which moves away from a CLI that's
+    /// removed. Those whose conversation is in one of `removed` get it as their own pick, as
+    /// their conversation can't move along. Called before the new options count, so the model
+    /// is still the one they ran on.
+    fn keep_on_removed_clis(&self, removed: &[String]) {
+        if removed.is_empty() {
+            return;
+        }
+        let mut kept = Vec::new();
+        {
+            let mut agents = self.agents.lock().unwrap();
+            for saved in agents.values_mut().filter(|saved| saved.agent.choice.is_none() && saved.agent.session_id.is_some()) {
+                let session = saved.agent.session_runtime;
+                let Some(provider) = removed.iter().find(|id| session.is_some() && Runtime::of_provider(id) == session) else { continue };
+                let options = self.options_for(&saved.agent.project_id);
+                let model = options.model.clone().filter(|_| Some(options.runtime(None)) == session).unwrap_or_default();
+                saved.agent.choice = Some(ModelChoice { provider: provider.clone(), model });
+                self.persist(saved);
+                kept.push(saved.agent.id.clone());
+            }
+        }
+        for id in kept {
+            self.emit_agent(&id);
+        }
+    }
+
     /// Used from the next time an agent's process starts; a running process keeps its settings.
     pub fn set_options(&self, options: AgentOptions) {
         let (turned_off, runtime_off) = (!options.code_map, !options.runtime_context);
         let continues = options.continue_after_limit;
         self.check_slots.set_limit(options.checks_at_once);
         let total = options.total;
+        self.keep_on_removed_clis(&options.removed_clis);
         let was = std::mem::replace(&mut *self.options.lock().unwrap(), options);
         if was.total != total {
             self.tell_spending();
@@ -1701,7 +1741,8 @@ impl AgentManager {
             return Err("Tell the agent what to do.".into());
         }
         if let Some(choice) = &choice {
-            self.options.lock().unwrap().check(choice)?;
+            let options = self.options.lock().unwrap();
+            if parent.is_some_and(|parent| parent.choice.as_ref() == Some(choice)) { options.check_inherited(choice)? } else { options.check(choice)? }
         }
         let project = self.project(project_id)?;
         if role == Role::Reviewer {

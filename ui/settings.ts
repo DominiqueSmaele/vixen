@@ -1429,11 +1429,14 @@ function providerBadgeHtml(kind: KindInfo): string {
     return `<span class="provider-badge" style="background:${providerColors[kind.id] ?? 'var(--accent)'}">${escapeHtml(text.slice(0, 2))}</span>`;
 }
 
-function addProviderMenuHtml(kinds: Kind[]): string {
-    const addable = kinds.filter((kind) => !kind.builtin);
+function addProviderMenuHtml(kinds: Kind[], providers: Provider[]): string {
+    const all = Settings.addableKinds(kinds, providers);
+    const clis = all.filter((kind) => kind.builtin);
+    const addable = all.filter((kind) => !kind.builtin);
     const own = (kind: Kind) => kind.needs_base_url || !Settings.needsKey(kind);
     const option = (kind: Kind): Option => ({ value: kind.id, label: kind.name });
     const groups = [
+        ...(clis.length ? [{ label: 'Coding CLIs', options: clis.map(option) }] : []),
         { label: 'Providers', options: addable.filter((kind) => !own(kind)).map(option) },
         { label: 'Local and custom', options: addable.filter(own).map(option) },
     ];
@@ -1456,7 +1459,7 @@ function providersSectionHtml(view: SettingsView): string {
             <div class="settings-section-head" data-label="Add provider" data-words="api key new custom local">
                 <h2 ${titleClass('AI providers')}>AI providers</h2>
                 <p class="settings-intro">Agents run on any provider you add. Keys stay in your macOS Keychain.</p>
-                ${addProviderMenuHtml(kinds)}
+                ${addProviderMenuHtml(kinds, view.providers)}
             </div>
             ${
                 cards
@@ -1484,7 +1487,9 @@ function providerCardHtml(provider: Provider, kind: KindInfo): string {
                 <span class="status-text ${status.tone}"><span class="dot"></span>${escapeHtml(status.label)}</span>
                 ${
                     kind.builtin
-                        ? '<span class="provider-tag">Always on</span>'
+                        ? Settings.isRemovable(provider)
+                            ? ''
+                            : '<span class="provider-tag">Always on</span>'
                         : `<button class="toggle ${provider.enabled ? 'on' : ''}" role="switch" aria-checked="${provider.enabled}" data-provider-enabled="${escapeHtml(provider.id)}" title="${provider.enabled ? 'Switch off' : 'Switch on'}"><span></span></button>`
                 }
                 <span class="provider-chevron">${settingsIcons.chevronRight}</span>
@@ -1535,11 +1540,11 @@ function providerBodyHtml(provider: Provider, kind: KindInfo): string {
                 </form>
             </div>
             ${
-                kind.builtin
-                    ? ''
-                    : `<div class="provider-footer">
+                Settings.isRemovable(provider)
+                    ? `<div class="provider-footer">
                            <button class="button button-ghost danger-text" data-remove-provider="${id}">${settingsIcons.trash} Remove provider</button>
                        </div>`
+                    : ''
             }
         </div>`;
 }
@@ -2008,9 +2013,11 @@ function takeProviders(result: ProvidersView): void {
 
 async function addProvider(kind: string): Promise<void> {
     settingsState.openMenu = null;
+    const before = new Set(loaded().providers.map((provider) => provider.id));
     const result = await call<ProvidersView>('add_provider', { kind });
     takeProviders(result);
-    const added = result.providers.at(-1);
+    // A coding CLI goes back in its own place, not at the end.
+    const added = result.providers.find((provider) => !before.has(provider.id));
     settingsState.openProvider = added?.id ?? null;
     settingsState.entering.provider = settingsState.openProvider;
     redrawSettings();
@@ -2019,7 +2026,7 @@ async function addProvider(kind: string): Promise<void> {
     (keyField ?? document.querySelector<HTMLInputElement>(`[data-provider-field="name"][data-id="${CSS.escape(added.id)}"]`))?.focus();
     // A local server needs no key: list its models straight away.
     const kindInfo = Settings.kindOf(added, loaded().provider_kinds);
-    if (!Settings.needsKey(kindInfo) && !kindInfo.needs_base_url) void refreshModels(added.id, { quiet: true });
+    if (!kindInfo.builtin && !Settings.needsKey(kindInfo) && !kindInfo.needs_base_url) void refreshModels(added.id, { quiet: true });
 }
 
 /**
@@ -2103,9 +2110,13 @@ function addCustomModel(id: string, modelId: string): boolean {
 async function removeProvider(id: string): Promise<void> {
     const provider = findProvider(id);
     if (!provider) return;
+    const kind = Settings.kindOf(provider, loaded().provider_kinds);
+    const body = kind.builtin
+        ? `New tasks can’t use it. Tasks already on it keep going, and ${escapeHtml(kind.name)} stays installed on your Mac. Add provider brings it back.`
+        : 'Its key is deleted from the Keychain. Agents already running on it fall back to your default model.';
     const result = await showDialog({
         title: `Remove ${provider.name}?`,
-        body: '<p class="dialog-text">Its key is deleted from the Keychain. Agents already running on it fall back to your default model.</p>',
+        body: `<p class="dialog-text">${body}</p>`,
         actions: [
             { label: 'Cancel', value: null },
             { label: 'Remove', value: 'remove', className: 'button-danger' },
@@ -2591,7 +2602,7 @@ ContextMenu.register('.provider-card[data-provider]', (card) => {
         { label: 'Copy Base URL', hidden: kind.builtin, run: () => copyText(provider.base_url || kind.default_base_url || '') },
         ContextMenu.SEPARATOR,
         { label: 'Remove API Key', hidden: !provider.key_hint, danger: true, run: () => removeProviderKey(provider.id) },
-        { label: 'Remove Provider…', hidden: kind.builtin, danger: true, run: () => removeProvider(provider.id) },
+        { label: 'Remove Provider…', hidden: !Settings.isRemovable(provider), danger: true, run: () => removeProvider(provider.id) },
     ];
 });
 
