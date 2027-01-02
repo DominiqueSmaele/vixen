@@ -7,7 +7,7 @@ Vixen is a macOS developer toolkit built with Tauri 2. It runs coding agents in 
 
 **Read [STYLE.md](STYLE.md) before changing code.** It holds the project's coding rules. Below are the ones broken most often.
 
-Step-by-step recipes for changes that touch several files live in `.claude/skills/`. Claude Code loads them by itself; other agents should read the one that fits before starting:
+Step-by-step recipes for changes that touch several files live in `.claude/skills/`. Claude Code loads them by itself, and agents with Vixen's skills_search and skills_read find them there; other agents should read the one that fits before starting:
 
 - [Adding or changing a Tauri command](.claude/skills/vixen-tauri-command/SKILL.md)
 - [Changing data Vixen saves](.claude/skills/vixen-saved-data/SKILL.md)
@@ -60,6 +60,7 @@ VIXEN_DATA_DIR=$(mktemp -d) VIXEN_HUB_PORT=26999 ./target/debug/vixen
 | `src-tauri/src/hub/` | MCP/HTTP server on 127.0.0.1 that gives agents Vixen's tools |
 | `src-tauri/src/local_https/` | HTTPS addresses for tasks' apps: the certificate authority, the proxy on this Mac, and switching them; `agents/app_address.rs` gives each task its name and keeps its `.env` in line. `names.rs` is the choice of `.test` names, the only part that uses `/etc/resolver/test` and port 443, and never while Herd or Valet is installed |
 | `src-tauri/src/code_map/` | The code map agents look things up in (`code_*` tools in `hub/code.rs`): tree-sitter grammars and queries per language, saved per project; `lookup.rs` answers by name, `links.rs` finds uses, tests and calls, `search.rs` answers questions (measure a change to it with `cargo test search_quality -- --ignored --nocapture`), `printed.rs` tells which lines a shell command prints |
+| `src-tauri/src/agents/skills.rs` | The skills agents on Vixen's tools and in Vixen's engine find and read themselves (`hub/skills.rs`), from the same folders as the ones the user runs by name (`agents/commands.rs`) |
 | `src-tauri/src/dictation.rs` | Dictating in the message box: when the microphone is on; `dictation/apple.rs` is macOS's speech recognition |
 | `src-tauri/src/schedules.rs`, `triggers.rs` | Tasks that start on their own: at a time, or when something happens (`agents/events.rs` looks on GitHub, Linear and Sentry, `agents/failed_webhooks.rs` at caught webhooks) |
 | `src-tauri/src/mail.rs`, `smtp.rs` | Mail catcher |

@@ -139,7 +139,7 @@ fn methods_sent_to(fixture: &Fixture, program: &str) -> Vec<String> {
     sent_to(fixture, program).iter().filter_map(|message| message["method"].as_str().map(str::to_string)).collect()
 }
 
-fn install_codex(fixture: &Fixture) {
+pub(super) fn install_codex(fixture: &Fixture) {
     install(fixture, "codex", FAKE_CODEX);
 }
 
@@ -643,11 +643,11 @@ while IFS= read -r line; do
 done
 "#;
 
-fn install_gemini(fixture: &Fixture) {
+pub(super) fn install_gemini(fixture: &Fixture) {
     install(fixture, "gemini", FAKE_GEMINI);
 }
 
-fn gemini(model: &str) -> ModelChoice {
+pub(super) fn gemini(model: &str) -> ModelChoice {
     ModelChoice { provider: crate::providers::GEMINI_CLI.into(), model: model.into() }
 }
 
