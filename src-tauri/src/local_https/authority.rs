@@ -83,20 +83,23 @@ impl System for ThisMac {
     }
 
     fn trust(&self, certificate: &Path, fingerprint: &str) -> Result<(), String> {
-        // The user's own settings, which need no root, and for websites only.
-        let trusted = security(&["add-trusted-cert", "-r", "trustRoot", "-p", "ssl"], Some(certificate));
+        // The user's own settings, which need no root, and for websites only. Without `-k` macOS
+        // saves the trust but not the certificate, and then can't find what an app's was signed by.
+        let trusted = default_keychain().and_then(|keychain| security(&["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k", &keychain], Some(certificate)));
         if trusted.is_err() {
             // It's put in the Keychain before macOS asks: refused, it goes again.
             let _ = security(&["delete-certificate", "-Z", fingerprint], None);
         }
-        trusted.map_err(|error| format!("macOS doesn't trust Vixen's certificate yet, so apps keep their plain addresses. {error}").trim_end().to_string())
+        trusted.map(drop).map_err(|error| format!("macOS doesn't trust Vixen's certificate yet, so apps keep their plain addresses. {error}").trim_end().to_string())
     }
 
     fn untrust(&self, certificate: &Path, fingerprint: &str) -> Result<(), String> {
         match security(&["remove-trusted-cert"], Some(certificate)) {
             // Taken away already, as in Keychain Access.
             Err(error) if error.contains("could not be found") => {}
-            removed => removed.map_err(|error| format!("macOS still trusts Vixen's certificate. Remove it again, and allow it when macOS asks. {error}").trim_end().to_string())?,
+            removed => removed
+                .map(drop)
+                .map_err(|error| format!("macOS still trusts Vixen's certificate. Remove it again, and allow it when macOS asks. {error}").trim_end().to_string())?,
         }
         let _ = security(&["delete-certificate", "-Z", fingerprint], None);
         Ok(())
@@ -133,10 +136,25 @@ impl System for ThisMac {
     }
 }
 
-/// Run macOS's `security`; the error is the last line it printed.
-fn security(args: &[&str], certificate: Option<&Path>) -> Result<(), String> {
-    let output = Command::new(SECURITY).args(args).args(certificate).stdin(Stdio::null()).stdout(Stdio::null()).output().map_err(|e| format!("Couldn't open the Keychain: {e}"))?;
-    if output.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&output.stderr).trim().lines().last().unwrap_or_default().to_string()) }
+/// The file of the user's default keychain, usually the login one.
+fn default_keychain() -> Result<String, String> {
+    keychain_in(&security(&["default-keychain", "-d", "user"], None)?).ok_or_else(|| "Your Mac has no default keychain.".into())
+}
+
+/// The path in what `security default-keychain` prints: indented and between quotes.
+pub(super) fn keychain_in(printed: &str) -> Option<String> {
+    let path = printed.trim().trim_matches('"');
+    (!path.is_empty()).then(|| path.to_string())
+}
+
+/// Run macOS's `security` and return what it printed; the error is the last line of its errors.
+fn security(args: &[&str], certificate: Option<&Path>) -> Result<String, String> {
+    let output = Command::new(SECURITY).args(args).args(certificate).stdin(Stdio::null()).output().map_err(|e| format!("Couldn't open the Keychain: {e}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().lines().last().unwrap_or_default().to_string())
+    }
 }
 
 /// The authority, ready to sign. Without `Debug`, so its key can't end up in a log.
@@ -240,9 +258,11 @@ impl Authority {
     /// Have macOS trust the authority, which asks the user.
     pub fn trust(&self, system: &dyn System) -> Result<(), String> {
         let mark = self.dir.join(TRUST_MARK);
+        // An earlier try may have left its trust behind, also when this one is refused.
+        let marked = mark.exists();
         std::fs::write(&mark, "").map_err(|e| format!("Vixen couldn't note that its certificate is trusted, so it didn't ask macOS: {e}"))?;
         let trusted = system.trust(&self.file(), &fingerprint(&self.certificate).unwrap_or_default());
-        if trusted.is_err() && !self.is_trusted(system) {
+        if trusted.is_err() && !marked && !self.is_trusted(system) {
             let _ = std::fs::remove_file(&mark);
         }
         trusted

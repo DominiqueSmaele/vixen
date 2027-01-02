@@ -250,7 +250,12 @@ impl LocalHttps {
         let system = self.system.clone();
         blocking(move || certificates.authority().trust(system.as_ref())).await?;
         self.look(&mut serving).await;
-        Ok(self.status())
+        let status = self.status();
+        // macOS said yes, yet doesn't accept what the certificate signs: not without a word.
+        if status.state == LocalHttpsState::NeedsTrust {
+            return Err("macOS saved your choice but still doesn't accept Vixen's certificate, so apps keep their plain addresses. Turn HTTPS addresses off and on again, then trust the new certificate.".into());
+        }
+        Ok(status)
     }
 
     /// Take the trust away again. While the addresses are on, a new certificate waits to be trusted.
