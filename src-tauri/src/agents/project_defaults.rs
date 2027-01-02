@@ -164,6 +164,13 @@ mod tests {
     }
 
     #[test]
+    fn a_project_on_a_cli_that_was_removed_follows_the_settings_page() {
+        let picks = ProjectDefaults { model: Some(ModelChoice { provider: "codex".into(), model: String::new() }), ..ProjectDefaults::default() };
+        let removed = || AgentOptions { removed_clis: vec!["codex".into()], ..settings() };
+        assert_eq!(picks.over(removed()), AgentOptions { project_model_gone: true, ..removed() });
+    }
+
+    #[test]
     fn values_the_project_settings_cant_offer_are_refused() {
         let refused = [
             ProjectDefaults { effort: Some("hyper".into()), ..ProjectDefaults::default() },

@@ -61,6 +61,10 @@ pub struct Config {
     /// AI providers added on the Settings page. Their keys are in the Keychain.
     #[serde(default)]
     pub providers: Vec<Provider>,
+    /// The built-in coding CLIs the user removed, so the next start doesn't bring them back.
+    /// None in older settings. Kept right by `set_providers`.
+    #[serde(default)]
+    removed_clis: Vec<String>,
     /// Prompts saved to start agents with.
     #[serde(default)]
     pub templates: Vec<Template>,
@@ -208,6 +212,7 @@ impl Config {
             service_versions: Vec::new(),
             preferences: Preferences::default(),
             providers: Vec::new(),
+            removed_clis: Vec::new(),
             templates: Vec::new(),
             schedules: Vec::new(),
             triggers: Vec::new(),
@@ -225,18 +230,33 @@ impl Config {
         config.unread_schedules = unread::<crate::schedules::Schedule>(&saved["schedules"]);
         config.unread_triggers = unread::<crate::triggers::Trigger>(&saved["triggers"]);
         config.providers.retain(|provider| providers::kind(&provider.kind).is_some());
-        // The coding CLIs (Claude Code, Codex, Gemini) are always there, and always first.
-        for (at, kind) in providers::KINDS.iter().filter(|kind| kind.builtin).enumerate() {
+        // The coding CLIs (Claude Code, Codex, Gemini) come first, without those the user
+        // removed. Claude Code is always there, whatever the file says.
+        let mut at = 0;
+        for kind in providers::KINDS.iter().filter(|kind| kind.builtin) {
             let found = config.providers.iter().position(|provider| provider.id == kind.id);
+            if found.is_none() && !providers::is_claude_code(kind.id) && config.removed_clis.iter().any(|id| id == kind.id) {
+                continue;
+            }
             let mut builtin = found.map(|index| config.providers.remove(index)).unwrap_or_else(|| Provider::builtin(kind));
             builtin.add_missing_seeds();
             config.providers.insert(at, builtin);
+            at += 1;
         }
+        config.removed_clis = providers::removed_clis(&config.providers);
         if config.preferences.provider.is_empty() {
             config.preferences.provider = providers::CLAUDE_CODE.into();
         }
         config.preferences.repair(&config.providers);
         config
+    }
+
+    /// Take changed providers, remembering which built-in CLIs are gone. A default or reviewer
+    /// that ran on one of them falls back.
+    pub fn set_providers(&mut self, providers: Vec<Provider>) {
+        self.preferences.repair(&providers);
+        self.removed_clis = providers::removed_clis(&providers);
+        self.providers = providers;
     }
 
     /// Save the settings, saying why when they couldn't be: for a change the user just made.
@@ -761,8 +781,11 @@ fn check_model(provider: &str, model: &str, providers: &[Provider]) -> Result<()
     if providers::is_builtin(provider) {
         // Empty runs the CLI's own default; anything else must be switched on.
         let id = if providers::is_claude_code(provider) { providers::CLAUDE_CODE } else { provider };
-        let builtin = providers.iter().find(|candidate| candidate.id == id);
-        let models = builtin.map(|builtin| builtin.models.clone()).or_else(|| providers::kind(id).map(|kind| Provider::builtin(kind).models)).unwrap_or_default();
+        let models = match providers.iter().find(|candidate| candidate.id == id) {
+            Some(builtin) => builtin.models.clone(),
+            None if id == providers::CLAUDE_CODE => Provider::claude_code().models,
+            None => return Err("That provider was removed. Add it again on the Settings page.".into()),
+        };
         if !model.is_empty() && !models.iter().any(|offered| offered == model) {
             return Err(format!("Unknown model: {model}"));
         }
@@ -1330,7 +1353,9 @@ mod tests {
         assert!(!preferences.repair(std::slice::from_ref(&openrouter)));
         assert!(on("or", "opus").validate(std::slice::from_ref(&openrouter)).is_err());
         assert!(on("gone", "x").validate(std::slice::from_ref(&openrouter)).is_err());
-        assert_eq!(on(providers::CODEX, "").validate(&[]), Ok(()), "Codex's own default");
+        let codex = Provider::builtin(providers::kind(providers::CODEX).unwrap());
+        assert_eq!(on(providers::CODEX, "").validate(&[codex]), Ok(()), "Codex's own default");
+        assert!(on(providers::CODEX, "").validate(&[]).is_err(), "Codex was removed");
 
         openrouter.enabled = false;
         assert!(preferences.repair(std::slice::from_ref(&openrouter)));
@@ -1353,6 +1378,39 @@ mod tests {
         std::fs::write(&path, r#"{"providers": [{"id": "x", "kind": "skynet", "name": "?"}]}"#).unwrap();
         let ids: Vec<String> = Config::load(&path).providers.into_iter().map(|provider| provider.id).collect();
         assert_eq!(ids, [providers::CLAUDE_CODE, providers::CODEX, providers::GEMINI_CLI]);
+    }
+
+    #[test]
+    fn a_removed_cli_stays_removed_after_a_restart_until_its_added_again() {
+        let path = temp_path("removed-cli");
+        let _ = std::fs::remove_file(&path);
+        let ids = |config: &Config| config.providers.iter().map(|provider| provider.id.clone()).collect::<Vec<_>>();
+        let mut config = Config::load(&path);
+        config.preferences.provider = providers::CODEX.into();
+        config.preferences.reviewer = Some(ModelChoice { provider: providers::CODEX.into(), model: String::new() });
+
+        let mut without = config.providers.clone();
+        providers::remove(&mut without, providers::CODEX).unwrap();
+        config.set_providers(without);
+        config.save();
+        let mut config = Config::load(&path);
+        assert_eq!(ids(&config), [providers::CLAUDE_CODE, providers::GEMINI_CLI]);
+        assert_eq!((config.preferences.provider.as_str(), &config.preferences.reviewer), (providers::CLAUDE_CODE, &None));
+
+        let mut with = config.providers.clone();
+        providers::add(&mut with, providers::kind(providers::CODEX).unwrap(), String::new()).unwrap();
+        config.set_providers(with);
+        config.save();
+        assert_eq!(ids(&Config::load(&path)), [providers::CLAUDE_CODE, providers::CODEX, providers::GEMINI_CLI]);
+    }
+
+    #[test]
+    fn claude_code_is_there_even_when_the_settings_file_says_it_was_removed() {
+        let path = temp_path("removed-claude");
+        std::fs::write(&path, r#"{"removed_clis": ["claude_code", "gemini_cli", "unknown"]}"#).unwrap();
+        let config = Config::load(&path);
+        let ids: Vec<&str> = config.providers.iter().map(|provider| provider.id.as_str()).collect();
+        assert_eq!(ids, [providers::CLAUDE_CODE, providers::CODEX]);
     }
 
     #[test]

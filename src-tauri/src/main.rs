@@ -2100,8 +2100,7 @@ fn change_providers<T>(app: &AppHandle, change: impl FnOnce(&mut Vec<Provider>) 
         let mut providers = config.providers.clone();
         change(&mut providers)?;
         config.change_and_save(|config| {
-            config.preferences.repair(&providers);
-            config.providers.clone_from(&providers);
+            config.set_providers(providers.clone());
             Ok(())
         })?;
         (providers, config.preferences.clone())
@@ -2122,14 +2121,7 @@ fn find_provider<'a>(providers: &'a mut [Provider], id: &str) -> Result<&'a mut 
 #[tauri::command]
 fn add_provider(app: AppHandle, kind: String) -> Result<ProvidersView, String> {
     let kind = providers::kind(&kind).ok_or_else(|| format!("Unknown provider: {kind}"))?;
-    if kind.builtin {
-        return Err(format!("{} is already there.", kind.name));
-    }
-    change_providers(&app, |providers| {
-        let provider = Provider::new(new_provider_id(), kind, providers);
-        providers.push(provider);
-        Ok(())
-    })
+    change_providers(&app, |providers| providers::add(providers, kind, new_provider_id()))
 }
 
 /// Name, base URL, switched on, and which models are on. The key and the model list have their own commands.
@@ -2145,17 +2137,7 @@ fn save_provider(app: AppHandle, provider: Provider) -> Result<ProvidersView, St
 
 #[tauri::command]
 fn remove_provider(app: AppHandle, id: String) -> Result<ProvidersView, String> {
-    if let Some(kind) = providers::kind(&id).filter(|kind| kind.builtin) {
-        return Err(format!("{} is built in, so it can't be removed.", kind.name));
-    }
-    let view = change_providers(&app, |providers| {
-        let before = providers.len();
-        providers.retain(|provider| provider.id != id);
-        if providers.len() == before {
-            return Err("That provider no longer exists.".to_string());
-        }
-        Ok(())
-    })?;
+    let view = change_providers(&app, |providers| providers::remove(providers, &id))?;
     secrets::delete(&id);
     app.state::<AppState>().keys.lock().unwrap().remove(&id);
     Ok(view)

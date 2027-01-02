@@ -35,6 +35,7 @@ pub fn agent_options(preferences: &Preferences, all: &[Provider], key_of: impl F
         .collect();
     AgentOptions {
         models,
+        removed_clis: providers::removed_clis(all),
         reviewer: preferences.reviewer.clone(),
         model: (!preferences.model.is_empty()).then(|| preferences.model.clone()),
         provider: (!providers::is_claude_code(&preferences.provider)).then(|| preferences.provider.clone()),

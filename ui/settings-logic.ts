@@ -567,6 +567,16 @@ function agentsCanUse(kind: Pick<KindInfo, 'api'>): boolean {
     return Boolean(kind.api);
 }
 
+/** Every provider can be removed but Claude Code, which agents fall back to. */
+function isRemovable(provider: Pick<Provider, 'id'>): boolean {
+    return provider.id !== CLAUDE_CODE;
+}
+
+/** The kinds Add provider offers: a built-in coding CLI only once it was removed. */
+function addableKinds(kinds: Kind[], providers: Provider[]): Kind[] {
+    return kinds.filter((kind) => !kind.builtin || !providers.some((provider) => provider.id === kind.id));
+}
+
 /** What the provider card's status says. */
 function providerStatus(provider: Provider, kind: KindInfo): { tone: 'off' | 'warning' | 'ok'; label: string } {
     if (!provider.enabled) return { tone: 'off', label: 'Off' };
@@ -876,6 +886,8 @@ export {
     usageMeters,
     usageRing,
     CLAUDE_CODE,
+    addableKinds,
+    isRemovable,
     permissionModes,
     claudeCodeTools,
     claudeCodeToolsHelp,

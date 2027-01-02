@@ -1761,6 +1761,16 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
             state.providers = [...state.providers, provider({ id: `from-shell-${kind}`, kind, name, key_hint: 'w0rd' })];
             return { providers: state.providers, preferences: state.preferences };
         }
+        case 'add_provider': {
+            // A coding CLI goes back after Claude Code, any other provider at the end.
+            const added = (scenario.kinds ?? []).find((candidate) => candidate.id === args.kind);
+            const fresh = provider({ id: added?.builtin ? added.id : `added-${String(args.kind)}`, kind: String(args.kind), name: added?.name ?? String(args.kind), key_hint: '' });
+            state.providers = added?.builtin ? [...state.providers.slice(0, 1), fresh, ...state.providers.slice(1)] : [...state.providers, fresh];
+            return { providers: state.providers, preferences: state.preferences };
+        }
+        case 'remove_provider':
+            state.providers = state.providers.filter((known) => known.id !== args.id);
+            return { providers: state.providers, preferences: state.preferences };
         case 'update_status':
             return { supported: true, current: '0.0.0-test', ready: null, downloading: state.updateDownloading, ...scenario.update } satisfies UpdateStatus;
         case 'set_coding_agents_mcp': {

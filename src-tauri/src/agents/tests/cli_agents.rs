@@ -433,6 +433,39 @@ async fn a_conversation_in_codex_cant_move_to_claude_code() {
 }
 
 #[tokio::test]
+async fn once_codex_is_removed_its_tasks_go_on_but_no_new_one_starts_on_it() {
+    let fixture = Fixture::new("codex-removed");
+    install_codex(&fixture);
+    let id = fixture.manager.create_with(&fixture.project.id, "Look around", Some(codex("")), None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    fixture.manager.set_options(AgentOptions { removed_clis: vec![crate::providers::CODEX.into()], ..AgentOptions::default() });
+
+    let refused = fixture.manager.create_with(&fixture.project.id, "Another", Some(codex("")), None).unwrap_err();
+    assert_eq!(refused, "That provider was removed. Add it again on the Settings page.");
+
+    fixture.manager.send(&id, "And now the tests").unwrap();
+    fixture.wait_until(|| turns_sent_to_codex(&fixture).len() == 2).await;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+    let worker = fixture.manager.spawn(&id, "Help out", false, None).expect("its worker runs on Codex too");
+    assert_eq!(worker.agent.choice, Some(codex("")));
+}
+
+#[tokio::test]
+async fn a_task_on_codex_as_the_default_keeps_its_conversation_when_codex_is_removed() {
+    let fixture = Fixture::new("codex-default-removed");
+    install_codex(&fixture);
+    fixture.manager.set_options(AgentOptions { provider: Some(crate::providers::CODEX.into()), model: Some("gpt-6-luna".into()), ..AgentOptions::default() });
+    let id = fixture.manager.create_with(&fixture.project.id, "Look around", None, None).unwrap().agent.id;
+    fixture.wait_for(&id, AgentStatus::Idle).await;
+
+    // The default fell back to Claude Code, as `Preferences::repair` has it.
+    fixture.manager.set_options(AgentOptions { removed_clis: vec![crate::providers::CODEX.into()], ..AgentOptions::default() });
+    assert_eq!(fixture.agent(&id).agent.choice, Some(codex("gpt-6-luna")));
+    fixture.manager.send(&id, "And now the tests").unwrap();
+    fixture.wait_until(|| turns_sent_to_codex(&fixture).len() == 2).await;
+}
+
+#[tokio::test]
 async fn a_codex_task_starts_in_its_worktree_even_when_worktrees_wait_until_needed() {
     let fixture = Fixture::new("codex-worktree");
     install_codex(&fixture);

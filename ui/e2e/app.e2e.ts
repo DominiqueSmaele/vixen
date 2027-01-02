@@ -834,6 +834,43 @@ test('Codex isn’t offered when it isn’t installed, and Settings says how to 
     expect(await page.eval<string>(`document.querySelector('[data-cli-path="codex"]').closest('.settings-row').innerText`)).toContain(install);
 });
 
+test('Codex can be removed in Settings and added back in its place, Claude Code can’t', async () => {
+    const page = await open({
+        kinds: [
+            kind({ id: 'claude_code', name: 'Claude Code', auth: 'none', api: 'claude_code', builtin: true }),
+            kind({ id: 'codex', name: 'Codex', auth: 'none', api: 'codex', builtin: true }),
+            kind({ id: 'openrouter', name: 'OpenRouter', auth: 'bearer', api: 'open_ai' }),
+        ],
+        providers: [
+            provider({ id: 'claude_code', kind: 'claude_code', name: 'Claude Code', key_hint: '', models: ['opus'], available: [model('opus', 'Opus')] }),
+            provider({ id: 'codex', kind: 'codex', name: 'Codex', key_hint: '', models: ['gpt-6.3-astra'], available: [model('gpt-6.3-astra', 'GPT-6.3-Astra')] }),
+            provider({ id: 'or', kind: 'openrouter', name: 'OpenRouter' }),
+        ],
+    });
+    const cards = () => page.eval<string[]>(`[...document.querySelectorAll('.provider-card')].map((card) => card.dataset.provider)`);
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="providers"]');
+    await page.click('[data-provider-open="claude_code"]');
+    await page.waitFor(`document.querySelector('[data-provider="claude_code"] .provider-body')`, 'Claude Code’s card open');
+    expect(await page.eval<boolean>(`Boolean(document.querySelector('[data-remove-provider="claude_code"]'))`)).toBe(false);
+
+    await page.click('[data-dropdown-add-provider]');
+    expect(await page.eval<boolean>(`Boolean(document.querySelector('[data-add-provider="codex"]'))`), 'Codex is there already').toBe(false);
+    await page.click('[data-dropdown-add-provider]');
+
+    await page.click('[data-provider-open="codex"]');
+    await page.click('[data-remove-provider="codex"]');
+    await page.click('.button-danger');
+    await page.waitFor(`!document.querySelector('.provider-card[data-provider="codex"]')`, 'Codex gone');
+    expect(await page.calls('remove_provider')).toEqual([{ id: 'codex' }]);
+
+    await page.click('[data-dropdown-add-provider]');
+    await page.click('[data-add-provider="codex"]');
+    await page.waitFor(`document.querySelector('.provider-card.open[data-provider="codex"]')`, 'Codex back, opened');
+    expect(await cards()).toEqual(['claude_code', 'codex', 'or']);
+    expect(await page.calls('refresh_provider_models'), 'a CLI’s models aren’t fetched').toEqual([]);
+});
+
 test('the model and project menus stay inside a short window', async () => {
     const claude = provider({
         id: 'claude_code',
