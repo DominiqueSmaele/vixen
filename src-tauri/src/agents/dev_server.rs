@@ -1,14 +1,16 @@
 //! Agents' apps: starting, stopping and previewing each in its own worktree, on its own port, and
-//! the environment they and the project's scripts run with.
+//! the environment they and the project's scripts run with. The apps in projects' own checkouts
+//! (`project_app`) run and stop here too.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::stream::Entry;
-use super::{ARCHIVED, AgentManager, DEV_LOG_LINES, DEV_START_TIMEOUT, DevServer, DevServerLog, DevServerView, Role, app_address, branches, environment, new_token};
+use super::{ARCHIVED, AgentManager, DEV_LOG_LINES, DEV_START_TIMEOUT, DevServer, DevServerLog, DevServerView, Role, app_address, branches, environment, new_token, project_app};
 use serde_json::json;
 use tokio::process::Command;
 
@@ -24,15 +26,21 @@ impl AgentManager {
     pub fn dev_server(&self, id: &str) -> Result<DevServerView, String> {
         let (worktree, env, project_id) = self.with_agent(id, |saved| (saved.agent.worktree.clone(), saved.agent.env.clone(), saved.agent.project_id.clone()))?;
         let own = self.project(&project_id).map(|project| project.settings.dev_command).unwrap_or_default();
-        let dev = self.dev.lock().unwrap();
-        let server = dev.get(id);
+        // On its own line: inside the view, the lock would still be held when the logs take it.
+        let told = self.dev.lock().unwrap().get(id).map(|server| server.url.clone());
         Ok(DevServerView {
-            running: server.is_some(),
+            running: told.is_some(),
+            needs_restart: told.is_some() && told != env.url(),
             url: env.url(),
-            needs_restart: server.is_some_and(|server| Some(&server.url) != env.url().as_ref()),
             command: environment::dev_command(&own, &worktree),
-            logs: server.map_or_else(|| self.dev_logs.lock().unwrap().get(id).cloned().unwrap_or_default(), |server| server.logs.clone()).into(),
+            logs: self.app_logs(id),
         })
+    }
+
+    /// What the app under `key` printed: in its run now, or else in its last one.
+    pub(super) fn app_logs(&self, key: &str) -> Vec<String> {
+        let dev = self.dev.lock().unwrap();
+        dev.get(key).map_or_else(|| self.dev_logs.lock().unwrap().get(key).cloned().unwrap_or_default(), |server| server.logs.clone()).into()
     }
 
     /// Start the agent's app and wait until it answers. Returns its address.
@@ -131,34 +139,56 @@ impl AgentManager {
         if let Some((_, told)) = variables.iter().find(|(key, _)| key == "VIXEN_URL") {
             url.clone_from(told);
         }
-        // Without its reporter the app still starts; its output says why requests aren't recorded.
         let mut logs = VecDeque::from([format!("$ {command}")]);
-        match self.runtime_env(id, &variables) {
+        self.add_reporter(id, &mut variables, &mut logs);
+        self.run_app(id, &command, &worktree, &url, variables, logs)?;
+        Ok(url)
+    }
+
+    /// Have the app under `key` report its requests, while runtime context is on. Without its
+    /// reporter the app still starts; its output says why requests aren't recorded.
+    pub(super) fn add_reporter(&self, key: &str, variables: &mut Vec<(String, String)>, logs: &mut VecDeque<String>) {
+        match self.runtime_env(key, variables) {
             Ok(added) => {
-                for (key, value) in added {
-                    variables.retain(|(k, _)| *k != key);
-                    variables.push((key, value));
+                for (name, value) in added {
+                    variables.retain(|(known, _)| *known != name);
+                    variables.push((name, value));
                 }
             }
             Err(error) => logs.push_back(format!("[Vixen] Runtime context won't record this app's requests: {error}")),
         }
+    }
 
+    /// Run `command` in `folder` as the app under `id`: a task's id, or a project's key. `url` is
+    /// the address it's told. Returns the token of this run, or None when it runs already.
+    pub(super) fn run_app(
+        self: &Arc<Self>,
+        id: &str,
+        command: &str,
+        folder: &Path,
+        url: &str,
+        variables: Vec<(String, String)>,
+        mut logs: VecDeque<String>,
+    ) -> Result<Option<u64>, String> {
         if url.starts_with("https://") {
             logs.push_back("[Vixen] If its links come out as http, set the app to trust the proxy at 127.0.0.1.".into());
         }
-
         // Looked at again and filled in under one lock, so two starts at once (opening the task
         // while its worktree gets ready, say) never run the app twice on its one port.
         let mut dev = self.dev.lock().unwrap();
         if dev.contains_key(id) {
-            return Ok(url);
+            return Ok(None);
+        }
+        // Under the lock too: quitting ends the apps it finds after it says so, and this isn't one.
+        if self.quitting.load(Ordering::SeqCst) {
+            return Err("Vixen is quitting.".into());
         }
         // Started again before the last one is done stopping, it can't wait: that one has its port.
         let ending = self.dev_ending.lock().unwrap().get(id).cloned().unwrap_or_default();
         crate::process::end_groups(&ending, Duration::ZERO);
         let mut child = Command::new("/bin/bash")
-            .args(["-c", &command])
-            .current_dir(&worktree)
+            .args(["-c", command])
+            .current_dir(folder)
             .env_clear()
             .envs(variables)
             .stdin(Stdio::null())
@@ -170,7 +200,7 @@ impl AgentManager {
             .map_err(|e| format!("Couldn't start the app: {e}"))?;
         let pid = child.id().unwrap_or_default();
         let token = new_token();
-        dev.insert(id.to_string(), DevServer { pid, token, url: url.clone(), logs });
+        dev.insert(id.to_string(), DevServer { pid, token, url: url.to_string(), logs });
         drop(dev);
         let mut reading = Vec::new();
         for stream in [
@@ -208,15 +238,30 @@ impl AgentManager {
                 let ended = if dev.get(&agent).is_some_and(|server| server.token == token) { dev.remove(&agent) } else { None };
                 if let Some(server) = &ended {
                     manager.dev_logs.lock().unwrap().insert(agent.clone(), server.logs.clone());
+                    if let Some(project) = project_app::project_of(&agent) {
+                        manager.project_app_ended(project);
+                    }
                 }
                 ended
             };
             if ended.is_some() {
-                manager.emit_agent(&agent);
+                manager.tell_app(&agent);
+                if let Some(project) = project_app::project_of(&agent) {
+                    manager.start_again(project).await;
+                }
             }
         });
-        self.emit_agent(id);
-        Ok(url)
+        self.tell_app(id);
+        Ok(Some(token))
+    }
+
+    /// The app under `key` started or ended: the screen shows it.
+    fn tell_app(&self, key: &str) {
+        if project_app::project_of(key).is_some() {
+            self.tell_project_apps();
+        } else {
+            self.emit_agent(key);
+        }
     }
 
     /// Stop the agent's app and everything it started. Returns at once: `dev_server_gone` waits.
@@ -230,7 +275,7 @@ impl AgentManager {
             server.pid
         };
         let (ending, id) = (self.dev_ending.clone(), id.to_string());
-        self.emit_agent(&id);
+        self.tell_app(&id);
         std::thread::spawn(move || {
             crate::process::end_groups(&[pid], STOP_GRACE);
             let mut ending = ending.lock().unwrap();

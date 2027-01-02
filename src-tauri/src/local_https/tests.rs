@@ -151,7 +151,7 @@ impl PretendVixen {
 impl Host for PretendVixen {
     fn app(&self, name: &str) -> Option<App> {
         let app = *self.apps.lock().unwrap().get(name)?;
-        Some(App { title: format!("The <{name}> task"), running: app.map(|(port, group)| Running { port, second_port: port, group }) })
+        Some(App { title: format!("The <{name}> task"), help: "Preview in Your Browser.", running: app.map(|(port, group)| Running { port, second_port: port, group }) })
     }
 
     fn is_an_apps(&self, port: u16) -> bool {
@@ -604,7 +604,7 @@ async fn a_taken_port_an_older_macos_or_a_lost_key_leaves_apps_their_plain_addre
 
     vixen.runs("cart", 8105);
     let status = https.switch(chosen(true, 8105), false).await.unwrap();
-    assert!(status.problem.unwrap().contains("task’s app has port 8105"));
+    assert!(status.problem.unwrap().contains("your apps has port 8105"));
     assert_eq!(*vixen.given.lock().unwrap(), None);
 
     mac.older.store(true, Ordering::SeqCst);

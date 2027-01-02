@@ -241,14 +241,23 @@
                             <h1>Services</h1>
                             <p class="page-subtitle" id="services-subtitle"></p>
                         </div>
-                        <div class="toolbar">
-                            <button type="button" class="button" id="start-all">Start all</button>
-                            <button type="button" class="button" id="stop-all">Stop all</button>
+                        <div class="toolbar" data-services-for="services">
+                            <button type="button" class="button" id="start-all" title="Start every service">Start all</button>
+                            <button type="button" class="button" id="stop-all" title="Stop every service">Stop all</button>
+                        </div>
+                        <div class="toolbar" data-services-for="languages" hidden>
+                            <button type="button" class="button" id="languages-check">Check for Updates</button>
                         </div>
                     </header>
+                    <div class="services-tabs">
+                        <div class="segmented" role="tablist" aria-label="Services">
+                            <button type="button" role="tab" id="services-tab-services" aria-controls="service-groups" data-services-tab="services">Services</button>
+                            <button type="button" role="tab" id="services-tab-languages" aria-controls="languages" data-services-tab="languages">Languages</button>
+                        </div>
+                    </div>
                     <div class="page-body">
-                        <div class="service-groups" id="service-groups"></div>
-                        <div class="service-groups" id="languages"></div>
+                        <div class="service-groups" id="service-groups" role="tabpanel" aria-labelledby="services-tab-services" data-services-for="services"></div>
+                        <div class="service-groups" id="languages" role="tabpanel" aria-labelledby="services-tab-languages" data-services-for="languages"></div>
                     </div>
                 </section>
 

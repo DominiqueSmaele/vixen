@@ -253,6 +253,21 @@ fn first<'v>(vars: &'v [(String, String)], keys: &[&'static str]) -> Option<(&'s
     keys.iter().find_map(|key| vars.iter().find(|(k, _)| k == key).map(|(_, value)| (*key, value.as_str())))
 }
 
+/// Where the app is reached and the port its server listens on, for the keys the app already uses.
+fn address_of(vars: &[(String, String)], url: &str, port: u16) -> Vec<(String, String)> {
+    let urls = URL_KEYS.iter().filter(|key| {
+        let Some((_, value)) = vars.iter().find(|(known, _)| known == *key) else { return false };
+        **key == "APP_URL" || parse_url(value).map_or(value.is_empty(), |(_, url)| is_local(url.host_str().unwrap_or_default()))
+    });
+    let ports = PORT_KEYS.iter().filter(|key| vars.iter().any(|(known, _)| known == *key));
+    urls.map(|key| ((*key).to_string(), url.to_string())).chain(ports.map(|key| ((*key).to_string(), port.to_string()))).collect()
+}
+
+/// The address and port settings of a `.env` for an app that's reached at `url` and listens on `port` instead.
+pub fn address_changes(env: &str, url: &str, port: u16) -> Vec<(String, String)> {
+    address_of(&filled_in(parse(env)), url, port)
+}
+
 /// Work out what to change. Only keys the app already uses are changed, plus a few that
 /// Laravel reads to keep agents apart (its session cookie, `artisan serve`'s port).
 pub fn plan(inputs: &Inputs) -> Plan {
@@ -270,18 +285,8 @@ pub fn plan(inputs: &Inputs) -> Plan {
         }
     };
 
-    // Where the app is reached, and the port its server listens on.
-    for key in URL_KEYS {
-        let Some(value) = get(key) else { continue };
-        let local = parse_url(value).map(|(_, url)| is_local(url.host_str().unwrap_or_default())).unwrap_or(value.is_empty());
-        if *key == "APP_URL" || local {
-            set(&mut plan, key, address.clone());
-        }
-    }
-    for key in PORT_KEYS {
-        if has(key) {
-            set(&mut plan, key, inputs.port.to_string());
-        }
+    for (key, value) in address_of(&vars, &address, inputs.port) {
+        set(&mut plan, &key, value);
     }
     if laravel {
         set(&mut plan, "APP_URL", address.clone());
@@ -559,6 +564,19 @@ pub fn dev_command(own: &str, worktree: &Path) -> Option<String> {
     if has("main.go") || has("go.mod") && has("cmd") {
         return Some("PORT=$PORT go run .".into());
     }
+    if has("config.ru") {
+        return Some("bundle exec rackup --host 127.0.0.1 --port $PORT".into());
+    }
+    // Plain sites. PHP's own server answers one request at a time unless it's told otherwise.
+    if has("public/index.php") {
+        return Some("PHP_CLI_SERVER_WORKERS=4 php -S 127.0.0.1:$PORT -t public".into());
+    }
+    if has("index.php") {
+        return Some("PHP_CLI_SERVER_WORKERS=4 php -S 127.0.0.1:$PORT".into());
+    }
+    if has("index.html") {
+        return Some("python3 -m http.server $PORT --bind 127.0.0.1".into());
+    }
     None
 }
 
@@ -739,6 +757,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(dev_command("", &dir), None);
+        std::fs::write(dir.join("index.html"), "").unwrap();
+        assert!(dev_command("", &dir).unwrap().contains("http.server $PORT"), "a static site");
+        std::fs::write(dir.join("index.php"), "").unwrap();
+        assert!(dev_command("", &dir).unwrap().ends_with("php -S 127.0.0.1:$PORT"));
+        std::fs::create_dir_all(dir.join("public")).unwrap();
+        std::fs::write(dir.join("public/index.php"), "").unwrap();
+        assert!(dev_command("", &dir).unwrap().ends_with("-t public"));
+        std::fs::write(dir.join("config.ru"), "").unwrap();
+        assert!(dev_command("", &dir).unwrap().contains("rackup"));
         std::fs::write(dir.join("package.json"), r#"{"scripts":{"dev":"vite"}}"#).unwrap();
         assert!(dev_command("", &dir).unwrap().contains("npm run dev"));
         std::fs::write(dir.join("manage.py"), "").unwrap();
@@ -795,6 +822,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!((saved.name.as_deref(), saved.url().as_deref()), (None, Some("http://127.0.0.1:8101")));
+    }
+
+    #[test]
+    fn an_app_on_another_port_gets_its_address_and_keeps_the_rest() {
+        let env = "APP_URL=http://localhost:3000\nNEXTAUTH_URL=https://shop.example.com\nVITE_APP_URL=${APP_URL}\nPORT=3000\nDB_DATABASE=shop\n";
+        let mut changed = address_changes(env, "https://shop.test", 6100);
+        changed.sort();
+        let here = "https://shop.test".to_string();
+        assert_eq!(changed, [("APP_URL".into(), here.clone()), ("PORT".into(), "6100".into()), ("VITE_APP_URL".into(), here)]);
+        assert!(address_changes("", "https://shop.test", 6100).is_empty());
     }
 
     #[test]

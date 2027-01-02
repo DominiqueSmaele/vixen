@@ -1743,12 +1743,20 @@ h1 {
     padding: 18px 28px 28px;
 }
 
+.services-tabs {
+    padding: 14px 28px 0;
+}
+
+/* Not a size container: WebKit lays one out empty each time it's drawn again, which scrolls the page to its top. */
 .service-groups {
     display: flex;
     flex-direction: column;
-    gap: 24px;
-    max-width: 960px;
-    container: services / inline-size;
+    gap: 20px;
+}
+
+.service-groups[hidden],
+.toolbar[hidden] {
+    display: none;
 }
 
 .service-group > header {
@@ -1770,38 +1778,46 @@ h1 {
     color: var(--faint);
 }
 
-.service-list {
+.service-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr));
+    gap: 14px;
+}
+
+.service-card {
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
     border: 1px solid var(--border);
-    border-radius: var(--radius);
+    border-radius: 14px;
     background: var(--surface-2);
 }
 
-.service-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 10px 12px;
-    padding: 12px 14px;
+.service-card.running {
+    border-color: color-mix(in srgb, var(--green) 35%, var(--border));
 }
 
-.service-row + .service-row {
-    border-top: 1px solid var(--border);
+.service-main {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 14px 16px;
 }
 
 .service-icon {
     display: flex;
     align-items: center;
     justify-content: center;
-    width: 36px;
-    height: 36px;
+    width: 40px;
+    height: 40px;
     flex-shrink: 0;
-    border-radius: 10px;
+    border-radius: 11px;
     color: #fff;
 }
 
 .service-icon svg {
-    width: 18px;
-    height: 18px;
+    width: 20px;
+    height: 20px;
     stroke-width: 2;
 }
 
@@ -1812,9 +1828,9 @@ h1 {
 
 .service-name {
     display: flex;
-    align-items: center;
+    align-items: baseline;
     gap: 7px;
-    font-size: calc(13.5px * var(--text-scale));
+    font-size: calc(14px * var(--text-scale));
     font-weight: 600;
 }
 
@@ -1825,41 +1841,26 @@ h1 {
     font-weight: 500;
 }
 
-/* How it stands, its port and what it is, on one line: what it is gives way first. */
-.service-detail {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-    min-height: 20px;
+.service-description {
+    overflow: hidden;
     color: var(--muted);
     font-size: calc(12px * var(--text-scale));
+    text-overflow: ellipsis;
     white-space: nowrap;
 }
 
-.service-detail .status-text {
-    font-size: inherit;
-}
-
-.service-description {
-    min-width: 0;
-    overflow: hidden;
-    color: var(--muted);
-    text-overflow: ellipsis;
-}
-
-.service-actions {
+.service-meta {
     display: flex;
-    flex-shrink: 0;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 4px;
+    gap: 4px 16px;
+    padding: 0 16px 12px;
+    color: var(--muted);
+    font-size: calc(12px * var(--text-scale));
 }
 
-.service-actions .button + .icon-button {
-    margin-left: 4px;
-}
-
-.service-actions .switch {
-    margin-left: 8px;
+.service-meta .status-text {
+    font-size: inherit;
 }
 
 .port-button {
@@ -1881,10 +1882,25 @@ h1 {
     background: var(--surface-3);
 }
 
-/* Under the whole row, from where its name starts. */
+/* At the bottom, so the buttons of cards next to each other line up. */
+.service-footer {
+    display: flex;
+    min-height: 45px;
+    align-items: center;
+    gap: 6px;
+    margin-top: auto;
+    padding: 8px 10px 8px 16px;
+    border-top: 1px solid var(--border);
+}
+
+.service-more {
+    display: flex;
+    gap: 2px;
+    margin-left: auto;
+}
+
 .service-error {
-    flex-basis: 100%;
-    margin-left: 48px;
+    margin: 0 16px 12px;
     padding: 8px 12px;
     border-radius: var(--radius-sm);
     background: var(--red-soft);
@@ -1894,27 +1910,10 @@ h1 {
     user-select: text;
 }
 
-/* A narrow window has no room for what an installed service is. */
-@container services (max-width: 620px) {
-    .port-button ~ .service-description {
-        display: none;
-    }
-}
+/* ---- Languages ---- */
 
-/* ---- Languages, under the services ---- */
-
-.service-groups:not(:empty) + .service-groups:not(:empty) {
-    margin-top: 24px;
-}
-
-.service-group > header .link-button {
-    margin-left: auto;
-}
-
-/* Under the language's name, as far in. */
 .language-versions {
-    flex-basis: 100%;
-    margin-left: 48px;
+    padding: 0 10px 6px 16px;
 }
 
 .language-version {
@@ -1922,40 +1921,28 @@ h1 {
     flex-wrap: wrap;
     align-items: center;
     gap: 6px;
-    padding: 8px 0;
+    min-height: 41px;
+    padding: 6px 0;
     border-top: 1px solid var(--border);
 }
 
 .language-version .version {
-    width: 72px;
+    min-width: 62px;
     flex-shrink: 0;
     color: var(--text);
     font-size: calc(12.5px * var(--text-scale));
 }
 
-/* Who installed it and what runs on it, and where it is under that. */
 .language-about {
     flex: 1;
     min-width: 0;
     color: var(--muted);
     font-size: calc(12px * var(--text-scale));
-    line-height: 1.5;
-}
-
-.language-about > div {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
-.language-path {
-    color: var(--faint);
-    font-family: var(--mono);
-    font-size: calc(11px * var(--text-scale));
 }
 
 .language-version .service-error {
-    margin-left: 0;
+    flex-basis: 100%;
+    margin: 0;
 }
 
 .language-more {
@@ -1963,7 +1950,7 @@ h1 {
     align-items: center;
     gap: 4px;
     width: 100%;
-    padding: 8px 0 0;
+    padding: 9px 0 6px;
     border: 0;
     border-top: 1px solid var(--border);
     background: transparent;
@@ -1978,10 +1965,45 @@ h1 {
 .language-more svg {
     width: 12px;
     height: 12px;
+    transition: transform 0.15s var(--ease);
 }
 
 .language-more[aria-expanded='true'] svg {
     transform: rotate(90deg);
+}
+
+/* ---- Projects' own apps, in Settings ---- */
+
+.app-name,
+.app-state {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.app-state {
+    gap: 12px;
+}
+
+.app-state .status-text {
+    font-size: inherit;
+}
+
+.app-state .link-button:disabled {
+    color: var(--muted);
+}
+
+.app-error {
+    display: block;
+    margin-top: 2px;
+    color: var(--red);
+    overflow-wrap: anywhere;
+    -webkit-user-select: text;
+    user-select: text;
+}
+
+.app-row .settings-control {
+    gap: 8px;
 }
 
 .php-limits {

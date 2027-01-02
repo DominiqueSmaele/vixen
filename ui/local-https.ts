@@ -19,7 +19,7 @@ export function localHttpsSectionHtml(): string {
     const rows = [
         rowHtml(
             'HTTPS addresses',
-            `Each task’s app gets its own, such as <span class="mono">${escapeHtml(Logic.exampleAddress(status))}</span>.`,
+            `Each project and task gets its own, such as <span class="mono">${escapeHtml(Logic.exampleAddress(status))}</span>.`,
             `<button class="toggle ${status.on ? 'on' : ''}" type="button" role="switch" aria-label="HTTPS addresses" aria-checked="${status.on}" data-https-switch ${disabled}><span></span></button>`,
             { words: 'ssl tls secure cookies subdomain localhost certificate oauth' },
         ),

@@ -1346,6 +1346,12 @@ function showProjectSection(id: string): void {
  * How a project's worktrees are set up, its app is run, and the user's own actions in it. When
  * a save fails, the dialog opens again with what was typed, as `retry`.
  */
+/** Open the settings of a project at its App section, where its dev command is. */
+function editProjectApp(projectId: string): Promise<void> {
+    projectSection = 'app';
+    return editProjectSettings(projectId);
+}
+
 async function editProjectSettings(projectId: string | undefined, retry?: ProjectSettings): Promise<void> {
     const project = agentState.projects.find((candidate) => candidate.id === projectId);
     if (!project) return;
@@ -5741,6 +5747,7 @@ export {
     markdownOf,
     continueAll,
     createProjectAt,
+    editProjectApp,
     newProject,
     agentState,
     holdFromPalette,

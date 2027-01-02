@@ -805,14 +805,18 @@ async fn ask_for_path(script: &'static str) -> Result<Option<String>, String> {
 
 #[tauri::command]
 fn add_project(manager: State<Arc<AgentManager>>, path: String) -> Result<Project, String> {
-    manager.add_project(std::path::Path::new(&path))
+    let project = manager.add_project(std::path::Path::new(&path))?;
+    manager.run_wanted_project_apps();
+    Ok(project)
 }
 
 /// Make a project of `path` (`~` is home): a new folder, or one that isn't a git repository yet.
 #[tauri::command]
 fn create_project(app: AppHandle, manager: State<Arc<AgentManager>>, path: String) -> Result<Project, String> {
     let home = app.path().home_dir().map_err(|e| e.to_string())?;
-    manager.create_project(&setup::expand_home(Path::new(&path), &home))
+    let project = manager.create_project(&setup::expand_home(Path::new(&path), &home))?;
+    manager.run_wanted_project_apps();
+    Ok(project)
 }
 
 /// Whether `path` is in a git repository, so it can be added as a project as it is.
@@ -824,6 +828,35 @@ fn is_git_repository(path: String) -> bool {
 #[tauri::command]
 fn remove_project(manager: State<Arc<AgentManager>>, id: String) -> Result<(), String> {
     manager.remove_project(&id)
+}
+
+/// Every project's own app, and how it stands.
+#[tauri::command]
+fn project_apps(manager: State<Arc<AgentManager>>) -> Vec<agents::project_app::ProjectApp> {
+    manager.project_apps()
+}
+
+#[tauri::command]
+async fn start_project_app(manager: State<'_, Arc<AgentManager>>, id: String) -> Result<(), String> {
+    manager.inner().start_project_app(&id).await
+}
+
+#[tauri::command]
+fn stop_project_app(manager: State<Arc<AgentManager>>, id: String) {
+    manager.stop_project_app(&id);
+}
+
+#[tauri::command]
+fn project_app_logs(manager: State<Arc<AgentManager>>, id: String) -> Vec<String> {
+    manager.project_app_logs(&id)
+}
+
+#[tauri::command]
+fn set_project_app_port(manager: State<Arc<AgentManager>>, id: String, port: u16) -> Result<(), String> {
+    manager.set_project_app_port(&id, port)?;
+    // One that's on may have waited for a free port.
+    manager.run_wanted_project_apps();
+    Ok(())
 }
 
 #[tauri::command]
@@ -928,7 +961,10 @@ fn project_settings(manager: State<Arc<AgentManager>>, services: State<Arc<Servi
 
 #[tauri::command]
 fn save_project_settings(manager: State<Arc<AgentManager>>, project_id: String, settings: agents::setup::ProjectSettings) -> Result<Project, String> {
-    manager.save_project_settings(&project_id, settings)
+    let project = manager.save_project_settings(&project_id, settings)?;
+    // It may have a dev command now.
+    manager.run_wanted_project_apps();
+    Ok(project)
 }
 
 /// The versions of each language on this Mac, and those Homebrew has besides.
@@ -2580,6 +2616,10 @@ fn main() {
             });
             agents.unload_idle_code_maps();
             let started = hub.clone();
+            let with_apps = agents.clone();
+            // Not on a copy of the data: the Vixen in use runs the same apps on the same ports.
+            let keeps_apps_on = custom_data_dir.is_none();
+            let (tell_addresses, addresses_known) = tokio::sync::oneshot::channel::<()>();
             // A Vixen on a copy of the data, such as a build being checked, leaves the coding
             // agents pointed at the Vixen in use.
             let coding_agents = custom_data_dir.is_none().then(|| (app.path().home_dir(), ConfigSettings(config.clone())));
@@ -2601,6 +2641,12 @@ fn main() {
                         eprintln!("Vixen's hub couldn't start: {error}");
                         reports::error("Vixen's hub couldn't start", &error.to_string());
                     }
+                }
+                // Once the hub listens, so they report their requests from the start, and their
+                // addresses are known, so they needn't start twice.
+                if keeps_apps_on {
+                    let _ = addresses_known.await;
+                    with_apps.keep_project_apps_on();
                 }
             });
             let caught = webhooks::Webhooks::new(&data_dir.join("webhooks"), Arc::new(TauriWebhooks { app: app.handle().clone() }), webhooks::DEFAULT_PORT, webhooks_kept);
@@ -2627,7 +2673,10 @@ fn main() {
                 local_https::LocalHttps::new(data_dir.join("https"), Arc::new(local_https::authority::ThisMac), Arc::new(TauriLocalHttps { app: app.handle().clone() }), chosen);
             app.manage(https.clone());
             if custom_data_dir.is_none() {
-                tauri::async_runtime::spawn(async move { https.start().await });
+                tauri::async_runtime::spawn(async move {
+                    https.start().await;
+                    let _ = tell_addresses.send(());
+                });
             }
 
             missing_page::explain_if_missing(app.handle());
@@ -2812,6 +2861,11 @@ fn main() {
             add_php_extension,
             remove_php_extension,
             project_languages,
+            project_apps,
+            start_project_app,
+            stop_project_app,
+            project_app_logs,
+            set_project_app_port,
             project_env,
             save_project_env,
             agent_dev_server,

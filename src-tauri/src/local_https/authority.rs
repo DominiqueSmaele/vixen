@@ -205,6 +205,18 @@ impl Authority {
         Ok(Self { dir: dir.to_path_buf(), certificate, key })
     }
 
+    /// What TLS needs to answer as `name`: a certificate made for it, with the app key `key`.
+    pub fn identity(&self, name: &str, key: &str) -> Result<native_tls::Identity, String> {
+        let scratch = Scratch::new(&self.dir)?;
+        let certificate = scratch.write("app.pem", &self.sign(name, key)?)?;
+        let password = text(openssl(&["rand", "-hex", "16"], "")?)?.trim().to_string();
+        let file = scratch.write("password", &password)?;
+        let bundle = openssl(&["pkcs12", "-export", "-in", &certificate, "-inkey", "/dev/stdin", "-passout", &format!("file:{file}")], key)?;
+        // Not `from_pkcs8`: its keychain locks after five minutes or a sleep, and macOS then asks
+        // the user for a password nobody knows. This one's never locks.
+        native_tls::Identity::from_pkcs12(&bundle, &password).map_err(|e| e.to_string())
+    }
+
     /// A certificate for `name` and every name right under it, for the app key `key`.
     pub fn sign(&self, name: &str, key: &str) -> Result<String, String> {
         let scratch = Scratch::new(&self.dir)?;
@@ -363,7 +375,8 @@ fn openssl(args: &[&str], input: impl AsRef<[u8]>) -> Result<Vec<u8>, String> {
     if output.status.success() { Ok(output.stdout) } else { Err(failed(String::from_utf8_lossy(&output.stderr).trim().lines().last().unwrap_or_default().to_string())) }
 }
 
-/// A folder for what `openssl` reads from files, none of it secret. Gone once dropped.
+/// A folder for what `openssl` reads from files: no key, and only the password of a bundle that's never
+/// in a file. Gone once dropped.
 struct Scratch(PathBuf);
 
 impl Scratch {

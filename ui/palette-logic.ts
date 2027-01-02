@@ -82,7 +82,7 @@ const actionsWith = (shortcuts: Shortcuts): Item[] => [
         key: 'requests',
         group: 'Actions',
         label: 'Open Requests',
-        hint: 'Queries, logs and dumps of your tasks’ apps',
+        hint: 'Queries, logs and dumps of your apps',
         shortcut: shortcuts.requests,
         target: { kind: 'action', action: 'requests' },
     },

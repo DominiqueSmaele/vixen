@@ -34,4 +34,20 @@ function servicesSummary(services: ServiceView[]): string {
     return `${running} of ${installed.length} running`;
 }
 
-export { canStart, isAddedVersion, isOn, servicesSummary, shownVersion, versionChoices };
+/** The tabs of the Services view, in order. */
+const SERVICES_TABS = ['services', 'languages'] as const;
+type ServicesTab = (typeof SERVICES_TABS)[number];
+
+/** The tab that was open last, or the first one. */
+function tabOrDefault(kept: string | null): ServicesTab {
+    return SERVICES_TABS.find((tab) => tab === kept) ?? SERVICES_TABS[0];
+}
+
+/** The tab a key moves to from `tab`, round at the ends; null for other keys. */
+function nextTab(tab: ServicesTab, key: string): ServicesTab | null {
+    const step = key === 'ArrowRight' ? 1 : key === 'ArrowLeft' ? -1 : 0;
+    return step ? (SERVICES_TABS[(SERVICES_TABS.indexOf(tab) + step + SERVICES_TABS.length) % SERVICES_TABS.length] ?? null) : null;
+}
+
+export type { ServicesTab };
+export { nextTab, SERVICES_TABS, tabOrDefault, canStart, isAddedVersion, isOn, servicesSummary, shownVersion, versionChoices };

@@ -430,6 +430,7 @@ mod tests {
             path: path.to_path_buf(),
             base_branch: "main".into(),
             settings: crate::agents::setup::ProjectSettings::default(),
+            app: crate::agents::project_app::AppSettings::default(),
             scratch: false,
             dismissed_instructions: Vec::new(),
         }

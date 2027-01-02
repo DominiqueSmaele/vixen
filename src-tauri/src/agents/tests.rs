@@ -30,6 +30,7 @@ mod limits;
 mod on_existing_branch;
 mod outside_agents;
 mod own_search;
+mod project_apps;
 mod project_defaults;
 mod pull_request_follow;
 mod pull_request_status;

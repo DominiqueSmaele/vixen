@@ -46,6 +46,7 @@ import type { Spending } from '../rust/Spending.ts';
 import type { ActionOutput } from '../rust/ActionOutput.ts';
 import type { ActionRun } from '../rust/ActionRun.ts';
 import type { BranchState } from '../rust/BranchState.ts';
+import type { ProjectApp } from '../rust/ProjectApp.ts';
 import type { RequestDetail } from '../rust/RequestDetail.ts';
 import type { RequestSummary } from '../rust/RequestSummary.ts';
 import type { WebhookDetail } from '../rust/WebhookDetail.ts';
@@ -63,6 +64,8 @@ export type Scenario = {
     archived?: ArchivedTask[];
     /** How many older mails and webhooks were caught, besides the first ones. */
     caught?: { mails: number; webhooks: number };
+    /** How the app in the shop's own checkout stands. */
+    app?: Partial<ProjectApp>;
     /** The tasks' apps answered a few requests, which Vixen recorded. */
     requests?: boolean;
     /** Where the tasks' branches stand, by task; two files to commit by default. */
@@ -775,6 +778,17 @@ const allWebhooks = [...webhooks, ...older(webhooks[0], scenario.caught?.webhook
 
 const state = {
     requests: scenario.requests ? recorded : [],
+    app: {
+        project_id: 'shop',
+        name: 'shop',
+        state: 'stopped',
+        command: 'npm run dev',
+        port: 6100,
+        url: 'https://shop.test',
+        on: false,
+        error: null,
+        ...scenario.app,
+    } as ProjectApp,
     agents: scenario.agents ?? [ready, looking],
     archived: scenario.archived ?? [],
     branches: { ...scenario.branches } as Record<string, BranchState>,
@@ -1470,6 +1484,21 @@ async function invoke(command: string, args: Record<string, unknown> = {}, optio
         }
         case 'claude_usage':
             return state.usage;
+        case 'project_apps':
+            return [state.app];
+        case 'start_project_app':
+        case 'stop_project_app': {
+            const on = command === 'start_project_app';
+            state.app = { ...state.app, state: on ? 'running' : 'stopped', on, error: null };
+            emit('project-apps-changed', null);
+            return null;
+        }
+        case 'set_project_app_port':
+            state.app = { ...state.app, port: Number(args.port) };
+            emit('project-apps-changed', null);
+            return null;
+        case 'project_app_logs':
+            return ['$ npm run dev', 'ready on 6100'];
         case 'list_requests':
             return state.requests.map((request) => request.summary);
         case 'get_request': {

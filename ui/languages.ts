@@ -11,14 +11,15 @@ import { $, call, closest, copyText, escapeHtml, listen, need, showDialog, toast
 import { ContextMenu } from './context-menu.ts';
 import * as Logic from './languages-logic.ts';
 import { selectMenuHtml } from './select-menu.ts';
+import { setServicesSubtitle } from './services-tabs.ts';
 
 const languagesState: {
     view: LanguagesView | null;
-    /** The languages whose every version is listed. */
-    open: Set<string>;
+    /** The languages whose every version is listed, those of other tools too. */
+    all: Set<string>;
     /** Homebrew is being asked for its list. */
     checking: boolean;
-} = { view: null, open: new Set(), checking: false };
+} = { view: null, all: new Set(), checking: false };
 
 const CHEVRON = '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>';
 const MORE = '<svg viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="2.6"/></svg>';
@@ -48,41 +49,35 @@ let dialogShown: (() => void) | null = null;
 function renderLanguages(): void {
     const { view, checking } = languagesState;
     if (!view) return;
-    need('#languages').innerHTML = `
-        <section class="service-group">
-            <header>
-                <h2>Languages</h2>
-                <span>${view.homebrew ? 'Each project runs on the version it asks for' : 'Homebrew installs them. Get it from brew.sh'}</span>
-                <button type="button" class="link-button" id="languages-check" ${checking || !view.homebrew ? 'disabled' : ''}>${checking ? 'Checking…' : 'Check for Updates'}</button>
-            </header>
-            <div class="service-list">${view.languages.map((language) => languageRow(language, view)).join('')}</div>
-        </section>`;
+    setServicesSubtitle('languages', view.homebrew ? 'Each project runs on the version it asks for.' : 'Homebrew installs them. Get it from brew.sh.');
+    const check = need<HTMLButtonElement>('#languages-check');
+    check.disabled = checking || !view.homebrew;
+    check.textContent = checking ? 'Checking…' : 'Check for Updates';
+    need('#languages').innerHTML = `<div class="service-grid">${view.languages.map((language) => languageCard(language, view)).join('')}</div>`;
 }
 
-function languageRow(language: LanguageView, view: LanguagesView): string {
+/** A language, with its versions under it. */
+function languageCard(language: LanguageView, view: LanguagesView): string {
     const id = escapeHtml(language.id);
-    const { shown, hidden } = Logic.versionsToShow(language, languagesState.open.has(language.id));
+    const all = languagesState.all.has(language.id);
+    const { shown, hidden } = Logic.versionsToShow(language, all);
     const installing = language.available.filter((version) => version.job);
-    const nothing = !shown.length && !installing.length;
+    const more =
+        hidden || all
+            ? `<button type="button" class="language-more" aria-expanded="${!hidden}" data-language-all="${id}">${CHEVRON}${hidden ? `Show ${hidden} from other tools` : 'Show fewer'}</button>`
+            : '';
+    const versions = [...shown.map((version) => versionRow(language, version)), ...installing.map((version) => jobRow(language, version)), more].join('');
     return `
-        <article class="service-row language-row" data-language="${id}">
-            <div class="service-icon" style="background:${languageColors[language.id] ?? 'var(--surface-3)'}" aria-hidden="true">${languageIcons[language.id] ?? ''}</div>
-            <div class="service-info">
-                <div class="service-name">${escapeHtml(language.name)}</div>
-                ${nothing ? `<div class="service-detail">${hidden ? 'None from Homebrew' : 'Not installed'}</div>` : ''}
-            </div>
-            <div class="service-actions">
+        <article class="service-card language-card" data-language="${id}">
+            <div class="service-main">
+                <div class="service-icon" style="background:${languageColors[language.id] ?? 'var(--surface-3)'}" aria-hidden="true">${languageIcons[language.id] ?? ''}</div>
+                <div class="service-info">
+                    <div class="service-name">${escapeHtml(language.name)}</div>
+                    <div class="service-description">${escapeHtml(Logic.languageSummary(language))}</div>
+                </div>
                 <button type="button" class="button" data-language-add="${id}" aria-haspopup="menu" ${view.listed && language.available.length ? '' : 'disabled'}>Add Version</button>
             </div>
-            ${
-                shown.length || hidden || installing.length
-                    ? `<div class="language-versions">
-                ${shown.map((version) => versionRow(language, version)).join('')}
-                ${installing.map((version) => jobRow(language, version)).join('')}
-                ${hidden || languagesState.open.has(language.id) ? `<button type="button" class="language-more" aria-expanded="${!hidden}" data-language-open="${id}">${CHEVRON}${hidden ? `Show ${hidden} from other tools` : 'Show fewer'}</button>` : ''}
-            </div>`
-                    : ''
-            }
+            ${versions ? `<div class="language-versions">${versions}</div>` : ''}
         </article>`;
 }
 
@@ -94,10 +89,7 @@ function versionRow(language: LanguageView, version: VersionView): string {
     return `
         <div class="language-version" ${keys}>
             <span class="version">${escapeHtml(version.version)}</span>
-            <div class="language-about">
-                <div>${escapeHtml([version.source, ...notes].join(' · '))}</div>
-                <div class="language-path" title="${escapeHtml(version.path)}">${escapeHtml(version.path)}</div>
-            </div>
+            <div class="language-about" title="${escapeHtml(version.path)}">${escapeHtml([version.source, ...notes].join(' · '))}</div>
             ${busy ? '<span class="spinner"></span>' : ''}
             ${version.update && !busy ? `<button type="button" class="button" data-language-update title="To ${escapeHtml(version.update)}">${escapeHtml(Logic.updateLabel(version))}</button>` : ''}
             <button type="button" class="icon-button" data-language-menu aria-haspopup="menu" title="More" ${busy ? 'disabled' : ''}>${MORE}</button>
@@ -111,7 +103,7 @@ function jobRow(language: LanguageView, version: LanguageView['available'][numbe
     return `
         <div class="language-version" data-language="${escapeHtml(language.id)}" data-line="${escapeHtml(version.line)}">
             <span class="version">${escapeHtml(version.version)}</span>
-            <div class="language-about"><div>Homebrew · ${escapeHtml(busy ? Logic.jobText(version.job) : 'Not installed')}</div></div>
+            <div class="language-about">Homebrew · ${escapeHtml(busy ? Logic.jobText(version.job) : 'Not installed')}</div>
             ${busy ? '<span class="spinner"></span>' : '<button type="button" class="button" data-language-retry>Try Again</button>'}
             ${failureHtml(version.job)}
         </div>`;
@@ -380,17 +372,21 @@ function projectLanguageHtml(language: ProjectLanguage): string {
 
 // ---- Events -----------------------------------------------------------------------
 
+/** List every version of a language, or fewer again, and leave the keyboard where it was. */
+function toggleAll(id: string): void {
+    if (!languagesState.all.delete(id)) languagesState.all.add(id);
+    renderLanguages();
+    $(`[data-language-all="${CSS.escape(id)}"]`)?.focus();
+}
+
 async function initLanguages(): Promise<void> {
+    need('#languages-check').addEventListener('click', () => void checkHomebrew(true).catch(() => {}));
     const section = need('#languages');
     section.addEventListener('click', (event) => {
         const target = closest<HTMLButtonElement>(event, 'button');
         if (!target) return;
-        if (target.id === 'languages-check') void checkHomebrew(true).catch(() => {});
-        const { languageAdd, languageOpen } = target.dataset;
-        if (languageOpen) {
-            if (!languagesState.open.delete(languageOpen)) languagesState.open.add(languageOpen);
-            renderLanguages();
-        }
+        const { languageAdd, languageAll } = target.dataset;
+        if (languageAll) toggleAll(languageAll);
         const adding = languageOf(languageAdd);
         if (adding) showAddMenu(target, adding);
 

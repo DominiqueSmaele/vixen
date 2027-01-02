@@ -51,6 +51,26 @@ async function openTask(page: Page, id: string): Promise<void> {
     await page.waitFor(`document.querySelector('.crumb-title')`, 'the task to open');
 }
 
+/** Open a tab of the Services view. */
+async function openServices(page: Page, tab: 'services' | 'languages' = 'services'): Promise<void> {
+    await page.click('.nav-item[data-view="services"]');
+    await page.click(`[data-services-tab="${tab}"]`);
+    await page.waitFor(`document.querySelector('[data-services-for="${tab}"] .service-card')`, `the ${tab}`);
+}
+
+/** Open Settings at the projects' apps. */
+async function openApps(page: Page): Promise<void> {
+    await page.click('.nav-item[data-view="settings"]');
+    await page.click('[data-section="apps"]');
+    await page.waitFor(`document.querySelector('.app-row')`, 'the apps');
+}
+
+/** Pick an item of an app's menu. */
+async function pickFromMenu(page: Page, button: string, item: string): Promise<void> {
+    await page.click(button);
+    await page.clickText('.context-menu button', item);
+}
+
 /** Wait until the bar that finishes the open task has this title. */
 async function barSays(page: Page, title: string): Promise<void> {
     await page.waitFor(`document.querySelector('#finish-bar .finish-title')?.innerText.trim() === ${JSON.stringify(title)}`, `the bar to say “${title}”`);
@@ -1235,22 +1255,44 @@ test('tasks held by the limit for all agents say why, with a way to go on or cha
 
 /** Open the Services view and wait for its languages. */
 async function openLanguages(page: Page): Promise<void> {
-    await page.click('.nav-item[data-view="services"]');
-    await page.waitFor(`document.querySelector('.language-row')`, 'the languages');
+    await openServices(page, 'languages');
 }
 
-test('Services lists each language’s versions, with other tools’ folded away and never to remove', async () => {
+test('each language is a card with its versions, with other tools’ folded away and never to remove', async () => {
     const page = await open();
     await openLanguages(page);
-    expect(await page.text('[data-language="php"].language-row')).toContain('Used by your login shell and shop');
-    expect(await page.text('[data-language="node"].language-row')).toContain('No longer in Homebrew');
-    expect(await page.text('[data-language="node"].language-row')).not.toContain('nvm');
-    await page.click('[data-language-open="node"]');
-    await page.waitFor(`document.querySelectorAll('.language-row[data-language="node"] .language-version').length === 4`, 'every Node');
+    expect(await page.text('[data-language="php"].language-card')).toContain('2 versions · 1 to update');
+    expect(await page.text('[data-language="php"].language-card')).toContain('Used by your login shell and shop');
+    expect(await page.text('[data-language="node"].language-card')).toContain('No longer in Homebrew');
+    expect(await page.text('[data-language="node"].language-card')).not.toContain('nvm');
+    await page.click('[data-language-all="node"]');
+    await page.waitFor(`document.querySelectorAll('.language-card[data-language="node"] .language-version').length === 4`, 'every Node');
     expect(await page.clipped('#languages')).toEqual([]);
     await page.click('[data-version="nvm:24.1.0"] [data-language-menu]');
     await page.waitFor(`document.querySelector('.context-menu')`, 'its menu');
     expect(await page.text('.context-menu')).not.toContain('Remove');
+});
+
+test('the Services page keeps its tab and its place, and arrow keys move between tabs', async () => {
+    const page = await open({}, { width: 1000, height: 300 });
+    await openServices(page, 'languages');
+    // Vixen's window is WebKit, which scrolls to the top when a size container is drawn again. Chrome doesn't.
+    const containers = `(() => { const found = []; for (let e = document.querySelector('.language-card'); e; e = e.parentElement) if (getComputedStyle(e).containerType !== 'normal') found.push(e.className); return found; })()`;
+    expect(await page.eval<string[]>(containers)).toEqual([]);
+    const place = `document.querySelector('#view-services .page-body').scrollTop`;
+    await page.eval(`document.querySelector('#view-services .page-body').scrollTop = 120`);
+    await page.emit('languages-changed', null);
+    await page.waitFor(`window.vixenFake.callsOf('list_languages').length > 1`, 'the languages again');
+    expect(await page.eval<number>(place)).toBe(120);
+
+    await page.click('[data-services-tab="languages"]');
+    await page.press('ArrowRight');
+    expect(await page.eval<string>(`document.activeElement.dataset.servicesTab`)).toBe('services');
+    expect([await page.visible('#service-groups'), await page.visible('#languages'), await page.visible('#start-all')]).toEqual([true, false, true]);
+    await page.press('ArrowRight');
+    await page.click('.nav-item[data-view="mail"]');
+    await page.click('.nav-item[data-view="services"]');
+    expect([await page.visible('#languages'), await page.visible('#start-all')]).toEqual([true, false]);
 });
 
 test('a version is installed through Homebrew while the page shows how far it is', async () => {
@@ -1853,7 +1895,7 @@ test('the sidebar, the terminal, the lists and the drawers can be resized too', 
     await page.click('.nav-item[data-view="webhooks"]');
     expect((await page.box('.view.active .mail-list-pane')).width, 'both lists alike').toBe(list);
 
-    await page.click('.nav-item[data-view="services"]');
+    await openServices(page);
     await page.eval(`(() => { const drawer = document.querySelector('#log-drawer'); drawer.classList.add('open'); drawer.setAttribute('aria-hidden', 'false'); })()`);
     await page.waitFor(`document.querySelector('#log-drawer').getAnimations().length === 0`, 'the drawer to slide in');
     await grows('drawer', '#log-drawer', -60, 0);
@@ -2219,7 +2261,7 @@ test('HTTPS addresses are switched on, trusted and removed in Settings, and the 
         await page.press('Enter');
     };
     await page.click('.nav-item[data-view="settings"]');
-    await page.click('[data-section="agents"]');
+    await page.click('[data-section="apps"]');
     expect(await page.eval(`document.querySelector('[data-https-switch]').getAttribute('aria-checked')`)).toBe('false');
     expect(await page.eval(`document.querySelector('[data-https-trust]')`)).toBeNull();
 
@@ -2774,8 +2816,8 @@ test('the window still shows mail and services when the mail catcher’s status 
     await page.eval(`document.querySelectorAll('.toast.error').forEach((toast) => toast.remove())`);
     await page.click('.nav-item[data-view="mail"]');
     await page.waitFor(`document.querySelector('.mail-item[data-id="m1"]')`, 'the mail list');
-    await page.click('.nav-item[data-view="services"]');
-    await page.waitFor(`document.querySelector('[data-port="mysql"]')`, 'the services');
+    await openServices(page);
+    await page.waitFor(`document.querySelector('[data-service="mysql"]')`, 'the services');
 });
 
 test('a caught mail opens with its message and its links', async () => {
@@ -3162,6 +3204,54 @@ test('a key typed for ngrok stays while ngrok installs, and leaves its field onc
     expect(await key(), 'once installed').toBe('2abcSECRET');
     await page.click('#tunnel-form button[type="submit"]');
     await page.waitFor(`document.querySelector('#tunnel-form input[name="ngrok_key"]').value === ''`, 'the saved key to leave its field');
+});
+
+test('a project’s own app is switched on, opens at its address, shows its log and is switched off', async () => {
+    const page = await open();
+    await openApps(page);
+    expect(await page.eval<boolean>(`document.querySelector('[data-app-open="shop"]').disabled`), 'nothing to open yet').toBe(true);
+
+    await pickFromMenu(page, '[data-app-menu="shop"]', 'Change Port 6100…');
+    await page.waitFor(`document.querySelector('.dialog input')`, 'the port to change');
+    await page.eval(`document.querySelector('.dialog input').select()`);
+    await page.type('6200');
+    await page.press('Enter');
+    await page.waitFor(`window.vixenFake.callsOf('set_project_app_port').length === 1`, 'the new port');
+    expect(await page.calls('set_project_app_port')).toEqual([{ id: 'shop', port: 6200 }]);
+
+    await page.click('[data-app-toggle="shop"]');
+    await page.waitFor(`document.querySelector('[data-row="app:shop"]')?.innerText.includes('Running')`, 'it to run');
+    expect(await page.text('[data-app-open="shop"]')).toBe('shop.test');
+    await page.click('[data-app-open="shop"]');
+    expect(await page.calls('open_url')).toEqual([{ url: 'https://shop.test' }]);
+    expect(await page.clipped('#settings-project-apps')).toEqual([]);
+
+    await pickFromMenu(page, '[data-app-menu="shop"]', 'Restart');
+    await page.waitFor(`window.vixenFake.callsOf('start_project_app').length === 2`, 'it to start again');
+    await pickFromMenu(page, '[data-app-menu="shop"]', 'Show Log');
+    await page.waitFor(`document.querySelector('#log-drawer.open')?.innerText.includes('ready on 6100')`, 'its log');
+    await page.emit('dev-server-log', { agent_id: 'project:shop', line: 'GET /cart' });
+    expect(await page.text('#log-output')).toContain('GET /cart');
+    await page.press('Escape');
+    await page.waitFor(`document.querySelector('#log-drawer').getAnimations().length === 0`, 'the drawer to slide out');
+    await page.click('[data-app-toggle="shop"]');
+    await page.waitFor(`document.querySelector('[data-row="app:shop"]')?.innerText.includes('Stopped')`, 'it to stop');
+});
+
+test('a project’s app that can’t run says why, and where to set its command', async () => {
+    const page = await open({ app: { on: true, error: 'The app stopped by itself. Its log says why.' } });
+    await openApps(page);
+    await page.waitFor(`document.querySelector('[data-row="app:shop"] .app-error')`, 'why it stopped');
+    expect(await page.text('[data-row="app:shop"]')).toContain('Its log says why.');
+    expect(await page.eval<string>(`document.querySelector('[data-app-toggle="shop"]').getAttribute('aria-checked')`), 'it’s still on').toBe('true');
+    await pickFromMenu(page, '[data-app-menu="shop"]', 'Restart');
+    await page.waitFor(`document.querySelector('[data-row="app:shop"]')?.innerText.includes('Running')`, 'it to run again');
+    await page.close();
+
+    const without = await open({ app: { command: null, port: null, url: null } });
+    await openApps(without);
+    await without.click('[data-app-command="shop"]');
+    await without.waitFor(`document.querySelector('#ps-section-app') && !document.querySelector('#ps-section-app').hidden`, 'the app’s settings');
 });
 
 test('the Requests view switches recording on, then shows what an app did and what stands out', async () => {
@@ -4272,7 +4362,7 @@ test('a shorter age asks again, and an archive that can’t be counted changes n
 
 test('two snapshots taken at once each show on their own database until done', async () => {
     const page = await open({ databases: true });
-    await page.click('.nav-item[data-view="services"]');
+    await openServices(page);
     await page.click('[data-databases="mysql"]');
     await page.waitFor(`document.querySelector('[data-snapshot="blog"]')`, 'MySQL’s databases');
     await drawerStill(page);
@@ -4292,7 +4382,7 @@ test('two snapshots taken at once each show on their own database until done', a
 
 test('a database list that arrives after another server’s drawer opened stays out of it', async () => {
     const page = await open({ databases: true });
-    await page.click('.nav-item[data-view="services"]');
+    await openServices(page);
     await page.eval(`window.vixenFake.hold('list_databases')`);
     await page.click('[data-databases="mysql"]');
     await drawerStill(page);
@@ -4313,9 +4403,9 @@ test('a database list that arrives after another server’s drawer opened stays 
 
 test('installed services come before the ones to install, and each has a menu with the rest of what it does', async () => {
     const page = await open({}, { width: 1000, height: 700 });
-    await page.click('.nav-item[data-view="services"]');
-    await page.waitFor(`document.querySelector('.service-row')`, 'the services');
-    expect(await page.eval<string[]>(`[...document.querySelectorAll('.service-group h2')].map((title) => title.innerText)`)).toEqual(['Installed', 'Available', 'Languages']);
+    await openServices(page);
+    await page.waitFor(`document.querySelector('.service-card')`, 'the services');
+    expect(await page.eval<string[]>(`[...document.querySelectorAll('#service-groups h2')].map((title) => title.innerText)`)).toEqual(['Installed', 'Available']);
     expect(await page.text('#services-subtitle')).toBe('1 of 1 running');
     expect(await page.text('[data-service="redis"]'), 'what it is for').toContain('Cache, sessions and queues');
     expect(await page.eval<boolean>(`document.querySelector('#start-all').disabled`), 'nothing left to start').toBe(true);
@@ -4323,7 +4413,6 @@ test('installed services come before the ones to install, and each has a menu wi
     const mysql = (await page.eval<{ id: string }[]>(`window.__TAURI__.core.invoke('list_services')`)).find((service) => service.id === 'mysql');
     await page.emit('service-changed', { ...mysql, status: { state: 'error', message: 'Port 3306 is already in use.' }, autostart: true, addable: ['8.0'] });
     await page.waitFor(`document.querySelector('.service-error')?.innerText === 'Port 3306 is already in use.'`, 'what went wrong');
-    expect(await page.text('[data-service="mysql"]')).toContain('Starts with Vixen');
     expect(await page.clipped('#view-services')).toEqual([]);
 
     await page.click('[data-service-menu="mysql"]');
@@ -4335,7 +4424,7 @@ test('installed services come before the ones to install, and each has a menu wi
 
 test('a service stops, starts and installs from its row, and the page keeps count', async () => {
     const page = await open();
-    await page.click('.nav-item[data-view="services"]');
+    await openServices(page);
     await page.click('[data-toggle="mysql"]');
     await page.waitFor(`document.querySelector('[data-service="mysql"]').innerText.includes('Stopped')`, 'MySQL to stop');
     expect(await page.text('#services-subtitle')).toBe('0 of 1 running');
@@ -4350,7 +4439,7 @@ test('a service stops, starts and installs from its row, and the page keeps coun
 
 test('a server without databases says to create one', async () => {
     const page = await open();
-    await page.click('.nav-item[data-view="services"]');
+    await openServices(page);
     await page.click('[data-databases="mysql"]');
     await page.waitFor(`document.querySelector('#db-list .empty')`, 'the empty list');
     expect(await page.text('#db-list')).toBe('No databases yet. Create one for your app.');
@@ -4358,9 +4447,9 @@ test('a server without databases says to create one', async () => {
 
 test('S3 storage gives an app its .env lines and gets a new bucket', async () => {
     const page = await open({ storage: true });
-    await page.click('.nav-item[data-view="services"]');
+    await openServices(page);
     await page.waitFor(`document.querySelector('[data-new-bucket="s3"]')`, 'the S3 card');
-    expect(await page.clipped('.service-row[data-service="s3"]')).toEqual([]);
+    expect(await page.clipped('.service-card[data-service="s3"]')).toEqual([]);
 
     await page.click('[data-new-bucket="s3"]');
     await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the dialog');
@@ -4375,11 +4464,11 @@ test('S3 storage gives an app its .env lines and gets a new bucket', async () =>
 
 test('a service’s port and the outgoing server’s port are only saved when they are ports', async () => {
     const page = await open();
-    await page.click('.nav-item[data-view="services"]');
+    await openServices(page);
     // Its port can only change while it's stopped.
     const mysql = (await page.eval<{ id: string }[]>(`window.__TAURI__.core.invoke('list_services')`)).find((service) => service.id === 'mysql');
     await page.emit('service-changed', { ...mysql, status: { state: 'stopped' } });
-    await page.waitFor(`!document.querySelector('[data-port="mysql"]').disabled`, 'MySQL to stop');
+    await page.waitFor(`document.querySelector('[data-service="mysql"]').innerText.includes('Stopped')`, 'MySQL to stop');
     await page.click('[data-port="mysql"]');
     await page.waitFor(`!document.querySelector('#dialog').hidden`, 'the port dialog');
     await page.eval(`document.querySelector('#dialog-body input').value = ''`);
@@ -4411,7 +4500,7 @@ test('a service’s port and the outgoing server’s port are only saved when th
 
 test('Refresh in the MongoDB browser stays on the page of documents shown', async () => {
     const page = await open({ browsable: true });
-    await page.click('.nav-item[data-view="services"]');
+    await openServices(page);
     await page.click('[data-browse="mongodb"]');
     await page.waitFor(`getComputedStyle(document.querySelector('#browse-drawer')).transform === 'none'`, 'the drawer to slide in');
     await page.waitFor(`document.querySelector('#browse-items')?.innerText.includes('orders')`, 'the collections');
@@ -4434,7 +4523,7 @@ test('Redis shows its databases 0 to 15 with the task each belongs to, their key
         env: { port: 8102, database: null, redis_db: 3, mail_user: null, changed: [] },
     });
     const page = await open({ browsable: true, agents: [owner] });
-    await page.click('.nav-item[data-view="services"]');
+    await openServices(page);
     await page.click('[data-browse="redis"]');
     await page.waitFor(`getComputedStyle(document.querySelector('#browse-drawer')).transform === 'none'`, 'the drawer to slide in');
     await page.waitFor(`document.querySelector('#browse-items')?.innerText.includes('greeting')`, 'the keys of the first database with any');
@@ -8525,7 +8614,6 @@ test('the Agents settings are in groups with room, and nothing in them is cut of
         'Permissions',
         'Starting tasks',
         'While tasks work',
-        'Addresses',
         'Limits',
         'When tasks finish',
         'Instructions',
@@ -8865,7 +8953,7 @@ test('the Enter that picks a word in an input method doesn’t send, confirm or 
 
 test('a Redis key that expired never shows the value of the one open before it', async () => {
     const page = await open({ browsable: true });
-    await page.click('.nav-item[data-view="services"]');
+    await openServices(page);
     await page.click('[data-browse="redis"]');
     await page.waitFor(`getComputedStyle(document.querySelector('#browse-drawer')).transform === 'none'`, 'the drawer to slide in');
     await page.click('[data-place="3"]');
@@ -8976,7 +9064,7 @@ test('a page’s dialog leaves the keyboard where the user types, and keeps a ha
 
 test('while another Redis database loads, the previous one’s keys are gone', async () => {
     const page = await open({ browsable: true });
-    await page.click('.nav-item[data-view="services"]');
+    await openServices(page);
     await page.click('[data-browse="redis"]');
     await page.waitFor(`getComputedStyle(document.querySelector('#browse-drawer')).transform === 'none'`, 'the drawer to slide in');
     await page.waitFor(`document.querySelector('#browse-items')?.innerText.includes('greeting')`, 'the first database');
